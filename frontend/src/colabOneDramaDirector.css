@@ -11,7 +11,7 @@
     color: light-dark(#b52828, #ff928e);
     background: light-dark(#ffeded, #47292c);
   }
-  & .co-delete-dialog {
+  & :is(.co-delete-dialog, .co-drama-dialog) {
     width: min(420px, calc(100vw - 32px));
     margin: auto;
     padding: 0;
@@ -21,13 +21,13 @@
     color: var(--co-ink);
     box-shadow: 0 16px 56px #0003;
   }
-  & .co-delete-dialog::backdrop {
+  & :is(.co-delete-dialog, .co-drama-dialog)::backdrop {
     background: #03040799;
   }
-  & .co-delete-dialog .co-stack {
+  & :is(.co-delete-dialog, .co-drama-dialog) .co-stack {
     padding: 24px;
   }
-  & .co-delete-dialog .co-end {
+  & :is(.co-delete-dialog, .co-drama-dialog) .co-end {
     margin-top: 8px;
   }
   & .co-confirm-delete {

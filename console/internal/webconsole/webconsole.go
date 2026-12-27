@@ -364,6 +364,9 @@ var (
 		"settings.assign_proxy":       "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
 		"notifications.secret":        "为保护本机凭据安全，网页控制台禁止读取明文密钥或代理配置",
 		"auth.colab.auto":             "网页控制台不支持本机回环自动登录，请使用手动授权登录",
+		"short_drama.h3_status":       errWebDramaH3Private,
+		"short_drama.h3_configure":    errWebDramaH3Private,
+		"short_drama.h3_authorize":    errWebDramaH3Private,
 		"ai.providers.save":           "为保护本机密钥与网络安全，请在本机桌面端修改外部 AI 服务商配置",
 		"ai.providers.clear":          "为保护本机密钥与网络安全，请在本机桌面端清除外部 AI 服务商配置",
 		"runtime.share_policy":        "该内部算力策略操作仅限系统调度使用",
@@ -376,6 +379,7 @@ var (
 		"share.notifications.test":    "访客通知配置仅限对应分享会话使用",
 	}
 
+	errWebDramaH3Private               = "MiniMax 官方高清再生成仅支持机主在本机桌面端确认并提交"
 	errWebAssignProxyTestSavedOnly     = "为防止探测本机内网，网页控制台仅允许测试已保存的分配代理，请先保存后再测"
 	errWebSettingsSaveSecretRestricted = "为保护本机网络安全，请在本机桌面端修改分配代理地址或 Hugging Face 密钥"
 	errWebNotificationTestSavedOnly    = "为保护本机网络安全，网页控制台仅允许测试已保存的通知渠道"
@@ -3046,6 +3050,28 @@ func (w *ColabOneWebConsole) commandBodyLimits() (normalLimit, mediaLimit int64)
 	return normalLimit, mediaLimit
 }
 
+// The web console, including authenticated host sessions, must never spend
+// the desktop owner's MiniMax balance or forward fee authorizations.
+func colabOnePrivateDramaRequest(action string, payload map[string]any) bool {
+	if action != "comfyui.run" && action != "comfyui.one_shot.start" {
+		return false
+	}
+	for _, key := range []string{"_h3_authorization", "minimax_api_key", "minimax_region"} {
+		if _, present := payload[key]; present {
+			return true
+		}
+	}
+	if payload["workflow_id"] != "short-drama-h3" {
+		return false
+	}
+	overrides, _ := payload["overrides"].(map[string]any)
+	raw, _ := overrides["pipeline.episode_json"].(string)
+	var episode struct {
+		Delivery string `json:"delivery"`
+	}
+	return json.Unmarshal([]byte(raw), &episode) == nil && episode.Delivery == "h3_1080"
+}
+
 func (w *ColabOneWebConsole) handleCommand(rw http.ResponseWriter, r *http.Request) {
 	if w.opts.CallBridge == nil {
 		writeJSONError(rw, http.StatusServiceUnavailable, "控制器桥接未初始化")
@@ -3113,6 +3139,10 @@ func (w *ColabOneWebConsole) handleCommand(rw http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	if colabOnePrivateDramaRequest(action, req.Payload) {
+		writeJSONError(rw, http.StatusForbidden, errWebDramaH3Private)
+		return
+	}
 	stripShareInternalPayloadKeys(req.Payload)
 
 	if action == "settings.save" {

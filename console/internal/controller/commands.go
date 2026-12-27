@@ -997,6 +997,8 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if reqCopy == nil {
 			reqCopy = map[string]any{}
 		}
+		authorization, hasAuthorization := reqCopy["_h3_authorization"]
+		delete(reqCopy, "_h3_authorization")
 		ep := asTrimmedString(reqCopy["_share_endpoint"])
 		delete(reqCopy, "_share_endpoint")
 		if ep != "" {
@@ -1005,6 +1007,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			}
 		}
 		runMeta := asMap(reqCopy["_run_meta"])
+		if colabOneDramaReservedFields(runMeta) {
+			return nil, errors.New(colabOneDramaOwnerOnly)
+		}
 		delete(reqCopy, "_run_meta")
 		explicitTok := ""
 		if rawTok, hasTok := reqCopy["hf_token"]; hasTok {
@@ -1044,6 +1049,16 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		req, err := c.comfy.ValidateWorkflowRun(reqCopy)
 		if err != nil {
 			return nil, err
+		}
+		delivery, err := colabOneDramaRunDelivery(req)
+		if err != nil {
+			return nil, err
+		}
+		if (hasAuthorization && delivery != "h3_1080") || (delivery == "h3_1080" && colabOneDramaShared(payload)) {
+			return nil, errors.New(colabOneDramaOwnerOnly)
+		}
+		if delivery != "" && !c.runtimeHasCapability(ep, colabOneDramaHDCapability) {
+			return nil, errors.New(colabOneDramaHDUpgrade)
 		}
 		if asBool(req["auto_release_after_sync"]) {
 			sessions := c.vaultSessions()
@@ -1094,12 +1109,25 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if err := c.ensureRemoteWorkflow(ctx, wfID, ep); err != nil {
 			return nil, err
 		}
+		wireReq := req
+		if delivery == "h3_1080" {
+			token, _ := authorization.(string)
+			wireReq, ep, err = c.consumeDramaH3Grant(req, token)
+			if err != nil {
+				return nil, err
+			}
+		}
 		c.log("请求运行 ComfyUI 工作流："+wfID, "ComfyUI", "info")
 		runEP := ep
 		if runEP == "" {
 			runEP = c.activeEndpoint()
 		}
-		res, err := c.remote(ctx, "POST", "comfyui/run", req, ep, 0)
+		var res any
+		if delivery == "h3_1080" {
+			res, err = c.runDramaH3(ctx, wireReq, ep)
+		} else {
+			res, err = c.remote(ctx, "POST", "comfyui/run", req, ep, 0)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2277,6 +2305,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "anime.projects.asset":
 		return c.handleAnimeProjectsAsset(ctx, payload)
+
+	case "short_drama.h3_status", "short_drama.h3_configure", "short_drama.h3_authorize":
+		return c.dramaH3Command(action, payload)
 
 	case "short_drama.create":
 		return c.handleShortDramaCreate(ctx, payload)

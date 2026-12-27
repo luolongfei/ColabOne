@@ -52,15 +52,36 @@ export class ColabOneDramaStorage {
       tx.onabort = () => fail(tx.error);
     });
   }
-  async save(desk: ColabOneDramaDesk, photos: Record<string, string>) {
+  async hasImported(sha256: string) {
+    if (!this.db) throw new Error("本机存储不可用");
+    const db = this.db;
+    return new Promise<boolean>((ok, fail) => {
+      const tx = db.transaction("desk");
+      const receipt = tx.objectStore("desk").getKey("inbox." + sha256);
+      tx.oncomplete = () => ok(receipt.result !== undefined);
+      tx.onabort = () => fail(tx.error);
+    });
+  }
+  async save(
+    desk: ColabOneDramaDesk,
+    photos: Record<string, string>,
+    inboxHash?: string,
+  ) {
     if (!this.db) throw new Error("本机存储不可用");
     const data = JSON.parse(JSON.stringify(desk));
     const db = this.db;
     await new Promise<void>((ok, fail) => {
       const tx = db.transaction(["desk", "photos"], "readwrite");
+      tx.oncomplete = () => ok();
+      tx.onabort = () => fail(tx.error);
       // Keep every version restorable. A cancelled cast edit never goes to disk.
       const store = tx.objectStore("photos");
       const required = photoKeys(data);
+      const shelf = tx.objectStore("desk");
+      shelf.put(data, "active");
+      // Commit the receipt with the edit list and every photo. A later delete
+      // only changes "active", while an aborted import remains retryable.
+      if (inboxHash) shelf.add(true, "inbox." + inboxHash);
       const keys = store.getAllKeys();
       keys.onsuccess = () => {
         for (const id of keys.result) {
@@ -70,9 +91,6 @@ export class ColabOneDramaStorage {
           if (photos[id]) store.put(photos[id], id);
         }
       };
-      tx.objectStore("desk").put(data, "active");
-      tx.oncomplete = () => ok();
-      tx.onabort = () => fail(tx.error);
     });
   }
   close() {
@@ -109,10 +127,16 @@ export async function colabOneDramaPhoto(file: File) {
 }
 
 // Rasterize with local system fonts, so CJK text works on minimal GPU images.
-export function colabOneDramaCard(text: string, format: "9:16" | "16:9") {
+export function colabOneDramaCard(
+  text: string,
+  format: "9:16" | "16:9",
+  hd = false,
+) {
   const canvas = document.createElement("canvas");
-  canvas.width = format === "9:16" ? 768 : 1344;
-  canvas.height = format === "9:16" ? 1344 : 768;
+  const short = hd ? 1080 : 768,
+    long = hd ? 1920 : 1344;
+  canvas.width = format === "9:16" ? short : long;
+  canvas.height = format === "9:16" ? long : short;
   const ctx = canvas.getContext("2d")!;
   const w = canvas.width,
     h = canvas.height;
@@ -121,7 +145,7 @@ export function colabOneDramaCard(text: string, format: "9:16" | "16:9") {
   ctx.fillStyle = "#fff";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  let size = 56,
+  let size = hd ? 79 : 56,
     lines: string[] = [];
   do {
     ctx.font = "500 " + size + "px sans-serif";

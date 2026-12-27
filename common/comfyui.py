@@ -1100,8 +1100,18 @@ class WorkflowRunRequest(BaseModel):
     overrides: dict[str, str | int | float | bool] = Field(default_factory=dict)
     inputs: dict[str, str] = Field(default_factory=dict)
     hf_token: str = Field(default="", max_length=512, repr=False)
+    minimax_api_key: str = Field(default="", max_length=512, pattern=r"^[!-~]*$", repr=False, exclude=True)
+    minimax_region: Literal["", "cn", "global"] = Field(default="", exclude=True)
     auto_release_after_sync: StrictBool = False
     skip_auto_release: StrictBool = False
+
+    @model_validator(mode="after")
+    def check_regeneration_credentials(self) -> WorkflowRunRequest:
+        if self.minimax_api_key or self.minimax_region:
+            if self.workflow_id != "short-drama-h3" or self.skip_auto_release:
+                raise ValueError("仅机主可在短剧片场使用 MiniMax 再生成")
+            colabone_short_drama_request(self)
+        return self
 
     @field_validator("hf_token")
     @classmethod
@@ -1498,6 +1508,8 @@ class ColabOneShortDramaSpec(BaseModel):
     project_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     title: str = Field(min_length=1, max_length=120)
     quality: Literal["draft", "final"]
+    delivery: Literal["", "sr1080", "h3_1080"] = ""
+    h3_confirmed: StrictBool = False
     reuse_draft_audio: bool = False
     aspect_ratio: Literal["16:9", "9:16"] = "9:16"
     style: str = Field(default="", max_length=400)
@@ -1505,6 +1517,10 @@ class ColabOneShortDramaSpec(BaseModel):
 
     @model_validator(mode="after")
     def check_shots(self) -> ColabOneShortDramaSpec:
+        if self.delivery and self.quality != "final":
+            raise ValueError("仅正式版可输出 1080P")
+        if self.h3_confirmed != (self.delivery == "h3_1080"):
+            raise ValueError("MiniMax 官方再生成需要单独确认本次费用")
         if self.reuse_draft_audio and self.quality != "final":
             raise ValueError("仅正式版可以沿用初剪原声")
         if len({shot.shot_id for shot in self.shots}) != len(self.shots):
@@ -1514,6 +1530,12 @@ class ColabOneShortDramaSpec(BaseModel):
 
 def colabone_short_drama_request(req: WorkflowRunRequest) -> tuple[ColabOneShortDramaSpec, set[str]]:
     episode = ColabOneShortDramaSpec.model_validate_json(str(req.overrides.get("pipeline.episode_json") or ""))
+    if episode.delivery == "h3_1080":
+        if (req.workflow_id != "short-drama-h3" or req.skip_auto_release
+                or not req.minimax_api_key or not req.minimax_region):
+            raise ValueError("请由机主在短剧片场配置 MiniMax API Key 后确认本次再生成")
+    elif req.minimax_api_key or req.minimax_region:
+        raise ValueError("仅 MiniMax 官方再生成可使用专用凭据")
     refs = [ref for shot in episode.shots for ref in shot.media()]
     return episode, _storyboard_input_ids(req, refs)
 

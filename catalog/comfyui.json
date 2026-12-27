@@ -5014,7 +5014,7 @@
     {
       "id": "short-drama-h3",
       "name": "短剧片场 · MiniMax H3",
-      "description": "选好角色，粘贴剧情与台词，按镜头排练。每镜最多参考 9 张图，先看有声初剪，再用原分镜精制 768P 短剧。",
+      "description": "选好角色，粘贴剧情与台词，按镜头排练。每镜最多参考 9 张图，先看有声初剪，再用原分镜制作 768P 或 1080P 成片。",
       "source": "builtin",
       "min_vram_mib": 22528,
       "min_disk_mib": 45056,

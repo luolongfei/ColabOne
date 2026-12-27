@@ -55,6 +55,17 @@ export interface ColabOneDramaCatalogRole {
   photos: ColabOneDramaCatalogPhoto[];
 }
 
+export interface ColabOneDramaInbox {
+  files: ColabOneDramaInboxFile[];
+  skipped: number;
+}
+
+export interface ColabOneDramaInboxFile {
+  name: string;
+  size: number;
+  sha256: string;
+}
+
 /** ColabOneLogDrawerState reports the current native standalone log window state. */
 export interface ColabOneLogDrawerState {
   open: boolean;
@@ -659,6 +670,8 @@ export const ColabOneDesktop = {
   deleteOutputShare: bind<[string], ColabOneOutputShareListState>("ColabOneDesktop.DeleteOutputShare", (shareID: string) => [shareID]),
   /** DeleteWorkflowShare permanently removes a workflow share link record and invalidates its active guests. */
   deleteWorkflowShare: bind<[string], ColabOneWorkflowShareListState>("ColabOneDesktop.DeleteWorkflowShare", (shareID: string) => [shareID]),
+  dramaInbox: bind<[], ColabOneDramaInbox>("ColabOneDesktop.DramaInbox", () => []),
+  dramaInboxChunk: bind<[string, number], string>("ColabOneDesktop.DramaInboxChunk", (name: string, offset: number) => [name, offset]),
   /** DramaLibrary refreshes a read-only catalog without importing a project or changing any cast. */
   dramaLibrary: bind<[string], ColabOneDramaCatalog>("ColabOneDesktop.DramaLibrary", (action: string) => [action]),
   /**

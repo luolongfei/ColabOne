@@ -472,6 +472,11 @@ func (c *ColabOneController) handleOneShotStart(ctx context.Context, payload map
 	if c.comfy == nil {
 		return nil, errors.New("ComfyValidator 未配置")
 	}
+	if delivery, err := colabOneDramaRunDelivery(payload); err != nil {
+		return nil, err
+	} else if delivery == "h3_1080" {
+		return nil, errors.New(colabOneDramaOwnerOnly)
+	}
 	if colabCreds, ok := c.vault.Get("colab"); !ok || !asBool(colabCreds) {
 		return nil, errors.New("请先登录 Google 账号后再使用即跑即释")
 	}

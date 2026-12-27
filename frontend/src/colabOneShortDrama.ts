@@ -107,20 +107,27 @@ export interface ColabOneDramaPlan {
   shots: ColabOneDramaShot[];
 }
 export type ColabOneDramaPass = "draft" | "final" | "trial" | "audition";
+// The original 768P pass keeps the portable "final" key. Delivery belongs
+// to a take, never to the shot plan used for draft matching or retakes.
+export type ColabOneDramaDelivery = "final" | "sr1080" | "h3_1080";
 export type ColabOneDramaVersion = {
   task: string;
   runtimeId?: string;
   pass: ColabOneDramaPass;
+  delivery?: Exclude<ColabOneDramaDelivery, "final">;
   plan: ColabOneDramaPlan;
   output?: string;
 };
+export function colabOneDramaVersionKey(v: ColabOneDramaVersion) {
+  return v.pass === "final" ? (v.delivery ?? "final") : v.pass;
+}
 export interface ColabOneDramaProject extends ColabOneDramaPlan {
   // Private to this local project, excluded from portable plans and renders.
   director?: import("./colabOneDramaDirectorRun").ColabOneDirectorSession;
   selectedTask?: string;
   pendingLinks?: {
     plan: ColabOneDramaPlan;
-    ids: Partial<Record<"draft" | "final", string>>;
+    ids: Partial<Record<"draft" | ColabOneDramaDelivery, string>>;
   };
   step: number;
   index: number;

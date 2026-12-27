@@ -3122,6 +3122,8 @@ class ColabOneComfyManager:
     def run_workflow(self, task, request: WorkflowRunRequest) -> list[dict]:
         from server.runtime import ColabOneCancelledError, _scrub_secret_text
 
+        raw_minimax = (request.get("minimax_api_key") if isinstance(request, dict)
+                       else getattr(request, "minimax_api_key", ""))
         raw_token = (
             request.get("hf_token", "")
             if isinstance(request, dict) and isinstance(request.get("hf_token"), str)
@@ -3135,7 +3137,7 @@ class ColabOneComfyManager:
             )
         except Exception as exc:
             raw_msg = str(exc) or type(exc).__name__
-            scrubbed = _scrub_secret_text(raw_msg, raw_token)
+            scrubbed = _scrub_secret_text(raw_msg, raw_token, raw_minimax)
             if scrubbed != raw_msg:
                 raise ValueError(scrubbed) from None
             raise
@@ -3182,7 +3184,7 @@ class ColabOneComfyManager:
             raise
         except Exception as exc:
             raw_msg = str(exc) or type(exc).__name__
-            scrubbed = _scrub_secret_text(raw_msg, raw_token, hf_token)
+            scrubbed = _scrub_secret_text(raw_msg, raw_token, hf_token, raw_minimax)
             if scrubbed != raw_msg:
                 if isinstance(exc, ValueError):
                     raise ValueError(scrubbed) from None

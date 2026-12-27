@@ -16701,6 +16701,14 @@ export const EXACT_MESSAGES: Record<string, ColabOneLocaleTable> = {
     "ショートドラマスタジオ · MiniMax H3",
     "숏드라마 스튜디오 · MiniMax H3",
   ),
+  "选好角色，粘贴剧情与台词，按镜头排练。每镜最多参考 9 张图，先看有声初剪，再用原分镜制作 768P 或 1080P 成片。": row(
+    "选好角色，粘贴剧情与台词，按镜头排练。每镜最多参考 9 张图，先看有声初剪，再用原分镜制作 768P 或 1080P 成片。",
+    "Choose a cast, paste your story and rehearse each shot with up to 9 reference images. Review the rough cut with sound before rendering the same storyboard at 768p or 1080p.",
+    "選好角色，貼上劇情與台詞，逐鏡排練。每鏡最多參考 9 張圖，先看有聲初剪，再按原分鏡製作 768P 或 1080P 成片。",
+    "選好角色，貼上劇情與對白，逐鏡排練。每鏡最多參考 9 張圖，先看有聲初剪，再按原分鏡製作 768P 或 1080P 成片。",
+    "配役を決めて物語と台詞を貼り付け、各カットに最大 9 枚の参考画像を使えます。音声付きの仮編集を確認し、同じ絵コンテで 768p または 1080p の本編を制作します。",
+    "배역을 정하고 줄거리와 대사를 붙여 넣으세요. 컷마다 참고 이미지 최대 9장을 사용하며, 사운드가 포함된 가편집본을 확인한 후 같은 콘티로 768p 또는 1080p 영상을 만듭니다.",
+  ),
   "选好角色，粘贴剧情与台词，按镜头排练。每镜最多参考 9 张图，先看有声初剪，再用原分镜精制 768P 短剧。": row(
     "选好角色，粘贴剧情与台词，按镜头排练。每镜最多参考 9 张图，先看有声初剪，再用原分镜精制 768P 短剧。",
     "Choose a cast, paste your story and rehearse each shot with up to 9 reference images. Review the rough cut with sound before rendering the same storyboard at 768p.",

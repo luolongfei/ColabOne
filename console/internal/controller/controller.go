@@ -128,6 +128,7 @@ type ColabOneController struct {
 	// Lock ordering: modelImportMu / vaultConfigMu -> persistMu -> mu -> monitorMu (never invert).
 	modelImportMu            sync.Mutex
 	vaultConfigMu            sync.Mutex
+	h3Grant                  colabOneDramaH3Grant // protected by vaultConfigMu
 	persistMu                sync.Mutex
 	mu                       sync.Mutex
 	settings                 map[string]any

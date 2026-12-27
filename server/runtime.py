@@ -880,7 +880,9 @@ def _build_workflow_task_summary(
         summary = " · ".join(parts)
     elif pipeline_kind == "short_drama":
         episode, _ = colabone_short_drama_request(req)
-        quality = "480P 初剪" if episode.quality == "draft" else "768P 正式版"
+        quality = {"sr1080": "1080P 正式版 · Colab 超分", "h3_1080": "1080P 正式版 · MiniMax 再生成"}.get(
+            episode.delivery, "480P 初剪" if episode.quality == "draft" else "768P 正式版",
+        )
         summary = f"{quality} · {len(episode.shots)} 镜 · {sum(s.duration_seconds for s in episode.shots)} 秒"
     elif pipeline_kind == "digital_human":
         audio_source = str(overrides.get("pipeline.audio_source") or "").strip().lower()
@@ -1739,6 +1741,7 @@ class ColabOneRuntime:
                 "comfyui_short_drama_audio_guide",
                 "comfyui_short_drama_views",
                 "comfyui_short_drama_line_cue",
+                "comfyui_short_drama_1080p",
                 "comfyui_anime_gen",
                 "comfyui_anime_gen_task_id",
                 "comfyui_audio_extract",
@@ -6274,7 +6277,7 @@ class ColabOneRuntime:
                     final_state = "failed"
                     raw_msg = str(exc) or type(exc).__name__
                     scrubbed = _scrub_secret_text(
-                        raw_msg, raw_token_secret, token_secret
+                        raw_msg, raw_token_secret, token_secret, getattr(req, "minimax_api_key", "")
                     )
                     if len(scrubbed) > 500:
                         final_error = f"{scrubbed[:140]} ... {scrubbed[-355:]}"
@@ -7231,7 +7234,8 @@ class ColabOneRuntime:
             )
         except Exception as exc:
             raw_msg = str(exc) or type(exc).__name__
-            scrubbed = _scrub_secret_text(raw_msg, raw_token_secret)
+            key = request_data.get("minimax_api_key") if isinstance(request_data, dict) else ""
+            scrubbed = _scrub_secret_text(raw_msg, raw_token_secret, key)
             if scrubbed != raw_msg:
                 raise ValueError(scrubbed) from None
             raise

@@ -39,6 +39,7 @@ import {
 } from "@phosphor-icons/vue";
 import {
   colabOneCommand,
+  isColabOneDesktopRuntime,
   colabOneExportWorkflowOutput,
   colabOneOutputPreviewURL,
 } from "./api";
@@ -49,6 +50,7 @@ import {
   colabOneDramaCard,
   ColabOneDramaStorage,
 } from "./colabOneDramaStorage";
+import ColabOneDramaDeliveryPanel from "./ColabOneDramaDelivery.vue";
 import ColabOneDramaProjects from "./ColabOneDramaProjects.vue";
 import ColabOneDramaFrames from "./ColabOneDramaFrames.vue";
 import ColabOneDramaCastPreview from "./ColabOneDramaCastPreview.vue";
@@ -94,6 +96,8 @@ import {
   colabOneDramaRemove,
   colabOneDramaMatches,
   colabOneDramaPayload,
+  colabOneDramaVersionKey,
+  type ColabOneDramaDelivery,
   colabOneDramaVisual,
   colabOneDramaKinds,
   type ColabOneDramaDesk,
@@ -106,6 +110,10 @@ import {
   type ColabOneDramaVersion,
 } from "./colabOneShortDrama";
 import type { ColabOneSnapshot, ColabOneAIProvidersState } from "./types";
+import {
+  colabOneCheckDramaPhotos,
+  colabOneImportDramaInbox,
+} from "./colabOneDramaInbox";
 import {
   colabOneKeepDramaCast,
   colabOneDramaLibrary,
@@ -325,6 +333,32 @@ onMounted(async () => {
   } catch {
     saveState.value = "无法访问本机存储，当前仅临时编辑";
   }
+  if (canSave) {
+    try {
+      const imported = await colabOneImportDramaInbox(
+        props,
+        db,
+        desk.value,
+        photos,
+        () => outputs.value,
+        () => disposed,
+        (text) => (notice.value = text),
+      );
+      if (disposed) return;
+      notice.value = "";
+      if (imported.added)
+        toast("已将 " + imported.added + " 个本机工程加入「我的工程」");
+      if (imported.failed)
+        error.value = imported.storageFull
+          ? "本机存储空间不足，请腾出空间后重新打开短剧片场。"
+          : imported.failed + " 个本机工程未能导入，请检查工程文件后重新打开短剧片场。";
+      if (desk.value.projects.some((project) => project.pendingLinks))
+        emit("sync");
+    } catch {
+      error.value = "无法读取本机工程目录，重新打开短剧片场可重试。";
+    }
+  }
+  if (disposed) return;
   ready.value = true;
   for (const project of desk.value.projects)
     colabOneKeepDramaCast(desk.value, project.roles);
@@ -388,6 +422,8 @@ function go(i: number) {
   if (i === 2) {
     const latest =
       pendingCut.value ||
+      finalCut.value ||
+      (selectedDelivery.value && draft.value) ||
       activeVersions.value.find((v) => matched(v) && outputOf(v));
     currentTask.value = latest?.task || "";
     seek(p.value.index);
@@ -473,14 +509,7 @@ async function importProject(file?: File) {
       new Set(desk.value.projects.map((item) => item.id)),
       outputs.value,
     );
-    for (const url of Object.values(next.photos)) {
-      if (disposed) return;
-      const image = new Image();
-      image.src = url;
-      await image.decode();
-      if (!image.naturalWidth || !image.naturalHeight)
-        throw new Error("工程中的图片已损坏。");
-    }
+    await colabOneCheckDramaPhotos(next.photos, () => disposed);
     if (disposed) return;
     Object.assign(photos, next.photos);
     colabOneKeepDramaCast(desk.value, next.project.roles);
@@ -1585,6 +1614,8 @@ function seek(i: number) {
 const labels = {
   draft: "初剪 · 480P",
   final: "正式版 · 768P",
+  sr1080: "正式版 · 1080P 超分",
+  h3_1080: "正式版 · 1080P 再生成",
   trial: "单镜试演",
   audition: "角色试镜",
 };
@@ -1606,11 +1637,6 @@ const matched = (v: ColabOneDramaVersion) =>
 const draft = computed(() =>
   activeVersions.value.find(
     (v) => v.pass === "draft" && matched(v) && outputOf(v),
-  ),
-);
-const finalCut = computed(() =>
-  activeVersions.value.find(
-    (v) => v.pass === "final" && matched(v) && outputOf(v),
   ),
 );
 // The run command can resolve before the next task snapshot arrives.
@@ -1637,6 +1663,40 @@ const version = computed(
     pendingCut.value ||
     activeVersions.value.find((v) => matched(v) && outputOf(v)),
 );
+const supportsHD = computed(
+  () =>
+    !!props.state.runtime.capabilities?.includes("comfyui_short_drama_1080p"),
+);
+const officialAllowed = computed(
+  () => !props.share && props.allowExternal && isColabOneDesktopRuntime(),
+);
+const selectedDelivery = ref<ColabOneDramaDelivery>();
+const deliveryPanel = ref<InstanceType<typeof ColabOneDramaDeliveryPanel>>();
+watch(
+  () => p.value.id,
+  () => {
+    selectedDelivery.value = undefined;
+  },
+);
+const delivery = computed<ColabOneDramaDelivery>(() => {
+  const choice = selectedDelivery.value ?? version.value?.delivery ?? "final";
+  return choice === "h3_1080" && !officialAllowed.value ? "final" : choice;
+});
+const finalCut = computed(() =>
+  activeVersions.value.find(
+    (v) =>
+      colabOneDramaVersionKey(v) === delivery.value &&
+      matched(v) &&
+      outputOf(v),
+  ),
+);
+function selectDelivery(value: ColabOneDramaDelivery) {
+  if (busy.value || (value === "h3_1080" && !officialAllowed.value)) return;
+  selectedDelivery.value = value;
+  error.value = "";
+  const take = finalCut.value || draft.value;
+  if (take) showVersion(take);
+}
 const result = computed(() => version.value && outputOf(version.value));
 const task = computed(() => version.value && taskOf(version.value));
 const working = computed(() => !!version.value && inProgress(version.value));
@@ -1793,6 +1853,7 @@ watch(
   },
 );
 function showVersion(v: ColabOneDramaVersion) {
+  if (v.pass === "final") selectedDelivery.value = v.delivery ?? "final";
   if (v.task === currentTask.value && reviewing.value) return;
   const player = video.value;
   compareAt =
@@ -1913,6 +1974,7 @@ async function shoot(
     signal: AbortSignal;
     replacements?: { plan: ColabOneDramaPlan; indices: number[] };
   },
+  requested?: ColabOneDramaDelivery,
 ) {
   if (busy.value && !execution) return;
   if (!execution && pass === "draft" && !retake && revisedDraft.value)
@@ -1929,10 +1991,29 @@ async function shoot(
   }
   if (!canShoot.value) return fail(blocked.value);
   if (pass === "final" && !draft.value) return fail("请先生成当前分镜的初剪。");
+  const hd =
+    requested === "sr1080" || requested === "h3_1080" ? requested : undefined;
+  const paid = hd === "h3_1080";
+  if (pass === "final") {
+    if (
+      !requested ||
+      requested !== delivery.value ||
+      !deliveryPanel.value?.ready
+    )
+      return fail("请重新确认成品规格。");
+    if (hd && !supportsHD.value)
+      return fail("请先热更新远端服务以制作 1080P。");
+    if (paid && !officialAllowed.value)
+      return fail("请在机主桌面端确认付费生成。");
+  } else if (requested) return;
   const target = p.value;
   const runtime = props.state.runtime.id;
   const isCurrent = () =>
-    !disposed && p.value === target && props.state.runtime.id === runtime;
+    !disposed &&
+    p.value === target &&
+    props.state.runtime.id === runtime &&
+    (!hd || (supportsHD.value && hd === delivery.value)) &&
+    (!paid || officialAllowed.value);
   error.value = "";
   busy.value = "正在准备参考图";
   try {
@@ -1949,7 +2030,7 @@ async function shoot(
       plan,
       pass === "final" ? "final" : "draft",
       photo,
-      (text) => colabOneDramaCard(text, plan.format),
+      (text) => colabOneDramaCard(text, plan.format, !!hd),
     );
     // Pre-update runtimes forbid unknown shot fields. Keep the same image order on both.
     if (!supportsViewHints.value)
@@ -1979,8 +2060,21 @@ async function shoot(
     if (!isCurrent()) throw new Error("实例已切换，请重新提交。");
     if (pass === "final" && audioGuideAvailable.value && reuseAudio.value)
       cleanPayload.reuse_draft_audio = true;
+    if (hd) cleanPayload.delivery = hd;
+    if (paid) cleanPayload.h3_confirmed = true;
     const json = JSON.stringify(cleanPayload);
     if (json.length > 195000) throw new Error("分镜过长，请拆分为多集。");
+    let authorization: string | undefined;
+    if (paid) {
+      busy.value = "正在确认本次云端生成";
+      const receipt = await colabOneCommand<{ authorization: string }>(
+        "short_drama.h3_authorize",
+        { episode_json: json, inputs: extraInputs },
+      );
+      if (!isCurrent() || !receipt?.authorization)
+        throw new Error("本次付费授权无效，请重新确认。");
+      authorization = receipt.authorization;
+    }
     busy.value = "正在提交拍摄任务";
     const res = await colabOneCommand<{ id?: string; task?: { id: string } }>(
       "comfyui.run",
@@ -1989,6 +2083,7 @@ async function shoot(
         overrides: { "pipeline.episode_json": json },
         inputs: extraInputs,
         _run_meta: { workflow_name: "短剧片场 · MiniMax H3" },
+        ...(authorization ? { _h3_authorization: authorization } : {}),
         ...(props.autoRelease ? { auto_release_after_sync: true } : {}),
       },
     );
@@ -2004,7 +2099,13 @@ async function shoot(
     syncTimer = window.setTimeout(() => {
       awaitingSync.value = "";
     }, 15000);
-    target.versions.unshift({ task: id, pass, plan, runtimeId: runtime });
+    target.versions.unshift({
+      task: id,
+      pass,
+      plan,
+      runtimeId: runtime,
+      ...(hd ? { delivery: hd } : {}),
+    });
     if (target.versions.length > 40) target.versions.length = 40;
     if (!isCurrent()) return;
     currentTask.value = id;
@@ -2652,6 +2753,14 @@ const clock = (time: number) =>
                   <p>
                     480P 初剪与 768P
                     正式版沿用分镜、台词、时长和参考图，重新生成动作。在支持原声引导的设备上，可以沿用同一台设备的初剪声音。首尾帧和多参考镜头按需下载对应权重，混用两种模式需要更多磁盘空间。
+                  </p>
+                  <p>
+                    确认初剪后可选 1080P。Colab 超分会在当前 GPU 上提升 768P
+                    原画清晰度，无额外 API 费用。<template
+                      v-if="officialAllowed"
+                      >也可选择 MiniMax 付费再生成，由官方生成 2K 画面后缩至
+                      1080P，每次单独确认。</template
+                    >
                   </p>
                   <p v-if="supportsViewHints">
                     每镜最多 9 张图。初剪按对白和演员人数使用 8、12 或 16
@@ -4145,7 +4254,13 @@ const clock = (time: number) =>
               <section v-else-if="watchable && frame.sh">
                 <div class="co-row co-between co-hero" v-if="reviewing">
                   <div>
-                    <h2>{{ version ? labels[version.pass] : "检查分镜" }}</h2>
+                    <h2>
+                      {{
+                        version
+                          ? labels[colabOneDramaVersionKey(version)]
+                          : "检查分镜"
+                      }}
+                    </h2>
                     <p>
                       {{ singleReview ? version?.plan.title : p.title }} ·
                       {{ p.format }} · {{ scenes.length }} 镜 ·
@@ -4537,7 +4652,9 @@ const clock = (time: number) =>
                         :class="{ 'is-current': version?.task === v.task }"
                         @click="showVersion(v)"
                       >
-                        <PhFilmSlate /><b>{{ labels[v.pass] }}</b
+                        <PhFilmSlate /><b>{{
+                          labels[colabOneDramaVersionKey(v)]
+                        }}</b
                         ><span>{{ matched(v) ? "当前分镜" : "恢复这版" }}</span>
                       </button>
                     </div>
@@ -4560,6 +4677,27 @@ const clock = (time: number) =>
                     前往算力
                   </button>
                 </div>
+                <ColabOneDramaDeliveryPanel
+                  v-if="
+                    reviewing &&
+                    !singleReview &&
+                    draft &&
+                    !showingOldTake &&
+                    !pendingCut
+                  "
+                  :key="JSON.stringify([p.id, draft.task, state.runtime.id])"
+                  ref="deliveryPanel"
+                  :plan="p"
+                  :delivery="delivery"
+                  :supported="supportsHD"
+                  :official-allowed="officialAllowed"
+                  :share="share"
+                  :complete="!!finalCut"
+                  :disabled="!!busy || working"
+                  @change="selectDelivery"
+                  @upgrade="emit('upgrade')"
+                  @submit="shoot('final', false, undefined, $event)"
+                />
                 <div class="co-foot">
                   <span v-if="showingOldTake" class="co-hint"
                     >当前正在对比上一条。</span
@@ -4667,7 +4805,9 @@ const clock = (time: number) =>
                     }}
                   </button>
                   <button
-                    v-else-if="finalCut && result && version?.pass === 'final'"
+                    v-else-if="
+                      finalCut && result && version?.task === finalCut.task
+                    "
                     class="co-btn co-primary"
                     @click="canDownload ? download() : go(1)"
                   >
@@ -4683,10 +4823,11 @@ const clock = (time: number) =>
                   <button
                     v-else-if="draft"
                     class="co-btn co-primary"
-                    :disabled="!canShoot || working"
-                    @click="shoot('final')"
+                    :disabled="!canShoot || !deliveryPanel?.ready"
+                    @click="deliveryPanel?.request()"
                   >
-                    <PhCheck />确认初剪，制作正式版 · 768P
+                    <PhCheck />确认初剪，制作正式版 ·
+                    {{ delivery === "final" ? "768P" : "1080P" }}
                   </button>
                   <button
                     v-else
@@ -4707,11 +4848,12 @@ const clock = (time: number) =>
                       markedTakes.length
                     "
                     class="co-btn co-quiet co-small"
-                    :disabled="!canShoot || working"
+                    :disabled="!canShoot || !deliveryPanel?.ready"
                     title="沿用当前初剪，保留重拍标记"
-                    @click="shoot('final')"
+                    @click="deliveryPanel?.request()"
                   >
-                    确认初剪，制作正式版 · 768P
+                    确认初剪，制作正式版 ·
+                    {{ delivery === "final" ? "768P" : "1080P" }}
                   </button>
                 </div>
               </section>

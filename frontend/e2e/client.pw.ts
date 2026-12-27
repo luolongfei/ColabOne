@@ -15349,6 +15349,7 @@ test("community version picker add-to-mine works while GPU is starting and shows
 async function openShortDramaStudio(
   page: import("@playwright/test").Page,
   create = true,
+  finishCuts = false,
 ) {
   const template = JSON.parse(
     fs.readFileSync(
@@ -15357,7 +15358,8 @@ async function openShortDramaStudio(
     ),
   ).templates.find((t: any) => t.id === "short-drama-h3");
   await mock(page, true);
-  await page.evaluate((t) => {
+  const settings = { t: template, finishCuts };
+  await page.evaluate(({ t, finishCuts }) => {
     const w = window as any;
     const state = w.__state;
     state.workflows = [t];
@@ -15421,10 +15423,8 @@ async function openShortDramaStudio(
       ) {
         w.__calls.push(req);
         const id = "task-" + w.__calls.length;
-        if (
-          JSON.parse(req.payload.overrides["pipeline.episode_json"]).quality ===
-          "final"
-        ) {
+        const cut = JSON.parse(req.payload.overrides["pipeline.episode_json"]);
+        if (cut.quality === "final" && !finishCuts) {
           state.runtime.tasks.unshift({
             id,
             kind: "comfyui_run",
@@ -15444,7 +15444,10 @@ async function openShortDramaStudio(
           kind: "video",
           extension: "mp4",
           mime: "video/mp4",
-          filename: "rough.mp4",
+          filename:
+            cut.quality === "final"
+              ? (cut.delivery || "native") + ".mp4"
+              : "rough.mp4",
           size: 256,
           created_at: Date.now() / 1000,
           storage: "runtime",
@@ -15453,7 +15456,7 @@ async function openShortDramaStudio(
       }
       return previous(method, ...args);
     };
-  }, template);
+  }, settings);
   await navItem(page, "ComfyUI").click();
   const card = page
     .locator('[data-workflow-entry-key="short-drama-h3"]')
@@ -15468,6 +15471,191 @@ async function openShortDramaStudio(
   ).toBeVisible();
   return { studio, card };
 }
+
+async function shootShortDramaSample(
+  studio: import("@playwright/test").Locator,
+) {
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill("候车室里空无一人。");
+  await click("按原文分镜");
+  await click("生成初剪");
+  const choice = antSelect(studio, "成品规格");
+  await expect(choice).toContainText("768P · H3 原画");
+  return {
+    click,
+    choice,
+    submit: studio.getByRole("button", { name: /确认初剪，制作正式版/ }),
+  };
+}
+
+test("Short Drama Studio requires a capable runtime for 1080P and keeps legacy final payloads unchanged", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page);
+  const { choice, submit } = await shootShortDramaSample(studio);
+  await chooseAntOption(page, choice, "Colab 超分");
+  await expect(studio.getByText(/当前远端服务需热更新/)).toBeVisible();
+  await expect(submit).toBeDisabled();
+  await chooseAntOption(page, choice, "MiniMax 再生成");
+  await expect(studio.getByLabel("MiniMax API Key")).toHaveCount(0);
+  await expect(submit).toBeDisabled();
+  await chooseAntOption(page, choice, "H3 原画");
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
+  const cuts = await page.evaluate(() =>
+    (window as any).__calls
+      .filter((r: any) => r.action === "comfyui.run")
+      .map((r: any) =>
+        JSON.parse(r.payload.overrides["pipeline.episode_json"]),
+      ),
+  );
+  expect(cuts.map((c: any) => c.quality)).toEqual(["draft", "final"]);
+  for (const cut of cuts) {
+    expect(cut).not.toHaveProperty("delivery");
+    expect(cut).not.toHaveProperty("h3_confirmed");
+  }
+});
+
+test("Short Drama Studio distinguishes 1080P deliveries and gates each paid run without storing the key", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page, true, true);
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__state.runtime.capabilities.push(
+      "comfyui_short_drama_1080p",
+      "comfyui_short_drama_audio_guide",
+    );
+    let configured = false,
+      region = "cn";
+    const previous = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      const req = args[0];
+      if (
+        method === "ColabOneDesktop.Command" &&
+        req.action.startsWith("short_drama.h3_")
+      ) {
+        w.__calls.push(req);
+        if (req.action === "short_drama.h3_configure") {
+          configured = req.payload.api_key === "offline-test-value";
+          region = req.payload.region;
+        }
+        if (req.action === "short_drama.h3_authorize")
+          return JSON.stringify({ authorization: "single-use-test-value" });
+        return JSON.stringify({ configured, region });
+      }
+      return previous(method, ...args);
+    };
+  });
+  const calls = (action: string) =>
+    page.evaluate(
+      (a) =>
+        (window as any).__calls
+          .filter((r: any) => r.action === a)
+          .map((r: any) => r.payload),
+      action,
+    );
+  const { click, choice, submit } = await shootShortDramaSample(studio);
+  const heading = (name: string) =>
+    studio.getByRole("heading", { name, exact: true });
+  await chooseAntOption(page, choice, "Colab 超分");
+  await expect(submit).toContainText("1080P");
+  await expect(
+    studio.getByRole("checkbox", { name: /沿用初剪原声/ }),
+  ).toBeChecked();
+  await submit.click();
+  await expect(heading("正式版 · 1080P 超分")).toBeVisible();
+  await expect(
+    studio.getByRole("button", { name: "保存正式版" }),
+  ).toBeVisible();
+  expect(await calls("short_drama.h3_status")).toHaveLength(0);
+  await chooseAntOption(page, choice, "H3 原画");
+  await expect(heading("初剪 · 480P")).toBeVisible();
+  await expect(submit).toContainText("768P");
+  await submit.click();
+  await expect(heading("正式版 · 768P")).toBeVisible();
+  await chooseAntOption(page, choice, "MiniMax 再生成");
+  await expect(submit).toBeDisabled();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() => studio.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await chooseAntOption(page, antSelect(studio, "MiniMax 站点"), "国际站");
+  await studio.getByLabel("MiniMax API Key").fill("offline-test-value");
+  await click("保存到本机");
+  await expect(studio.getByText(/已配置 MiniMax 国际站/)).toBeVisible();
+  await submit.click();
+  const dialog = studio.getByRole("dialog");
+  await expect(dialog).toContainText("已送出的云端镜头取消后仍可能计费");
+  await expect(dialog).toContainText("参考素材");
+  await dialog.getByRole("button", { name: "取消" }).click();
+  expect(await calls("short_drama.h3_authorize")).toHaveLength(0);
+  expect(await calls("comfyui.run")).toHaveLength(3);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await submit.click();
+  await click("确认本次付费生成");
+  await expect(heading("正式版 · 1080P 再生成")).toBeVisible();
+  await click("移除本机密钥");
+  await expect(studio.getByLabel("MiniMax API Key")).toHaveValue("");
+  expect(await calls("short_drama.h3_configure")).toEqual([
+    { region: "global", api_key: "offline-test-value" },
+    { region: "global", api_key: "" },
+  ]);
+  await chooseAntOption(page, choice, "Colab 超分");
+  await expect(heading("正式版 · 1080P 超分")).toBeVisible();
+  await click("对比初剪");
+  await click("对比正式版");
+  await expect(heading("正式版 · 1080P 超分")).toBeVisible();
+  await studio.locator(".co-version").filter({ hasText: "再生成" }).click();
+  await expect(choice).toContainText("MiniMax 再生成");
+  const runs = await calls("comfyui.run");
+  const [draft, upscaled, native, paid] = runs.map((r: any) =>
+    JSON.parse(r.overrides["pipeline.episode_json"]),
+  );
+  expect(runs).toHaveLength(4);
+  expect(draft.quality).toBe("draft");
+  expect(upscaled).toMatchObject({
+    quality: "final",
+    delivery: "sr1080",
+    reuse_draft_audio: true,
+    shots: draft.shots,
+  });
+  expect(upscaled).not.toHaveProperty("h3_confirmed");
+  expect(native).not.toHaveProperty("delivery");
+  expect(paid).toMatchObject({
+    quality: "final",
+    delivery: "h3_1080",
+    h3_confirmed: true,
+    reuse_draft_audio: true,
+    shots: draft.shots,
+  });
+  for (const run of runs.slice(0, 3))
+    expect(run).not.toHaveProperty("_h3_authorization");
+  expect(await calls("short_drama.h3_authorize")).toEqual([
+    {
+      episode_json: runs[3].overrides["pipeline.episode_json"],
+      inputs: runs[3].inputs,
+    },
+  ]);
+  expect(runs[3]._h3_authorization).toBe("single-use-test-value");
+  expect(JSON.stringify(runs)).not.toContain("offline-test-value");
+  await studio.locator(".co-project").click();
+  const saved = page.waitForEvent("download");
+  await click("导出工程");
+  const exported = fs.readFileSync((await (await saved).path())!, "utf8");
+  expect(exported).not.toMatch(
+    /offline-test-value|single-use-test-value|h3_confirmed|_h3_authorization/,
+  );
+  expect(Object.keys(JSON.parse(exported).links).sort()).toEqual([
+    "draft",
+    "final",
+    "h3_1080",
+    "sr1080",
+  ]);
+});
 
 test("Short Drama Studio executing director edits an existing shot, retakes once and reviews the new cut", async ({
   page,
@@ -15917,6 +16105,95 @@ test("Short Drama Studio returns to the shelf, confirms each deletion and keeps 
   await expect(studio.getByText("开始第一部短剧")).toBeVisible();
   await click("角色库");
   await expect(studio.locator(".co-library-person")).toContainText("顾岚");
+});
+
+test("Short Drama Studio retries an aborted inbox transaction and respects a later deletion", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  const projects = studio.locator(".co-project-card");
+  const reopen = async () => {
+    await click("关闭短剧片场");
+    await expect(studio).toBeHidden();
+    await card.click();
+    await expect(studio.getByText("我的工程", { exact: true })).toBeVisible();
+  };
+  await click("返回工程列表");
+  await expect(studio.getByText("已保存到本机")).toBeVisible();
+  await click("关闭短剧片场");
+  await expect(studio).toBeHidden();
+  await page.evaluate(async () => {
+    const w = window as any;
+    const archive = {
+      format: "colabone.short-drama.v1",
+      plan: {
+        id: "episode",
+        title: "山间来信",
+        format: "16:9",
+        story: "天亮时，一封信落在了山顶。",
+        style: "",
+        roles: [
+          { id: "a", name: "夏叶", intro: "", personality: "", photos: ["p"] },
+        ],
+        shots: [],
+      },
+      media: {
+        p: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      },
+    };
+    const bytes = new TextEncoder().encode(JSON.stringify(archive));
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    const sha256 = Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join("");
+    const file = { name: "来信.colabone.json", size: bytes.length, sha256 };
+    const release = new Promise<void>((ok) => (w.__releaseInbox = ok));
+    const original = w.mygo.call;
+    w.__inboxReads = 0;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.DramaInbox")
+        return { files: [file], skipped: 0 };
+      if (method === "ColabOneDesktop.DramaInboxChunk") {
+        await release;
+        w.__inboxReads++;
+        const offset = args[1];
+        return btoa(String.fromCharCode(...bytes.slice(offset, offset + 86)));
+      }
+      return original(method, ...args);
+    };
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args);
+      if (this.name === "photos") {
+        IDBObjectStore.prototype.put = put;
+        this.transaction.abort();
+      }
+      return request;
+    };
+  });
+  await card.click();
+  await expect(studio.getByRole("status")).toContainText("正在导入本机工程");
+  await page.evaluate(() => (window as any).__releaseInbox());
+  await expect(studio.getByRole("alert")).toContainText("未能导入");
+  await expect(projects).toHaveCount(1);
+  await reopen();
+  await expect(projects).toHaveCount(2);
+  await expect(projects.first()).toContainText("山间来信");
+  await expect(projects.first()).toContainText("上次打开");
+  const reads = () => page.evaluate(() => (window as any).__inboxReads);
+  const transferred = await reads();
+  await reopen();
+  await expect(projects).toHaveCount(2);
+  await expect(projects.first().locator("img")).toBeVisible();
+  await click("删除工程《山间来信》");
+  await click("确认删除");
+  await expect(projects).toHaveCount(1);
+  await reopen();
+  await expect(projects).toHaveCount(1);
+  await expect(projects).toHaveText(/未命名短剧/);
+  expect(await reads()).toBe(transferred);
 });
 
 test("Short Drama Studio keeps the project on disk when a confirmed delete fails", async ({

@@ -4,6 +4,7 @@ import {
   colabOneDramaDirection,
   colabOneDramaShot,
   colabOneDramaSnapshot,
+  colabOneDramaVersionKey,
   colabOneDramaPayload,
 } from "./colabOneShortDrama";
 import {
@@ -118,6 +119,52 @@ it("restores late library links once and keeps them tied to the imported cut", a
   expect(project.versions[0].task).toBe("late");
   expect(project.versions[0].plan.shots[0].desc).toBe("她停了下来。");
   expect(await saved()).toEqual({});
+});
+it("keeps separate 768P, upscaled and regenerated cuts through late restores without carrying payment state", async () => {
+  const { p, photos } = example();
+  const plan = colabOneDramaSnapshot(p);
+  for (const delivery of [undefined, "sr1080", "h3_1080"] as const) {
+    const task = delivery || "native";
+    p.versions.push({ task, pass: "final", delivery, plan, output: task });
+  }
+  const blob = colabOneDramaFile(p, photos);
+  const data = JSON.parse(await blob.text());
+  expect(data.links).toEqual({
+    draft: "clip",
+    final: "native",
+    sr1080: "sr1080",
+    h3_1080: "h3_1080",
+  });
+  expect(data.plan).not.toHaveProperty("delivery");
+  const { project, photos: media } = await colabOneOpenDramaFile(
+    blob,
+    new Set(),
+    [{ id: "native" }, { id: "clip" }],
+  );
+  expect(project.pendingLinks?.ids).toEqual({
+    sr1080: "sr1080",
+    h3_1080: "h3_1080",
+  });
+  expect(
+    JSON.parse(await colabOneDramaFile(project, media).text()).links,
+  ).toEqual(data.links);
+  for (const id of ["sr1080", "h3_1080"])
+    colabOneRestoreDramaLinks(project, [{ id }]);
+  expect(project.pendingLinks).toBeUndefined();
+  expect(project.versions.map(colabOneDramaVersionKey)).toEqual([
+    "final",
+    "draft",
+    "sr1080",
+    "h3_1080",
+  ]);
+  expect(project.versions.filter((v) => v.pass === "final")).toHaveLength(3);
+  expect(
+    JSON.parse(await colabOneDramaFile(project, media).text()).links,
+  ).toEqual(data.links);
+  data.links.sr1080 = "native";
+  await expect(
+    colabOneOpenDramaFile(new Blob([JSON.stringify(data)]), new Set(), []),
+  ).rejects.toThrow();
 });
 it("preserves current direction across photo and role remapping, drops stale notes on export", async () => {
   const { p, photos } = example();

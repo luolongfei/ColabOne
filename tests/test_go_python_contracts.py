@@ -302,6 +302,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_short_drama_audio_guide",
             "comfyui_short_drama_views",
             "comfyui_short_drama_line_cue",
+            "comfyui_short_drama_1080p",
             "comfyui_anime_gen",
             "comfyui_anime_gen_task_id",
             "comfyui_audio_extract",
@@ -2398,6 +2399,9 @@ def test_provider_build_rpc_code_python_token_cache_and_401_refresh(tmp_path):
     boot_file = tmp_path / "colabone-boot.json"
     boot_file.write_text(json.dumps({"token": expected_token[0]}), encoding="utf-8")
 
+    private_calls = []
+    test_key = "offline-minimax-test-value"
+
     class _Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -2415,16 +2419,20 @@ def test_provider_build_rpc_code_python_token_cache_and_401_refresh(tmp_path):
             self.end_headers()
             self.wfile.write(json.dumps({"state": "ready", "path": self.path}).encode("utf-8"))
 
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            private_calls.append((self.path, request.get("minimax_api_key") == test_key))
+            self.send_response(200 if len(private_calls) == 1 else 422)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"id": "a" * 32, "state": "queued", "detail": test_key}).encode())
+
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     try:
         # Render template with same Go printf arguments, redirecting loopback port and boot path.
-        fmt_args = (
-            ('""', '""', '"status?fast=1"', '"GET"', 5)
-            if template.count("%s") == 4
-            else ('""', '"status?fast=1"', '"GET"', 5)
-        )
+        fmt_args = ('""', '""', '""', '"status?fast=1"', '"GET"', 5)
         rendered = template % fmt_args
         rendered = rendered.replace("127.0.0.1:7860", f"127.0.0.1:{srv.server_port}")
         rendered = rendered.replace("/content/colabone-boot.json", str(boot_file))
@@ -2473,6 +2481,25 @@ def test_provider_build_rpc_code_python_token_cache_and_401_refresh(tmp_path):
             # 4. Subsequent call reuses the rotated cached token with ZERO additional reads.
             r4 = _exec_rpc()
             assert r4 == {"ok": True, "value": {"state": "ready", "path": "/api/v1/status?fast=1"}}
+            assert boot_reads[0] == 2
+
+            # A credential is read from Jupyter stdin only for an approved
+            # submission. Neither the result nor an echoed error can expose it.
+            from types import SimpleNamespace
+
+            def getpass(prompt):
+                assert prompt == "COLABONE_H3_TEST"
+                return json.dumps({"minimax_api_key": test_key, "minimax_region": "cn"})
+
+            kernel_ns["get_ipython"] = lambda: SimpleNamespace(kernel=SimpleNamespace(getpass=getpass))
+            rendered = template % ('""', '"e30="', '"COLABONE_H3_TEST"', '"comfyui/run"', '"POST"', 5)
+            rendered = rendered.replace("127.0.0.1:7860", f"127.0.0.1:{srv.server_port}")
+            rendered = rendered.replace("/content/colabone-boot.json", str(boot_file))
+            assert _exec_rpc() == {"ok": True, "value": {"id": "a" * 32, "state": "queued"}}
+            error = _exec_rpc()
+            assert error["ok"] is False and test_key not in repr(error)
+            assert private_calls == [("/api/v1/comfyui/run", True)] * 2
+            assert test_key not in rendered and test_key not in repr(kernel_ns)
             assert boot_reads[0] == 2
         finally:
             Path.read_text = orig_method

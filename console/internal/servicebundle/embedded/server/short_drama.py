@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ from common.comfyui import (
     colabone_short_drama_request,
 )
 from server.digital_human import _run_ffmpeg_command
+from server.short_drama_regen import colabone_drama_regenerate
+from server.short_drama_sr import COLABONE_DRAMA_SR_REVISION, colabone_drama_super_resolve
 
 COLABONE_H3_REVISION = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
 COLABONE_H3_WEIGHTS = {
@@ -86,6 +89,12 @@ def colabone_h3_models(vram_mib: int, variant: str = "ref2va") -> list[dict]:
 def _dimensions(spec: ColabOneShortDramaSpec) -> tuple[int, int]:
     w, h = (832, 480) if spec.quality == "draft" else (1344, 768)
     return (w, h) if spec.aspect_ratio == "16:9" else (h, w)
+
+
+def _delivery_dimensions(spec: ColabOneShortDramaSpec) -> tuple[int, int]:
+    if not spec.delivery:
+        return _dimensions(spec)
+    return (1920, 1080) if spec.aspect_ratio == "16:9" else (1080, 1920)
 
 
 def _legacy_prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
@@ -156,9 +165,9 @@ def _reference_size(quality: str, shot: ColabOneShortDramaShot, memory: int, pix
     return "max" if extra <= budget * canvas else "match"
 
 
-def _alignment(shot: ColabOneShortDramaShot) -> str:
+def _alignment(shot: ColabOneShortDramaShot, delivery: str = "") -> str:
     """FL2VA refers only to keyframes that were actually supplied, in order."""
-    end = f"{_frames(shot) / 24:.2f}"
+    end = f"{_frames(shot, delivery) / 24:.2f}"
     if shot.start_keyframe and shot.end_keyframe:
         return ("How the reference pictures align with the target video: "
                 f"Picture 1 (from Shot 1) aligns with 0.00 seconds, Picture 2 (from Shot 1) with {end} seconds.")
@@ -196,7 +205,10 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
         retention.append(f"{label} (appears in [Shot 1]): fully_preserved - facial features, hair, build and wardrobe.")
 
     style = spec.style if spec.style != "跟随参考图" else ""
-    duration = f"One continuous {spec.aspect_ratio} shot lasting {shot.duration_seconds} seconds."
+    seconds = str(shot.duration_seconds)
+    if _frames(shot, spec.delivery) != _frames(shot):
+        seconds = f"{_frames(shot, spec.delivery) / 24:.2f}"
+    duration = f"One continuous {spec.aspect_ratio} shot lasting {seconds} seconds."
     sections = []
     if reference:
         tasks = []
@@ -213,7 +225,7 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
         opening = style or "Keep the scene's lighting, color palette and spatial perspective consistent."
         body = [f"detailed_description: {opening}\n[Shot 1]"]
     else:
-        if instruction := _alignment(shot):
+        if instruction := _alignment(shot, spec.delivery):
             sections.append(instruction)
         body = [f"integrated_multimodal_description: [Shot 1] {duration}", style]
 
@@ -266,11 +278,14 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
     return "\n\n".join(sections)
 
 
-def _frames(shot: ColabOneShortDramaShot) -> int:
+def _frames(shot: ColabOneShortDramaShot, delivery: str = "") -> int:
     # Both H3 nodes support 17k+5 frames. A five-second minimum for short
     # reference shots can put the punchline entirely outside the edited cut.
     n = shot.duration_seconds * 24
-    return n + (5 - n) % 17
+    # Official regeneration needs the untouched H3 output, at least 107
+    # frames. The editor maps both ends back to the requested shot length.
+    native = n + (5 - n) % 17
+    return max(107, native) if delivery == "h3_1080" else native
 
 
 def colabone_h3_graph(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot,
@@ -279,7 +294,7 @@ def colabone_h3_graph(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot
     """Native ComfyUI audiovisual graph. Both decoders consume the joint latent."""
     dit, encoder, video_vae, audio_vae = [Path(m["path"]).name for m in models]
     w, h = _dimensions(spec)
-    frames = _frames(shot)
+    frames = _frames(shot, spec.delivery)
     if len(images) != len(shot.media()):
         raise ValueError("分镜参考图与上传素材数量不一致")
     graph: dict[str, dict] = {}
@@ -357,22 +372,31 @@ def colabone_h3_progress(event: dict) -> dict:
     return {**event, "node_title": label, "fraction": fraction, "step": None, "max_steps": None}
 
 
-def _guide_audio(task: Any, ffmpeg: str, draft: Path, shot: ColabOneShortDramaShot, work: Path) -> bytes:
+def _guide_audio(task: Any, ffmpeg: str, draft: Path, shot: ColabOneShortDramaShot, work: Path,
+                 delivery: str = "") -> bytes:
     # Undo the timing correction only for model conditioning. The final
     # mux copies the approved take's AAC packets without resampling them.
-    tempo = shot.duration_seconds * 24 / _frames(shot)
+    seconds = _frames(shot, delivery) / 24
+    if delivery == "h3_1080":
+        seconds = min(15, seconds)
+    tempo = shot.duration_seconds / seconds
+    filters = []
+    while tempo < 0.5:
+        filters.append("atempo=0.5")
+        tempo *= 2
+    filters.extend([f"atempo={tempo:.10f}", "apad"])
     dst = work / "guide.wav"
     _run_ffmpeg_command([
         ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(draft),
-        "-map", "0:a:0", "-af", f"atempo={tempo:.10f},apad", "-t", str(_frames(shot) / 24),
+        "-map", "0:a:0", "-af", ",".join(filters), "-t", str(seconds),
         "-ar", "32000", "-ac", "2", "-c:a", "pcm_s16le", str(dst),
     ], task, work / "guide.log")
     return dst.read_bytes()
 
 
 def _edit_clip(task: Any, ffmpeg: str, src: Path, dst: Path, spec: ColabOneShortDramaSpec,
-               shot: ColabOneShortDramaShot, draft: Path | None = None) -> None:
-    width, height = _dimensions(spec)
+               shot: ColabOneShortDramaShot, draft: Path | None = None, *, source_audio: Path | None = None) -> None:
+    width, height = _delivery_dimensions(spec)
     duration = shot.duration_seconds
     args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
     vf = f"scale={width}:{height},setsar=1,fps=24"
@@ -383,15 +407,24 @@ def _edit_clip(task: Any, ffmpeg: str, src: Path, dst: Path, spec: ColabOneShort
         vf += f",fade=t=in:d=0.25,fade=t=out:st={duration - 0.25}:d=0.25"
     else:
         args += ["-i", str(src)]
-        n, target = _frames(shot), duration * 24
+        if spec.delivery == "h3_1080":
+            vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos,"
+                  f"crop={width}:{height},setsar=1,fps=24")
+        n, target = _frames(shot, spec.delivery), duration * 24
         if n != target:
             # Keep the complete performance, including late syllables, and
             # distribute the few padding frames across the whole take.
             vf += f",select='eq(n,round(selected_n*{n - 1}/{target - 1}))',setpts=N/(24*TB)"
-            af = f"atempo={n / target:.10f},"
+            tempo = n / target
+            while tempo > 2:
+                af += "atempo=2,"
+                tempo /= 2
+            af += f"atempo={tempo:.10f},"
     if draft:
         args += ["-i", str(draft), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy"]
     else:
+        if source_audio:
+            args += ["-i", str(source_audio), "-map", "0:v:0", "-map", "1:a:0"]
         args += ["-af", f"{af}apad,afade=t=out:st={duration - 0.04}:d=0.04",
                  "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
     args += [
@@ -419,12 +452,13 @@ def _take_key(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot, models
         bool(shot.scene_image), digests,
     ]
     if not legacy and shot.kind != "card":
-        key.append({"fit_frames": _frames(shot), "steps": _steps(quality, shot), "ref_image_size": ref_image_size})
+        key.append({"fit_frames": _frames(shot, spec.delivery), "steps": _steps(quality, shot), "ref_image_size": ref_image_size})
     return key
 
 
 def _approved_draft(cache: Path, spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot,
                     models: list[dict], digests: list[str], memory: int) -> Path | None:
+    spec = spec.model_copy(update={"quality": "draft", "delivery": "", "h3_confirmed": False})
     draft = _cached_clip(cache, _take_key(spec, shot, models, digests, "draft"))
     if draft.is_file() and not draft.is_symlink() and draft.stat().st_size:
         return draft
@@ -470,6 +504,22 @@ def _trim_cache(cache: Path, limit: int = 2 * 1024**3) -> None:
         pass
 
 
+def _has_clip(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+
+
+@dataclass
+class _Take:
+    shot: ColabOneShortDramaShot
+    media: list[str]
+    models: list[dict]
+    base: Path
+    output: Path
+    draft: Path | None
+    size: str
+    guide: Path | None
+
+
 class ColabOneShortDramaRunner:
     def __init__(self, comfy: Any) -> None:
         self.comfy = comfy
@@ -487,6 +537,69 @@ class ColabOneShortDramaRunner:
             "min_disk_mib": sum(item["size"] for item in models) // (1024 * 1024) + 4096,
         }
         self.comfy.ensure_template_ready(task, pack, hf_token=hf_token, progress_range=progress_range)
+
+    def _deliver(self, task: Any, req: WorkflowRunRequest, spec: ColabOneShortDramaSpec,
+                 ffmpeg: str, work: Path, files: dict[str, Path], takes: list[_Take]) -> None:
+        # Two cuts may deliberately reuse an identical take. Process its
+        # fingerprint once, especially before submitting paid regeneration.
+        unique: dict[Path, tuple[int, _Take]] = {}
+        for i, take in enumerate(takes, 1):
+            if not _has_clip(take.output):
+                unique.setdefault(take.output, (i, take))
+        pending = list(unique.values())
+        if not pending:
+            return
+        if spec.delivery == "sr1080":
+            # Release once after *all* H3 sampling. Never reload 40GB per shot.
+            free = getattr(self.comfy, "free_memory", None)
+            if callable(free) and self.comfy.is_running():
+                free(unload_models=True, release_tts_warm=False)
+        for position, (index, take) in enumerate(pending, 1):
+            task.check()
+            shot = take.shot
+            label = f"第 {index}/{len(takes)} 镜 · 1080P"
+            enhanced, result = work / "enhanced.mp4", work / "delivery.mp4"
+            receipt = take.output.with_suffix(".pending.json")
+            if spec.delivery == "sr1080":
+                task.update(message=f"{label} · Colab 超分")
+                width, height = _delivery_dimensions(spec)
+                colabone_drama_super_resolve(
+                    task, self.comfy, ffmpeg, take.base, enhanced, frames=shot.duration_seconds * 24,
+                    width=width, height=height, hf_token=req.hf_token,
+                )
+                task.check()
+                _run_ffmpeg_command([
+                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-i", str(enhanced), "-i", str(take.base), "-map", "0:v:0", "-map", "1:a:0",
+                    "-t", str(shot.duration_seconds), "-c", "copy", "-video_track_timescale", "12288", str(result),
+                ], task, work / "sound.log")
+            elif spec.delivery == "h3_1080":
+                task.update(message=f"{label} · MiniMax 官方再生成")
+                width, height = _dimensions(spec)
+                roles = ["reference_image"] * len(take.media)
+                if _variant(shot) == "fl2va":
+                    roles = [k for k, ref in (("first_frame", shot.start_keyframe),
+                                               ("last_frame", shot.end_keyframe)) if ref]
+                references = [(role, files[mid]) for role, mid in zip(roles, take.media, strict=True)]
+                if take.guide:
+                    _guide_audio(task, ffmpeg, take.guide, shot, work, spec.delivery)
+                    references.append(("reference_audio", work / "guide.wav"))
+                colabone_drama_regenerate(
+                    task, ffmpeg, take.base, enhanced, api_key=req.minimax_api_key, region=req.minimax_region,
+                    prompt=_prompt(spec, shot), references=references, frames=_frames(shot, spec.delivery),
+                    width=width, height=height, pending=receipt,
+                )
+                task.check()
+                _edit_clip(task, ffmpeg, enhanced, result, spec, shot, take.draft, source_audio=take.base)
+            else:
+                raise RuntimeError(f"第 {index} 镜缺少已拍素材，请重试")
+            task.check()
+            result.replace(take.output)
+            if spec.delivery == "h3_1080":
+                receipt.unlink(missing_ok=True)
+            enhanced.unlink(missing_ok=True)
+            task.update(progress=0.74 + 0.20 * position / len(pending), monotonic_progress=True)
+            task.note(f"{label} 制作完成")
 
     def run(self, task: Any, wf: dict, req: WorkflowRunRequest) -> list[dict]:
         from PIL import Image
@@ -518,7 +631,8 @@ class ColabOneShortDramaRunner:
         prepared = False
         needed: dict[str, dict] = {}
         pending: dict[int, str] = {}
-        takes = []
+        takes: list[_Take] = []
+        native_spec = spec.model_copy(update={"delivery": "", "h3_confirmed": False})
         for index, shot in enumerate(spec.shots, 1):
             media = [req.inputs[r[6:]] if r.startswith("input:") else r[9:] for r in shot.media()]
             models = colabone_h3_models(memory, _variant(shot)) if shot.kind != "card" else []
@@ -534,11 +648,26 @@ class ColabOneShortDramaRunner:
                     raise ValueError(f"第 {index} 镜的初剪原声已不在这台设备。请重新生成初剪，或关闭沿用初剪原声。")
                 with draft.open("rb") as stream:
                     fingerprint.append({"draft_audio": hashlib.file_digest(stream, "sha256").hexdigest()})
-            clip = _cached_clip(cache, fingerprint)
-            if models and (not clip.is_file() or not clip.stat().st_size):
+            base = output = _cached_clip(cache, fingerprint)
+            if spec.delivery and shot.kind == "card":
+                base = output = _cached_clip(cache, ["card-1080-v1", base.name])
+            elif spec.delivery == "sr1080":
+                # Same approved 768P edit as a regular final, even if generated previously.
+                output = _cached_clip(cache, [COLABONE_DRAMA_SR_REVISION, base.name])
+            elif spec.delivery == "h3_1080":
+                # The API requires the unedited joint audiovisual sample. Keep
+                # the original and receipt across retries, including cancellation.
+                base = _cached_clip(cache, ["h3-native-v1", base.name])
+                output = _cached_clip(cache, ["h3-2k-1080-v1", req.minimax_region, base.name])
+            if models and not _has_clip(output) and not _has_clip(base):
                 pending[index - 1] = _variant(shot)
                 needed.update((m["path"], m) for m in models)
-            takes.append((shot, media, models, clip, draft, size))
+            guide = draft
+            if spec.delivery == "h3_1080" and _variant(shot) == "fl2va" and media:
+                # The official first/last frame mode excludes reference audio.
+                # The local edit still honors the approved soundtrack.
+                guide = None
+            takes.append(_Take(shot, media, models, base, output, draft, size, guide))
 
         with tempfile.TemporaryDirectory(dir=cache) as temp:
             work = Path(temp)
@@ -547,11 +676,14 @@ class ColabOneShortDramaRunner:
             grouped = order != list(range(count))
             for position, idx in enumerate(order):
                 task.check()
-                shot, media, models, clip, draft, size = takes[idx]
+                take = takes[idx]
+                shot, media, models, size = take.shot, take.media, take.models, take.size
+                clip = take.output if _has_clip(take.output) else take.base
                 number = f"进度 {position+1}/{count} · 第 {idx+1} 镜" if grouped else f"第 {idx+1}/{count} 镜"
                 label = f"{number} · 第 {shot.take} 条"
-                begin, end = 0.14 + 0.8 * position / count, 0.14 + 0.8 * (position + 1) / count
-                if clip.is_file() and clip.stat().st_size > 0:
+                span = 0.6 if spec.delivery else 0.8
+                begin, end = 0.14 + span * position / count, 0.14 + span * (position + 1) / count
+                if _has_clip(clip):
                     task.update(message=f"{label} · 沿用已拍素材")
                     task.note(f"{label} · 沿用已拍素材")
                     clip.touch()
@@ -572,10 +704,11 @@ class ColabOneShortDramaRunner:
                                   f" · {_steps(spec.quality, shot)} 步{detail}")
                         guide = ""
                         try:
-                            if draft:
+                            if take.guide:
                                 task.update(message=f"{label} · 准备初剪原声")
                                 guide = self.comfy._stage_input_file(
-                                    f"drama-{uuid.uuid4().hex}.wav", _guide_audio(task, ffmpeg, draft, shot, work),
+                                    f"drama-{uuid.uuid4().hex}.wav",
+                                    _guide_audio(task, ffmpeg, take.guide, shot, work, spec.delivery),
                                 )
                             graph = colabone_h3_graph(spec, shot, models, [uploaded[m] for m in media],
                                                        audio_guide=guide, ref_image_size=size)
@@ -590,24 +723,32 @@ class ColabOneShortDramaRunner:
                         if not src:
                             raise RuntimeError(f"{label} 未返回视频")
                     task.check()
-                    task.update(message=f"{label} · 剪辑本镜")
-                    edited = work / "take.mp4"
-                    _edit_clip(task, ffmpeg, src, edited, spec, shot, draft)
-                    edited.replace(clip)
-                    if shot.kind != "card":
-                        src.unlink(missing_ok=True)
-                if not (work / clip.name).exists():
-                    (work / clip.name).hardlink_to(clip)
+                    if spec.delivery == "h3_1080" and shot.kind != "card":
+                        src.replace(clip)
+                    else:
+                        task.update(message=f"{label} · 剪辑本镜")
+                        edited = work / "take.mp4"
+                        _edit_clip(task, ffmpeg, src, edited, spec if shot.kind == "card" else native_spec,
+                                   shot, take.draft)
+                        edited.replace(clip)
+                        if shot.kind != "card":
+                            src.unlink(missing_ok=True)
                 task.update(progress=end, monotonic_progress=True)
 
+            task.check()
+            if spec.delivery:
+                self._deliver(task, req, spec, ffmpeg, work, files, takes)
+            for take in takes:
+                if not (work / take.output.name).exists():
+                    (work / take.output.name).hardlink_to(take.output)
             task.check()
             task.update(progress=0.95, message="正在合成短剧与现场声音", monotonic_progress=True)
             task.note("正在合成短剧与现场声音")
             # Only internally generated hex basenames enter the concat file.
             manifest = work / "timeline.txt"
             manifest.write_text("".join(
-                f"file '{clip.name}'\nduration {shot.duration_seconds}\n"
-                for shot, _, _, clip, _, _ in takes
+                f"file '{take.output.name}'\nduration {take.shot.duration_seconds}\n"
+                for take in takes
             ), encoding="utf-8")
             result = work / "episode.mp4"
             # AAC priming starts before zero. Rebasing to its first packet shifts
@@ -621,13 +762,14 @@ class ColabOneShortDramaRunner:
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(result),
             ], task, work / "edit.log")
             task.check()
-            quality = "480P" if spec.quality == "draft" else "768P"
+            quality = "1080P" if spec.delivery else ("480P" if spec.quality == "draft" else "768P")
             title = "".join(ch for ch in spec.title if ch.isalnum() or ch in " _-")[:48] or "短剧"
             record = self.comfy.store.save_output_file(
                 src_path=result, workflow_id=wf["id"], workflow_name=wf["name"],
                 filename=f"{title}_{quality}.mp4", elapsed=time.monotonic() - start, task_id=task.id,
                 run_config={"pipeline": "short_drama", "project_id": spec.project_id,
-                            "quality": spec.quality, "aspect_ratio": spec.aspect_ratio, "shots": count},
+                            "quality": spec.quality, "aspect_ratio": spec.aspect_ratio, "shots": count,
+                            **({"delivery": spec.delivery, "resolution": quality} if spec.delivery else {})},
             )
             with task.lock:
                 task.outputs.append(record)

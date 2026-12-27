@@ -5,12 +5,14 @@ import {
   colabOneDramaMatches,
   colabOneDramaProject,
   colabOneDramaSnapshot,
+  colabOneDramaVersionKey,
   type ColabOneDramaProject,
   type ColabOneDramaShot,
   type ColabOneDramaVersion,
 } from "./colabOneShortDrama";
 
 const format = "colabone.short-drama.v1";
+const cutKeys = ["final", "sr1080", "h3_1080", "draft"] as const;
 export const COLABONE_DRAMA_FILE_BYTES = 192 * 1024 * 1024;
 const validID = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -55,19 +57,20 @@ export function colabOneDramaFile(
       if (key) keys.add(key);
   const links: Record<string, string> = {};
   for (const v of project.versions) {
+    const key = colabOneDramaVersionKey(v);
     if (
       (v.pass === "draft" || v.pass === "final") &&
-      !links[v.pass] &&
+      !links[key] &&
       v.output &&
       colabOneDramaMatches(v.plan, plan)
     )
-      links[v.pass] = v.output;
+      links[key] = v.output;
   }
   if (
     project.pendingLinks &&
     colabOneDramaMatches(project.pendingLinks.plan, plan)
   ) {
-    for (const pass of ["final", "draft"] as const) {
+    for (const pass of cutKeys) {
       const link = project.pendingLinks.ids[pass];
       if (link && !links[pass]) links[pass] = link;
     }
@@ -265,11 +268,14 @@ export async function colabOneOpenDramaFile(
     return shot;
   });
   const links = record(data.links || {});
-  const ids: Partial<Record<"final" | "draft", string>> = {};
-  for (const pass of ["final", "draft"] as const) {
-    if (links[pass]) ids[pass] = id(links[pass]);
+  const ids: Partial<Record<(typeof cutKeys)[number], string>> = {};
+  for (const pass of cutKeys) {
+    if (!links[pass]) continue;
+    const link = id(links[pass]);
+    check(!Object.values(ids).includes(link));
+    ids[pass] = link;
   }
-  if (project.shots.length && (ids.draft || ids.final)) {
+  if (project.shots.length && Object.keys(ids).length) {
     project.pendingLinks = { plan: colabOneDramaSnapshot(project), ids };
     colabOneRestoreDramaLinks(project, outputs);
   }
@@ -285,7 +291,7 @@ export function colabOneRestoreDramaLinks(
 ) {
   const pending = project.pendingLinks;
   if (!pending) return;
-  for (const pass of ["final", "draft"] as const) {
+  for (const pass of cutKeys) {
     const link = pending.ids[pass];
     if (!link) continue;
     const output = outputs.find((o) => o.id === link);
@@ -293,11 +299,12 @@ export function colabOneRestoreDramaLinks(
     const version: ColabOneDramaVersion = {
       task: output.task_id || output.id,
       output: output.id,
-      pass,
+      pass: pass === "draft" ? "draft" : "final",
+      ...(pass === "sr1080" || pass === "h3_1080" ? { delivery: pass } : {}),
       plan: pending.plan,
     };
     project.versions.push(version);
     delete pending.ids[pass];
   }
-  if (!pending.ids.final && !pending.ids.draft) delete project.pendingLinks;
+  if (!Object.keys(pending.ids).length) delete project.pendingLinks;
 }

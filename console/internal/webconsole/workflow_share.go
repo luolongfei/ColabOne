@@ -4091,6 +4091,10 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	if payload == nil {
 		payload = map[string]any{}
 	}
+	if colabOnePrivateDramaRequest(action, payload) {
+		writeJSONError(rw, http.StatusForbidden, errWebDramaH3Private)
+		return
+	}
 	stripShareInternalPayloadKeys(payload)
 
 	ipInfo := w.resolveClientIPInfo(r)

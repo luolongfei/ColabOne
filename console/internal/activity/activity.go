@@ -1197,6 +1197,7 @@ var secretKeySuffixes = [...]string{
 	"secret-key",
 	"stream_key",
 	"api_key",
+	"_h3_authorization",
 	"api-key",
 	"secret",
 	"code",

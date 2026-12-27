@@ -103,6 +103,21 @@ All `/api/v1/comfyui/*` routes live on the private control service (`127.0.0.1:7
 | POST | `/api/v1/comfyui/outputs/{output_id}/export-drive` | Copy a verified remote output directly to `My Drive / ColabOne_Drive/outputs` when Drive is connected |
 | DELETE | `/api/v1/comfyui/outputs/{output_id}` | Delete an output artifact and move its Drive files to `comfyui-outputs/.trash/` |
 
+### Short Drama Studio
+
+The desktop keeps the editable shot list and photos in its own local project library. Saving a video in Colab does not register a new project. Use **Open Project** for a portable `*.colabone.json` file. A local producer can also place a completed file in the desktop configuration directory's `drama-inbox` folder. On Windows the default is `%LOCALAPPDATA%\ColabOne\drama-inbox`. Use an atomic rename after writing. The desktop checks each file when the host opens the studio, verifies its photos, and saves the project and import receipt together. It preserves existing project IDs and edits. Deleting a project does not trigger another automatic import of the same file. Exported video links resolve only when the associated videos are present in the local output library.
+
+For `workflow_id=short-drama-h3`, send the episode as JSON text in `overrides["pipeline.episode_json"]`. Preserve the project ID, shot plan, takes, seeds and ordered reference bytes across passes. A final with `reuse_draft_audio=true` requires the matching per-shot drafts in the current Colab runtime cache. The service reports missing takes before starting the render.
+
+| Episode quality | Delivery | Result |
+| --- | --- | --- |
+| `draft` | omit | 480P review cut |
+| `final` | omit | 768P H3-Base render |
+| `final` | `sr1080` | 768P edit, then 2× SPAN super-resolution and a 1080P center crop on Colab |
+| `final` | `h3_1080` | Paid MiniMax 2K regeneration of each native audiovisual take, then a 1080P edit |
+
+Both 1080P paths require the runtime capability `comfyui_short_drama_1080p` and deliver 24 fps video at 1920 × 1080 or 1080 × 1920 with stereo AAC. Title cards are rendered directly. Only the paid path sends source video, direction and reference media to MiniMax. It requires the desktop owner's explicit approval for each submission. The single-use grant is tied to the episode, inputs and runtime. Keep keys and grants out of project files. If a submission times out before MiniMax returns a task ID, check the provider's task history before retrying. For a known task ID, retrying the same take on the same runtime resumes polling.
+
 ### Remote TTS voice audition endpoints & Go controller commands
 
 All TTS audition routes require the per-runtime control Bearer token on `127.0.0.1:7860` and execute exclusively on the remote Colab GPU.

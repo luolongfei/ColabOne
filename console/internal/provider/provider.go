@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -3777,6 +3778,29 @@ func (p *ColabOneProvider) RPC(
 	endpoint string,
 	timeout time.Duration,
 ) (result any, retErr error) {
+	// Never serialize a MiniMax key into Jupyter code, IOPub, history or
+	// /content files. Only a matching, single-use kernel password request
+	// receives the credentials over the existing authenticated stdin channel.
+	var prompt, credentials string
+	if args, ok := body.(map[string]any); ok {
+		if key, present := args["minimax_api_key"]; present {
+			region, _ := args["minimax_region"].(string)
+			secret, _ := key.(string)
+			if method != "POST" || path != "comfyui/run" || endpoint == "" || args["workflow_id"] != "short-drama-h3" ||
+				secret == "" || (region != "cn" && region != "global") {
+				return nil, errors.New("MiniMax 高清请求参数无效")
+			}
+			private, err := json.Marshal(map[string]string{"minimax_api_key": secret, "minimax_region": region})
+			if err != nil {
+				return nil, errors.New("MiniMax 密钥格式无效")
+			}
+			prompt, credentials = "COLABONE_H3_"+rand.Text(), string(private)
+			clean := maps.Clone(args)
+			delete(clean, "minimax_api_key")
+			delete(clean, "minimax_region")
+			body = clean
+		}
+	}
 	started := time.Now()
 	resolvedEP := strings.TrimSpace(endpoint)
 	var reqBytes int64
@@ -3809,6 +3833,18 @@ func (p *ColabOneProvider) RPC(
 				}
 			}
 			p.outboundRPCLogFn(ev)
+		}()
+	}
+
+	if prompt != "" {
+		// This defer runs before the outbound logger. A proxy or validation
+		// error may echo the request, including partial or escaped secrets.
+		defer func() {
+			if retErr != nil {
+				retErr = errors.New("无法确认 MiniMax 高清任务状态，请先检查队列再重试")
+			} else if m, ok := result.(map[string]any); ok {
+				delete(m, "error")
+			}
 		}()
 	}
 
@@ -4078,11 +4114,20 @@ func (p *ColabOneProvider) RPC(
 			}
 		}
 
-		code := buildRPCCode(requestPath, inlineBodyB64, path, method, attemptHTTPTimeoutSec)
-		outputs, execErr := p.executeLocked(ctx, slot, session, code, ExecuteOptions{
-			Timeout:    attemptExecTimeout,
-			AllowStdin: false,
-		})
+		code := buildRPCCode(requestPath, inlineBodyB64, path, method, attemptHTTPTimeoutSec, prompt)
+		execOpts := ExecuteOptions{Timeout: attemptExecTimeout}
+		if prompt != "" {
+			execOpts.AllowStdin = true
+			execOpts.StdinHook = func(got string) string {
+				if got != prompt {
+					return ""
+				}
+				value := credentials
+				credentials = ""
+				return value
+			}
+		}
+		outputs, execErr := p.executeLocked(ctx, slot, session, code, execOpts)
 		if execErr != nil {
 			if p.closed.Load() {
 				slot.mu.Unlock()
@@ -4185,13 +4230,26 @@ func (p *ColabOneProvider) RPC(
 	return nil, errors.New("Colab 控制连接没有返回结果，请检查网络后重试")
 }
 
-func buildRPCCode(requestPath, inlineBodyB64, apiPath, method string, httpTimeoutSec int) string {
+func buildRPCCode(requestPath, inlineBodyB64, apiPath, method string, httpTimeoutSec int, privatePrompt ...string) string {
+	prompt := ""
+	if len(privatePrompt) > 0 {
+		prompt = privatePrompt[0]
+	}
 	return fmt.Sprintf(`
 import base64 as _co_b64, json as _co_json, threading as _co_thr, urllib.request as _co_http
 from pathlib import Path as _co_Path
 _co_file = %s
 _co_inline = %s
+_co_prompt = %s
 _co_box = {}
+def _co_request_body():
+    _data = _co_Path(_co_file).read_bytes() if _co_file else (_co_b64.b64decode(_co_inline) if _co_inline else None)
+    if not _co_prompt:
+        return _data
+    _credentials = _co_json.loads(get_ipython().kernel.getpass(_co_prompt))
+    _payload = _co_json.loads(_data)
+    _payload.update(_credentials)
+    return _co_json.dumps(_payload, ensure_ascii=False).encode("utf-8")
 def _co_load_token(_force=False):
     global _co_boot_token_cache
     _cached = globals().get('_co_boot_token_cache')
@@ -4202,12 +4260,11 @@ def _co_load_token(_force=False):
     _co_boot_token_cache = _tok
     return _tok
 try:
-    _co_body = _co_Path(_co_file).read_bytes() if _co_file else (_co_b64.b64decode(_co_inline) if _co_inline else None)
     _co_url = 'http://127.0.0.1:7860/api/v1/' + %s
     _co_method = %s
     if '_co_rpc_opener' not in globals():
         _co_rpc_opener = _co_http.build_opener(_co_http.ProxyHandler({}))
-    def _co_do():
+    def _co_do(_co_body):
         global _co_boot_token_cache
         for _attempt in (0, 1):
             try:
@@ -4215,7 +4272,14 @@ try:
                 _req = _co_http.Request(_co_url, data=_co_body, method=_co_method,
                     headers={'Authorization': 'Bearer ' + _tok, 'Content-Type': 'application/json'})
                 with _co_rpc_opener.open(_req, timeout=%d) as _co_response:
-                    _co_box['res'] = {'ok':True, 'value':_co_json.loads(_co_response.read())}
+                    _value = _co_json.loads(_co_response.read())
+                    if _co_prompt:
+                        # Only an opaque task receipt can cross IOPub on paid requests.
+                        _tid = _value.get('id', '')
+                        if len(_tid) != 32 or any(c not in '0123456789abcdef' for c in _tid):
+                            raise ValueError('invalid task id')
+                        _value = {'id': _tid, 'state': 'queued' if _value.get('state') == 'queued' else 'running'}
+                    _co_box['res'] = {'ok':True, 'value':_value}
                 return
             except _co_http.HTTPError as _co_error:
                 if _co_error.code == 401 and _attempt == 0:
@@ -4225,6 +4289,10 @@ try:
                         pass
                     _co_boot_token_cache = ''
                     continue
+                if _co_prompt:
+                    _co_error.close()
+                    _co_box['res'] = {'ok':False, 'error':'MiniMax 高清任务提交失败'}
+                    return
                 _co_raw = _co_error.read()
                 try:
                     _co_detail = _co_json.loads(_co_raw).get('detail', '远端请求失败')
@@ -4233,9 +4301,9 @@ try:
                 _co_box['res'] = {'ok':False, 'error':_co_detail}
                 return
             except Exception as _co_exc:
-                _co_box['res'] = {'ok':False, 'error':str(_co_exc)[:300]}
+                _co_box['res'] = {'ok':False, 'error':'MiniMax 高清任务提交失败' if _co_prompt else str(_co_exc)[:300]}
                 return
-    _co_t = _co_thr.Thread(target=_co_do, daemon=True)
+    _co_t = _co_thr.Thread(target=_co_do, args=(_co_request_body(),), daemon=True)
     _co_t.start()
     while _co_t.is_alive():
         _co_t.join(5.0)
@@ -4245,7 +4313,7 @@ try:
     print('COLABONE_RPC=' + _co_json.dumps(_co_result, ensure_ascii=False), flush=True)
 finally:
     if _co_file: _co_Path(_co_file).unlink(missing_ok=True)
-`, pyStringLiteral(requestPath), pyStringLiteral(inlineBodyB64), pyStringLiteral(apiPath), pyStringLiteral(method), httpTimeoutSec)
+`, pyStringLiteral(requestPath), pyStringLiteral(inlineBodyB64), pyStringLiteral(prompt), pyStringLiteral(apiPath), pyStringLiteral(method), httpTimeoutSec)
 }
 
 // ---------------------------------------------------------------------------

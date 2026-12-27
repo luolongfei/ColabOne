@@ -257,6 +257,20 @@ func sanitizeRunConfigParams(raw map[string]any) map[string]any {
 			key == "pipeline.garment_photo_roles" {
 			continue
 		}
+		if key == "pipeline.episode_json" {
+			// A fee confirmation is not a reusable production setting.
+			var episode map[string]json.RawMessage
+			if raw, ok := v.(string); ok && json.Unmarshal([]byte(raw), &episode) == nil {
+				if _, exists := episode["h3_confirmed"]; exists {
+					delete(episode, "h3_confirmed")
+					clean, err := json.Marshal(episode)
+					if err != nil {
+						continue
+					}
+					v = string(clean)
+				}
+			}
+		}
 		if key == "pipeline.pose_shots" {
 			if sv, ok := v.(string); ok {
 				if cleanJSON := sanitizePoseShotsJSON(sv); cleanJSON != "" {

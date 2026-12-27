@@ -569,7 +569,7 @@ def create_colabone_app(runtime, token, background=False):
 
     @app.post("/api/v1/comfyui/run", dependencies=auth_mut)
     def comfyui_run(body: WorkflowRunRequest):
-        return runtime.run_comfyui_workflow(body.model_dump())
+        return runtime.run_comfyui_workflow(body)
 
     @app.post("/api/v1/comfyui/fashion/model-generate", dependencies=auth_mut)
     async def comfyui_fashion_model_generate(body: ColabOneFashionModelGenRequest, request: Request):
