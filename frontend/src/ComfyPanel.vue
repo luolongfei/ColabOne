@@ -86,6 +86,7 @@ import ColabOneSecretInput from "./ColabOneSecretInput.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import ColabOneWorkflowQueuePanel from "./ColabOneWorkflowQueuePanel.vue";
+import { useColabOneWorkflowOrder } from "./colabOneWorkflowOrder";
 import ComfyWorkflowField from "./ComfyWorkflowField.vue";
 import LiveStudioPanel from "./LiveStudioPanel.vue";
 import {
@@ -125,6 +126,7 @@ import {
   PhCloudArrowUp,
   PhCloudCheck,
   PhCoins,
+  PhDotsSixVertical,
   PhDotsThree,
   PhDownloadSimple,
   PhExport,
@@ -146,6 +148,7 @@ import {
   PhPlay,
   PhPlus,
   PhPower,
+  PhPushPin,
   PhQueue,
   PhSelectionAll,
   PhShareNetwork,
@@ -246,6 +249,7 @@ import {
   resolveColabOneTaskElapsedSeconds,
 } from "./colabOneDuration";
 import { colabOneLocaleCode, t, tb } from "./i18n";
+import { COLABONE_STORAGE_KEYS } from "./storage";
 import {
   clearColabOneWorkflowDraft,
   colabOneBase64ToBlob,
@@ -288,6 +292,7 @@ import {
   formatOutputSize,
   getColabOneFashionRolesFieldKey,
   getColabOneFashionSlotKeys,
+  groupColabOneStudioWorkflowEntries,
   guessColabOneFashionPhotoRole,
   isColabOneBuiltinDigitalHumanWorkflow,
   isColabOneFashionCustomPosesEmpty,
@@ -296,6 +301,7 @@ import {
   isColabOneVoiceRefTextRequired,
   isWorkflowFieldVisible,
   missingRequiredWorkflowFields,
+  moveColabOnePinnedWorkflow,
   normalizeColabOneWorkflowDisplayName,
   outputBlobURL,
   parseColabOneFashionPhotoMeta,
@@ -305,6 +311,7 @@ import {
   pickColabOneNextFashionPoseRefSlotKeys,
   pickColabOneNextFashionSlotKeys,
   pruneColabOneFashionPoseShotsForMedia,
+  readColabOnePinnedWorkflows,
   readColabOnePreferredDigitalHumanEngine,
   reconcileColabOneFashionPhotoList,
   remapColabOnePresetPromptFieldsForLocale,
@@ -329,6 +336,7 @@ import {
   transferColabOneDigitalHumanFields,
   verifyAndDecodeColabOneBase64AudioUrl,
   workflowModelsTotalBytes,
+  writeColabOnePinnedWorkflows,
   writeColabOnePreferredDigitalHumanEngine,
   type ColabOneComfyTabKey,
   type ColabOneFashionPhotoGroupKind,
@@ -941,6 +949,86 @@ const allStudioEntries = computed(() =>
 const studioEntries = computed(() =>
   buildColabOneStudioWorkflowEntries(visibleStudioWorkflows.value),
 );
+const pinnedWorkflowKeys = ref(
+  isShareMode.value ? [] : readColabOnePinnedWorkflows(),
+);
+const studioWorkflowGroups = computed(() => {
+  const groups = groupColabOneStudioWorkflowEntries(
+    studioEntries.value,
+    pinnedWorkflowKeys.value,
+  );
+  const hasPins = groups.some((group) => group.pinned);
+  return groups.map((group) => ({
+    ...group,
+    sortable: group.pinned && group.entries.length > 1,
+    title: hasPins
+      ? t(group.pinned ? "comfy.pinnedWorkflows" : "comfy.otherWorkflows")
+      : "",
+    pinLabel: t(group.pinned ? "comfy.unpinWorkflow" : "comfy.pinWorkflow"),
+  }));
+});
+
+function saveWorkflowPins(keys: string[]) {
+  if (isShareMode.value) return;
+  pinnedWorkflowKeys.value = keys;
+  writeColabOnePinnedWorkflows(keys);
+}
+
+function setWorkflowPinned(key: string, pinned: boolean) {
+  if (pinnedWorkflowKeys.value.includes(key) === pinned) return;
+  saveWorkflowPins(
+    pinned
+      ? [key, ...pinnedWorkflowKeys.value]
+      : pinnedWorkflowKeys.value.filter((item) => item !== key),
+  );
+}
+
+const visiblePinnedKeys = computed(() =>
+  studioWorkflowGroups.value
+    .find((group) => group.pinned)
+    ?.entries.map((entry) => entry.key) ?? [],
+);
+const {
+  drag: workflowDrag,
+  preview: workflowDragPreview,
+  start: startWorkflowDrag,
+  onKeydown: onWorkflowOrderKeydown,
+} = useColabOneWorkflowOrder(visiblePinnedKeys, (source, target) => {
+  const keys = moveColabOnePinnedWorkflow(
+    pinnedWorkflowKeys.value,
+    visiblePinnedKeys.value,
+    source,
+    target,
+  );
+  if (keys) saveWorkflowPins(keys);
+});
+
+function toggleWorkflowPin(
+  entry: ColabOneStudioWorkflowEntry,
+  event: MouseEvent,
+) {
+  deleteConfirmWorkflowId.value = "";
+  const pinned = !pinnedWorkflowKeys.value.includes(entry.key);
+  setWorkflowPinned(entry.key, pinned);
+  emit(
+    "notify",
+    t(pinned ? "comfy.workflowPinned" : "comfy.workflowUnpinned", {
+      name: studioEntryDisplayName(entry),
+    }),
+    "success",
+  );
+  // Moving to a different list remounts the card. Keep keyboard focus on its pin.
+  if (event.detail === 0) {
+    void nextTick(() => {
+      tabsWrapRef.value
+        ?.querySelector<HTMLButtonElement>(
+          `[data-workflow-entry-key="${CSS.escape(entry.key)}"] .co-comfy-wf-pin-btn`,
+        )
+        ?.focus();
+    });
+  }
+}
+
 const builtinDigitalHumanGroup = computed(
   () => allStudioEntries.value.find((entry) => entry.isGroup) ?? null,
 );
@@ -8897,11 +8985,13 @@ async function submitImport() {
   }
 }
 
-async function deleteWorkflow(target: WorkflowTemplate) {
+async function deleteWorkflow(entry: ColabOneStudioWorkflowEntry) {
   if (isShareMode.value) return;
+  const target = entry.primary;
   busy.value = true;
   try {
     await colabOneCommand("comfyui.workflow.delete", { id: target.id });
+    setWorkflowPinned(entry.key, false);
     if (draftWorkflowId === target.id) {
       ++draftLoadGen;
       ++draftRestoreGen;
@@ -10640,7 +10730,13 @@ function updateOutputsReadState(next: ColabOneOutputsReadState) {
   saveColabOneOutputsReadState(outputsReadStorageKey.value, next);
 }
 
-function onOutputsReadStorageEvent(evt: StorageEvent) {
+function onPanelStorageEvent(evt: StorageEvent) {
+  if (
+    !isShareMode.value &&
+    (!evt.key || evt.key === COLABONE_STORAGE_KEYS.comfyPinnedWorkflows)
+  ) {
+    pinnedWorkflowKeys.value = readColabOnePinnedWorkflows();
+  }
   if (evt.key && evt.key !== outputsReadStorageKey.value) return;
   outputsReadState.value = loadColabOneOutputsReadState(
     outputsReadStorageKey.value,
@@ -14184,7 +14280,7 @@ onMounted(() => {
   window.addEventListener("blur", onWindowPageHide);
   window.addEventListener("pagehide", onWindowPageHide);
   window.addEventListener("beforeunload", onWindowPageHide);
-  window.addEventListener("storage", onOutputsReadStorageEvent);
+  window.addEventListener("storage", onPanelStorageEvent);
   document.addEventListener("visibilitychange", onDocumentVisibilityChange);
 });
 
@@ -14204,7 +14300,7 @@ onUnmounted(() => {
   window.removeEventListener("blur", onWindowPageHide);
   window.removeEventListener("pagehide", onWindowPageHide);
   window.removeEventListener("beforeunload", onWindowPageHide);
-  window.removeEventListener("storage", onOutputsReadStorageEvent);
+  window.removeEventListener("storage", onPanelStorageEvent);
   document.removeEventListener("visibilitychange", onDocumentVisibilityChange);
   clearTimeout(copyTimer);
   clearDriveModalTimers();
@@ -15600,330 +15696,411 @@ defineExpose({
               </AEmpty>
             </ACard>
 
-            <!-- Populated Workflow Card Grid -->
+            <!-- Workflow groups -->
             <div
-              v-else
-              class="co-comfy-workflow-list co-sk-reveal"
-              role="list"
-              :aria-label="t('comfy.selectWorkflowAria')"
+              v-for="group in studioWorkflowGroups"
+              :key="group.pinned ? 'pinned' : 'other'"
+              class="co-comfy-wf-group co-sk-reveal"
             >
+              <h3 v-if="group.title" class="co-comfy-wf-group-title">
+                <PhPushPin
+                  v-if="group.pinned"
+                  :size="16"
+                  weight="fill"
+                  aria-hidden="true"
+                />
+                <PhStack v-else :size="16" aria-hidden="true" />
+                {{ group.title }}
+                <span class="co-comfy-wf-group-count">
+                  {{ group.entries.length }}
+                </span>
+              </h3>
               <div
-                v-for="entry in studioEntries"
-                :key="entry.key"
-                role="listitem"
-                class="co-comfy-workflow-item is-split-footer"
+                class="co-comfy-workflow-list"
                 :class="{
-                  'is-selected':
-                    paramDrawerOpen &&
-                    entry.workflows.some((w) => w.id === selectedWorkflowId),
-                  'is-disabled': submittingRun || hasUploadingField,
-                  'has-actions':
-                    !entry.isGroup && entry.primary.source === 'custom',
+                  'is-pinned': group.pinned,
+                  'is-sortable': group.sortable,
+                  'is-sorting': group.pinned && workflowDrag,
                 }"
-                :data-workflow-entry-key="
-                  entry.isGroup ? COLABONE_DIGITAL_HUMAN_GROUP_KEY : entry.key
-                "
+                role="list"
+                :aria-label="group.title || t('comfy.selectWorkflowAria')"
               >
-                <button
-                  type="button"
-                  class="co-comfy-wf-card-trigger"
-                  :disabled="submittingRun || hasUploadingField"
-                  :aria-expanded="
-                    paramDrawerOpen &&
-                    entry.workflows.some((w) => w.id === selectedWorkflowId)
-                  "
-                  @click="openStudioEntryDrawer(entry)"
-                >
-                  <div class="co-comfy-wf-card-head">
-                    <div
-                      class="co-comfy-wf-emblem"
-                      :class="{
-                        'is-pipeline':
-                          entry.primary.pipeline?.kind === 'digital_human' ||
-                          entry.primary.pipeline?.kind === 'fashion_tryon' ||
-                          ['anime_drama','short_drama'].includes(entry.primary.pipeline?.kind || '') ||
-                          entry.primary.pipeline?.kind === 'audio_extract',
-                      }"
-                      aria-hidden="true"
-                    >
-                      <PhVideoCamera
-                        v-if="entry.primary.pipeline?.kind === 'digital_human'"
-                        :size="20"
-                        weight="duotone"
-                      />
-                      <PhTShirt
-                        v-else-if="
-                          entry.primary.pipeline?.kind === 'fashion_tryon'
-                        "
-                        :size="20"
-                        weight="duotone"
-                      />
-                      <PhFilmSlate
-                        v-else-if="
-                          ['anime_drama','short_drama'].includes(entry.primary.pipeline?.kind || '')
-                        "
-                        :size="20"
-                        weight="duotone"
-                      />
-                      <PhWaveform
-                        v-else-if="
-                          entry.primary.pipeline?.kind === 'audio_extract'
-                        "
-                        :size="20"
-                        weight="duotone"
-                      />
-                      <ColabOneBrandIcon v-else name="comfyui" :size="18" />
-                    </div>
-
-                    <div class="co-comfy-wf-card-heading">
-                      <strong class="co-comfy-wf-card-title">{{
-                        studioEntryDisplayName(entry)
-                      }}</strong>
-                      <ATag
-                        :color="
-                          entry.isGroup || entry.primary.source === 'builtin'
-                            ? 'blue'
-                            : 'default'
-                        "
-                        :bordered="false"
-                        class="co-comfy-source-tag"
-                      >
-                        {{
-                          entry.isGroup || entry.primary.source === "builtin"
-                            ? t("comfy.sourceBuiltin")
-                            : t("comfy.sourceCustom")
-                        }}
-                      </ATag>
-                    </div>
-                  </div>
-
-                  <p
-                    v-if="entry.isGroup || entry.primary.description"
-                    class="co-comfy-workflow-desc"
-                  >
-                    {{
-                      entry.isGroup
-                        ? t("comfy.digitalHumanUnifiedDesc")
-                        : tb(entry.primary.description)
-                    }}
-                  </p>
-
-                  <div
-                    v-if="entry.primary.pipeline?.kind === 'digital_human'"
-                    class="co-comfy-wf-io-strip"
-                  >
-                    <div class="co-comfy-wf-io-row">
-                      {{ t("comfy.ioInputDigitalHuman") }}
-                    </div>
-                    <div class="co-comfy-wf-io-row">
-                      {{ t("comfy.ioOutputDigitalHuman") }}
-                    </div>
-                  </div>
-                  <div
-                    v-else-if="entry.primary.pipeline?.kind === 'fashion_tryon'"
-                    class="co-comfy-wf-io-strip"
-                  >
-                    <div class="co-comfy-wf-io-row">
-                      {{ t("comfy.ioInputFashionTryOn") }}
-                    </div>
-                    <div class="co-comfy-wf-io-row">
-                      {{ t("comfy.ioOutputFashionTryOn") }}
-                    </div>
-                  </div>
-                </button>
-
                 <div
-                  class="co-comfy-wf-card-footer"
-                  @click="
-                    !submittingRun &&
-                    !hasUploadingField &&
-                    openStudioEntryDrawer(entry)
-                  "
+                  v-for="(entry, index) in group.entries"
+                  :key="entry.key"
+                  role="listitem"
+                  class="co-comfy-workflow-item is-split-footer has-actions"
+                  :class="{
+                    'is-dragging': workflowDrag?.key === entry.key,
+                    'is-drop-before':
+                      workflowDrag?.target === entry.key && !workflowDrag.after,
+                    'is-drop-after':
+                      workflowDrag?.target === entry.key && workflowDrag.after,
+                    'is-selected':
+                      paramDrawerOpen &&
+                      entry.workflows.some((w) => w.id === selectedWorkflowId),
+                    'is-disabled': submittingRun || hasUploadingField,
+                    'has-delete':
+                      !entry.isGroup && entry.primary.source === 'custom',
+                  }"
+                  :data-workflow-entry-key="entry.key"
                 >
-                  <div class="co-comfy-wf-specs">
-                    <ColabOneTooltip
-                      v-for="badge in getStudioEntrySpecBadges(entry)"
-                      :key="badge.key"
-                      :title="badge.tooltip"
-                      placement="top"
-                    >
-                      <span
-                        class="co-comfy-wf-spec-badge"
-                        :class="`is-${badge.kind}`"
-                        :data-spec-kind="badge.kind"
-                      >
-                        <PhGraphicsCard
-                          v-if="badge.kind === 'vram'"
-                          :size="12"
-                          weight="duotone"
-                          class="co-comfy-wf-spec-icon"
-                          aria-hidden="true"
-                        />
-                        <PhHardDrives
-                          v-else-if="badge.kind === 'disk'"
-                          :size="12"
-                          weight="duotone"
-                          class="co-comfy-wf-spec-icon"
-                          aria-hidden="true"
-                        />
-                        <PhStack
-                          v-else-if="badge.kind === 'engines'"
-                          :size="12"
-                          weight="duotone"
-                          class="co-comfy-wf-spec-icon"
-                          aria-hidden="true"
-                        />
-                        <PhTreeStructure
-                          v-else-if="badge.kind === 'nodes'"
-                          :size="12"
-                          weight="duotone"
-                          class="co-comfy-wf-spec-icon"
-                          aria-hidden="true"
-                        />
-                        <PhSlidersHorizontal
-                          v-else-if="badge.kind === 'fields'"
-                          :size="12"
-                          weight="duotone"
-                          class="co-comfy-wf-spec-icon"
-                          aria-hidden="true"
-                        />
-                        <span class="co-comfy-wf-spec-copy"
-                          ><span
-                            v-if="badge.label"
-                            class="co-comfy-wf-spec-label"
-                            >{{ badge.label }}</span
-                          ><template v-if="badge.label">{{ " " }}</template
-                          ><span class="co-comfy-wf-spec-value">{{
-                            badge.value
-                          }}</span></span
-                        >
-                      </span>
-                    </ColabOneTooltip>
-                  </div>
-                  <div class="co-comfy-wf-footer-actions">
-                    <ColabOneTooltip
-                      :title="t('comfy.quickOutputsWorkflowTooltip')"
-                      placement="top"
-                    >
-                      <button
-                        type="button"
-                        class="co-comfy-wf-outputs-btn"
+                  <button
+                    type="button"
+                    class="co-comfy-wf-card-trigger"
+                    :disabled="submittingRun || hasUploadingField"
+                    @pointerdown="
+                      group.sortable &&
+                      $event.pointerType === 'mouse' &&
+                      startWorkflowDrag(
+                        $event,
+                        entry.key,
+                        studioEntryDisplayName(entry),
+                      )
+                    "
+                    :aria-expanded="
+                      paramDrawerOpen &&
+                      entry.workflows.some((w) => w.id === selectedWorkflowId)
+                    "
+                    @click="openStudioEntryDrawer(entry)"
+                  >
+                    <div class="co-comfy-wf-card-head">
+                      <div
+                        class="co-comfy-wf-emblem"
                         :class="{
-                          'has-unread':
-                            getStudioEntryUnreadOutputCount(entry) > 0,
+                          'is-pipeline':
+                            entry.primary.pipeline?.kind === 'digital_human' ||
+                            entry.primary.pipeline?.kind === 'fashion_tryon' ||
+                            ['anime_drama','short_drama'].includes(entry.primary.pipeline?.kind || '') ||
+                            entry.primary.pipeline?.kind === 'audio_extract',
                         }"
-                        :data-testid="`comfy-wf-outputs-${studioEntryShareId(entry)}`"
-                        :aria-label="
-                          t('comfy.quickOutputsWorkflowAria', {
-                            name: studioEntryDisplayName(entry),
-                          })
-                        "
-                        @click.stop="openOutputsDrawerForEntry(entry)"
+                        aria-hidden="true"
                       >
-                        <PhImage :size="14" aria-hidden="true" />
-                        <span>{{ t("comfy.quickOutputsWorkflowBtn") }}</span>
-                        <span
-                          v-if="getStudioEntryUnreadOutputCount(entry) > 0"
-                          class="co-comfy-wf-outputs-dot"
-                          :data-testid="`comfy-wf-outputs-unread-${studioEntryShareId(entry)}`"
-                          aria-hidden="true"
+                        <PhVideoCamera
+                          v-if="entry.primary.pipeline?.kind === 'digital_human'"
+                          :size="20"
+                          weight="duotone"
                         />
-                        <span
-                          v-if="getStudioEntryOutputCount(entry) > 0"
-                          class="co-comfy-wf-outputs-count co-comfy-mono"
-                          :data-testid="`comfy-wf-outputs-count-${studioEntryShareId(entry)}`"
+                        <PhTShirt
+                          v-else-if="
+                            entry.primary.pipeline?.kind === 'fashion_tryon'
+                          "
+                          :size="20"
+                          weight="duotone"
+                        />
+                        <PhFilmSlate
+                          v-else-if="
+                            ['anime_drama','short_drama'].includes(entry.primary.pipeline?.kind || '')
+                          "
+                          :size="20"
+                          weight="duotone"
+                        />
+                        <PhWaveform
+                          v-else-if="
+                            entry.primary.pipeline?.kind === 'audio_extract'
+                          "
+                          :size="20"
+                          weight="duotone"
+                        />
+                        <ColabOneBrandIcon v-else name="comfyui" :size="18" />
+                      </div>
+
+                      <div class="co-comfy-wf-card-heading">
+                        <strong class="co-comfy-wf-card-title">{{
+                          studioEntryDisplayName(entry)
+                        }}</strong>
+                        <ATag
+                          :color="
+                            entry.isGroup || entry.primary.source === 'builtin'
+                              ? 'blue'
+                              : 'default'
+                          "
+                          :bordered="false"
+                          class="co-comfy-source-tag"
                         >
-                          {{ getStudioEntryOutputCount(entry) }}
+                          {{
+                            entry.isGroup || entry.primary.source === "builtin"
+                              ? t("comfy.sourceBuiltin")
+                              : t("comfy.sourceCustom")
+                          }}
+                        </ATag>
+                      </div>
+                    </div>
+
+                    <p
+                      v-if="entry.isGroup || entry.primary.description"
+                      class="co-comfy-workflow-desc"
+                    >
+                      {{
+                        entry.isGroup
+                          ? t("comfy.digitalHumanUnifiedDesc")
+                          : tb(entry.primary.description)
+                      }}
+                    </p>
+
+                    <div
+                      v-if="entry.primary.pipeline?.kind === 'digital_human'"
+                      class="co-comfy-wf-io-strip"
+                    >
+                      <div class="co-comfy-wf-io-row">
+                        {{ t("comfy.ioInputDigitalHuman") }}
+                      </div>
+                      <div class="co-comfy-wf-io-row">
+                        {{ t("comfy.ioOutputDigitalHuman") }}
+                      </div>
+                    </div>
+                    <div
+                      v-else-if="entry.primary.pipeline?.kind === 'fashion_tryon'"
+                      class="co-comfy-wf-io-strip"
+                    >
+                      <div class="co-comfy-wf-io-row">
+                        {{ t("comfy.ioInputFashionTryOn") }}
+                      </div>
+                      <div class="co-comfy-wf-io-row">
+                        {{ t("comfy.ioOutputFashionTryOn") }}
+                      </div>
+                    </div>
+                  </button>
+
+                  <div
+                    class="co-comfy-wf-card-footer"
+                    @click="
+                      !submittingRun &&
+                      !hasUploadingField &&
+                      openStudioEntryDrawer(entry)
+                    "
+                  >
+                    <div class="co-comfy-wf-specs">
+                      <ColabOneTooltip
+                        v-for="badge in getStudioEntrySpecBadges(entry)"
+                        :key="badge.key"
+                        :title="badge.tooltip"
+                        placement="top"
+                      >
+                        <span
+                          class="co-comfy-wf-spec-badge"
+                          :class="`is-${badge.kind}`"
+                          :data-spec-kind="badge.kind"
+                        >
+                          <PhGraphicsCard
+                            v-if="badge.kind === 'vram'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <PhHardDrives
+                            v-else-if="badge.kind === 'disk'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <PhStack
+                            v-else-if="badge.kind === 'engines'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <PhTreeStructure
+                            v-else-if="badge.kind === 'nodes'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <PhSlidersHorizontal
+                            v-else-if="badge.kind === 'fields'"
+                            :size="12"
+                            weight="duotone"
+                            class="co-comfy-wf-spec-icon"
+                            aria-hidden="true"
+                          />
+                          <span class="co-comfy-wf-spec-copy"
+                            ><span
+                              v-if="badge.label"
+                              class="co-comfy-wf-spec-label"
+                              >{{ badge.label }}</span
+                            ><template v-if="badge.label">{{ " " }}</template
+                            ><span class="co-comfy-wf-spec-value">{{
+                              badge.value
+                            }}</span></span
+                          >
                         </span>
+                      </ColabOneTooltip>
+                    </div>
+                    <div class="co-comfy-wf-footer-actions">
+                      <ColabOneTooltip
+                        :title="t('comfy.quickOutputsWorkflowTooltip')"
+                        placement="top"
+                      >
+                        <button
+                          type="button"
+                          class="co-comfy-wf-outputs-btn"
+                          :class="{
+                            'has-unread':
+                              getStudioEntryUnreadOutputCount(entry) > 0,
+                          }"
+                          :data-testid="`comfy-wf-outputs-${studioEntryShareId(entry)}`"
+                          :aria-label="
+                            t('comfy.quickOutputsWorkflowAria', {
+                              name: studioEntryDisplayName(entry),
+                            })
+                          "
+                          @click.stop="openOutputsDrawerForEntry(entry)"
+                        >
+                          <PhImage :size="14" aria-hidden="true" />
+                          <span>{{ t("comfy.quickOutputsWorkflowBtn") }}</span>
+                          <span
+                            v-if="getStudioEntryUnreadOutputCount(entry) > 0"
+                            class="co-comfy-wf-outputs-dot"
+                            :data-testid="`comfy-wf-outputs-unread-${studioEntryShareId(entry)}`"
+                            aria-hidden="true"
+                          />
+                          <span
+                            v-if="getStudioEntryOutputCount(entry) > 0"
+                            class="co-comfy-wf-outputs-count co-comfy-mono"
+                            :data-testid="`comfy-wf-outputs-count-${studioEntryShareId(entry)}`"
+                          >
+                            {{ getStudioEntryOutputCount(entry) }}
+                          </span>
+                        </button>
+                      </ColabOneTooltip>
+                      <ColabOneTooltip
+                        v-if="props.canShareWorkflows"
+                        :title="t('comfy.quickShareWorkflowTooltip')"
+                        placement="top"
+                      >
+                        <button
+                          type="button"
+                          class="co-comfy-wf-share-btn"
+                          :data-testid="`comfy-wf-quick-share-${studioEntryShareId(entry)}`"
+                          :aria-label="
+                            t('comfy.quickShareWorkflowAria', {
+                              name: studioEntryDisplayName(entry),
+                            })
+                          "
+                          @click.stop="openQuickShareForEntry(entry)"
+                        >
+                          <PhShareNetwork :size="14" aria-hidden="true" />
+                          <span>{{ t("comfy.quickShareWorkflowBtn") }}</span>
+                        </button>
+                      </ColabOneTooltip>
+                      <button
+                        type="button"
+                        class="co-comfy-wf-cta"
+                        :disabled="submittingRun || hasUploadingField"
+                        @click.stop="openStudioEntryDrawer(entry)"
+                      >
+                        <PhSlidersHorizontal :size="14" aria-hidden="true" />
+                        <span>{{ t("comfy.configureAndRun") }}</span>
                       </button>
-                    </ColabOneTooltip>
+                    </div>
+                  </div>
+
+                  <div class="co-comfy-wf-actions">
                     <ColabOneTooltip
-                      v-if="props.canShareWorkflows"
-                      :title="t('comfy.quickShareWorkflowTooltip')"
-                      placement="top"
+                      v-if="group.sortable"
+                      :title="t('comfy.reorderWorkflowHint')"
+                      :disabled="!!workflowDrag"
                     >
                       <button
                         type="button"
-                        class="co-comfy-wf-share-btn"
-                        :data-testid="`comfy-wf-quick-share-${studioEntryShareId(entry)}`"
+                        class="co-comfy-wf-grip"
                         :aria-label="
-                          t('comfy.quickShareWorkflowAria', {
+                          t('comfy.reorderWorkflowAria', {
                             name: studioEntryDisplayName(entry),
+                            position: index + 1,
+                            count: group.entries.length,
                           })
                         "
-                        @click.stop="openQuickShareForEntry(entry)"
+                        aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Home End"
+                        @pointerdown="
+                          startWorkflowDrag(
+                            $event,
+                            entry.key,
+                            studioEntryDisplayName(entry),
+                          )
+                        "
+                        @keydown="onWorkflowOrderKeydown($event, entry.key)"
+                        @click.stop
                       >
-                        <PhShareNetwork :size="14" aria-hidden="true" />
-                        <span>{{ t("comfy.quickShareWorkflowBtn") }}</span>
+                        <PhDotsSixVertical
+                          :size="19"
+                          weight="bold"
+                          aria-hidden="true"
+                        />
                       </button>
                     </ColabOneTooltip>
-                    <button
-                      type="button"
-                      class="co-comfy-wf-cta"
-                      :disabled="submittingRun || hasUploadingField"
-                      @click.stop="openStudioEntryDrawer(entry)"
-                    >
-                      <PhSlidersHorizontal :size="14" aria-hidden="true" />
-                      <span>{{ t("comfy.configureAndRun") }}</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  v-if="!entry.isGroup && entry.primary.source === 'custom'"
-                  class="co-comfy-wf-actions"
-                >
-                  <APopconfirm
-                    :open="deleteConfirmWorkflowId === entry.primary.id"
-                    :title="
-                      t('comfy.deleteWorkflowTitle', {
-                        name: tb(entry.primary.name),
-                      })
-                    "
-                    :description="t('comfy.deleteWorkflowDesc')"
-                    :ok-text="t('common.confirmDelete')"
-                    :cancel-text="t('common.cancel')"
-                    :disabled="busy"
-                    :ok-button-props="{ danger: true }"
-                    placement="topRight"
-                    @open-change="
-                      (open) => {
-                        if (open) {
-                          deleteConfirmWorkflowId = entry.primary.id;
-                        } else if (
-                          deleteConfirmWorkflowId === entry.primary.id
-                        ) {
-                          deleteConfirmWorkflowId = '';
-                        }
-                      }
-                    "
-                    @confirm="
-                      deleteConfirmWorkflowId = '';
-                      deleteWorkflow(entry.primary);
-                    "
-                  >
-                    <span class="co-popconfirm-anchor">
-                      <ColabOneTooltip
-                        :title="t('comfy.deleteWorkflowTooltip')"
-                        :disabled="
-                          deleteConfirmWorkflowId === entry.primary.id
-                        "
+                    <ColabOneTooltip :title="group.pinLabel">
+                      <button
+                        type="button"
+                        class="co-comfy-wf-pin-btn"
+                        :aria-label="`${group.pinLabel} ${studioEntryDisplayName(entry)}`"
+                        :aria-pressed="group.pinned"
+                        @click.stop="toggleWorkflowPin(entry, $event)"
                       >
-                        <AButton
-                          type="text"
-                          size="small"
-                          danger
-                          class="co-comfy-wf-delete-btn"
-                          :aria-label="t('comfy.deleteWorkflowTooltip')"
-                          :disabled="busy"
+                        <PhPushPin
+                          :size="17"
+                          :weight="group.pinned ? 'fill' : 'regular'"
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </ColabOneTooltip>
+                    <APopconfirm
+                      v-if="!entry.isGroup && entry.primary.source === 'custom'"
+                      :open="deleteConfirmWorkflowId === entry.primary.id"
+                      :title="
+                        t('comfy.deleteWorkflowTitle', {
+                          name: tb(entry.primary.name),
+                        })
+                      "
+                      :description="t('comfy.deleteWorkflowDesc')"
+                      :ok-text="t('common.confirmDelete')"
+                      :cancel-text="t('common.cancel')"
+                      :disabled="busy"
+                      :ok-button-props="{ danger: true }"
+                      placement="topRight"
+                      @open-change="
+                        (open) => {
+                          if (open) {
+                            deleteConfirmWorkflowId = entry.primary.id;
+                          } else if (
+                            deleteConfirmWorkflowId === entry.primary.id
+                          ) {
+                            deleteConfirmWorkflowId = '';
+                          }
+                        }
+                      "
+                      @confirm="
+                        deleteConfirmWorkflowId = '';
+                        deleteWorkflow(entry);
+                      "
+                    >
+                      <span class="co-popconfirm-anchor">
+                        <ColabOneTooltip
+                          :title="t('comfy.deleteWorkflowTooltip')"
+                          :disabled="
+                            deleteConfirmWorkflowId === entry.primary.id
+                          "
                         >
-                          <template #icon>
-                            <PhTrash :size="15" />
-                          </template>
-                        </AButton>
-                      </ColabOneTooltip>
-                    </span>
-                  </APopconfirm>
+                          <AButton
+                            type="text"
+                            size="small"
+                            danger
+                            class="co-comfy-wf-delete-btn"
+                            :aria-label="t('comfy.deleteWorkflowTooltip')"
+                            :disabled="busy"
+                          >
+                            <template #icon>
+                              <PhTrash :size="15" />
+                            </template>
+                          </AButton>
+                        </ColabOneTooltip>
+                      </span>
+                    </APopconfirm>
+                  </div>
                 </div>
               </div>
             </div>
@@ -16379,6 +16556,18 @@ defineExpose({
         </ATabPane>
       </ATabs>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="workflowDrag"
+        ref="workflowDragPreview"
+        class="co-comfy-wf-drag-preview"
+        aria-hidden="true"
+      >
+        <PhDotsSixVertical :size="18" weight="bold" />
+        <span>{{ workflowDrag.name }}</span>
+      </div>
+    </Teleport>
 
     <ColabOneShortDramaStudio
       v-if="paramDrawerOpen && isShortDrama && selectedWorkflow"
@@ -21152,6 +21341,37 @@ defineExpose({
 }
 
 /* Full-Width Spacious Workflow Card Grid */
+.co-comfy-wf-group-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 4px 0 10px;
+  color: var(--co-text);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.co-comfy-wf-group-title svg {
+  color: var(--co-accent-strong);
+}
+
+.co-comfy-wf-group-title::after {
+  content: "";
+  flex: 1;
+  margin-left: 5px;
+  border-top: 1px solid var(--co-border-secondary);
+}
+
+.co-comfy-wf-group-count {
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
+}
+
 .co-comfy-workflow-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -21159,9 +21379,85 @@ defineExpose({
   align-items: stretch;
 }
 
+.co-comfy-workflow-list.is-pinned > .co-comfy-workflow-item:only-child {
+  grid-column: 1 / -1;
+}
+
+.co-comfy-workflow-list.is-sortable {
+  --co-wf-grip-space: 36px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.co-comfy-workflow-list.is-sorting {
+  cursor: grabbing;
+}
+
+.co-comfy-workflow-item.is-dragging {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+.co-comfy-workflow-item:is(.is-drop-before, .is-drop-after) {
+  border-color: var(--co-accent);
+  background: var(--co-selected);
+}
+
+.co-comfy-workflow-item:is(.is-drop-before, .is-drop-after)::before {
+  content: "";
+  position: absolute;
+  inset: 12px auto 12px 3px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--co-accent);
+  pointer-events: none;
+}
+
+.co-comfy-workflow-item.is-drop-after::before {
+  right: 3px;
+  left: auto;
+}
+
+.co-comfy-wf-drag-preview {
+  position: fixed;
+  top: 0;
+  left: 0;
+  transform: translateX(-110%);
+  z-index: 2100;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(300px, 85vw);
+  padding: 7px 12px 7px 8px;
+  border-radius: 9px;
+  background: var(--co-accent);
+  color: white;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--co-card-shadow-hover);
+}
+
+.co-comfy-wf-drag-preview span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 @media (max-width: 820px) {
   .co-comfy-workflow-list {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .co-comfy-workflow-item:is(.is-drop-before, .is-drop-after)::before {
+    inset: 3px 12px auto;
+    height: 3px;
+    width: auto;
+  }
+
+  .co-comfy-workflow-item.is-drop-after::before {
+    top: auto;
+    bottom: 3px;
   }
 }
 
@@ -21245,7 +21541,12 @@ defineExpose({
 }
 
 .co-comfy-workflow-item.has-actions .co-comfy-wf-card-head {
-  padding-right: 34px;
+  width: 100%;
+  padding-inline-end: calc(36px + var(--co-wf-grip-space, 0px));
+}
+
+.co-comfy-workflow-item.has-delete .co-comfy-wf-card-head {
+  padding-inline-end: calc(66px + var(--co-wf-grip-space, 0px));
 }
 
 .co-comfy-wf-card-head {
@@ -21301,10 +21602,42 @@ defineExpose({
 
 .co-comfy-wf-actions {
   position: absolute;
-  top: 18px;
+  top: 22px;
   right: 16px;
   z-index: 2;
-  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.co-comfy-wf-grip,
+.co-comfy-wf-pin-btn {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--co-muted);
+  cursor: pointer;
+}
+
+.co-comfy-wf-grip {
+  touch-action: none;
+  cursor: grab;
+}
+
+.co-comfy-wf-grip:active {
+  cursor: grabbing;
+}
+
+.co-comfy-wf-grip:hover,
+.co-comfy-wf-pin-btn:hover,
+.co-comfy-wf-pin-btn[aria-pressed="true"] {
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
 }
 
 .co-comfy-wf-delete-btn {
@@ -21650,6 +21983,8 @@ button.co-comfy-wf-cta:disabled {
   cursor: not-allowed;
 }
 
+.co-comfy-wf-grip:focus-visible,
+.co-comfy-wf-pin-btn:focus-visible,
 .co-comfy-wf-outputs-btn:focus-visible,
 .co-comfy-wf-share-btn:focus-visible,
 button.co-comfy-wf-cta:focus-visible {
@@ -21658,7 +21993,11 @@ button.co-comfy-wf-cta:focus-visible {
 }
 
 .co-comfy-workflow-item:hover:not(.is-disabled):not(
-    :has(.co-comfy-wf-share-btn:hover, .co-comfy-wf-outputs-btn:hover)
+    :has(
+      .co-comfy-wf-actions:hover,
+      .co-comfy-wf-share-btn:hover,
+      .co-comfy-wf-outputs-btn:hover
+    )
   )
   .co-comfy-wf-cta,
 .co-comfy-workflow-item.is-selected .co-comfy-wf-cta {

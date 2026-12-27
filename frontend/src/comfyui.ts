@@ -2468,19 +2468,14 @@ export function buildColabOneStudioWorkflowEntries(
       builtinDigitalHumans.push(wf);
     }
   }
-  if (builtinDigitalHumans.length < 2) {
-    return list.map((wf) => ({
-      key: wf.id,
-      isGroup: false,
-      workflows: [wf],
-      primary: wf,
-    }));
-  }
-
+  // Reserve the group key even when built-ins are hidden so custom keys stay stable.
   const entries: ColabOneStudioWorkflowEntry[] = [];
   let groupInserted = false;
   for (const wf of list) {
-    if (isColabOneBuiltinDigitalHumanWorkflow(wf)) {
+    if (
+      builtinDigitalHumans.length >= 2 &&
+      isColabOneBuiltinDigitalHumanWorkflow(wf)
+    ) {
       if (!groupInserted) {
         entries.push({
           key: COLABONE_DIGITAL_HUMAN_GROUP_KEY,
@@ -2502,6 +2497,44 @@ export function buildColabOneStudioWorkflowEntries(
     });
   }
   return entries;
+}
+
+export function groupColabOneStudioWorkflowEntries(
+  entries: readonly ColabOneStudioWorkflowEntry[],
+  pinnedKeys: readonly string[],
+) {
+  // Only partition visible cards. Hidden workflows keep their place in the pin order.
+  const remaining = new Map(entries.map((entry) => [entry.key, entry]));
+  const pinned: ColabOneStudioWorkflowEntry[] = [];
+  for (const key of pinnedKeys) {
+    const entry = remaining.get(key);
+    if (!entry) continue;
+    pinned.push(entry);
+    remaining.delete(key);
+  }
+  return [
+    { pinned: true, entries: pinned },
+    { pinned: false, entries: [...remaining.values()] },
+  ].filter((group) => group.entries.length > 0);
+}
+
+export function moveColabOnePinnedWorkflow(
+  keys: readonly string[],
+  visibleKeys: readonly string[],
+  source: string,
+  target: string,
+): string[] | null {
+  const visible = new Set(visibleKeys);
+  const ordered = keys.filter((key) => visible.has(key));
+  const from = ordered.indexOf(source);
+  const to = ordered.indexOf(target);
+  if (from < 0 || to < 0 || from === to) return null;
+
+  // Move into the target's slot, leaving any hidden pins at their saved positions.
+  ordered.splice(from, 1);
+  ordered.splice(to, 0, source);
+  let index = 0;
+  return keys.map((key) => (visible.has(key) ? ordered[index++] : key));
 }
 
 export type ColabOneWorkflowSpecBadgeKind =
@@ -2816,6 +2849,38 @@ function resolveColabOneLocalStorage(storage?: Storage | null): Storage | null {
     return typeof window !== "undefined" ? (window.localStorage ?? null) : null;
   } catch {
     return null;
+  }
+}
+
+export function readColabOnePinnedWorkflows(storage?: Storage | null): string[] {
+  try {
+    const raw = resolveColabOneLocalStorage(storage)?.getItem(
+      COLABONE_STORAGE_KEYS.comfyPinnedWorkflows,
+    );
+    if (!raw) return [];
+    const keys: unknown = JSON.parse(raw);
+    if (!Array.isArray(keys)) return [];
+    const pins = new Set<string>();
+    for (const key of keys) {
+      if (typeof key === "string" && key.trim()) pins.add(key.trim());
+    }
+    return [...pins];
+  } catch {
+    return [];
+  }
+}
+
+export function writeColabOnePinnedWorkflows(
+  keys: readonly string[],
+  storage?: Storage | null,
+): void {
+  const target = resolveColabOneLocalStorage(storage);
+  const key = COLABONE_STORAGE_KEYS.comfyPinnedWorkflows;
+  try {
+    if (keys.length) target?.setItem(key, JSON.stringify(keys));
+    else target?.removeItem(key);
+  } catch {
+    // Pins still work in memory when local storage is unavailable.
   }
 }
 

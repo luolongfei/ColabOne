@@ -3745,6 +3745,149 @@ test("ComfyUI Studio validates and imports API workflow offline, rejects canvas 
   await expect(outputsDrawer).toBeHidden();
 });
 
+test("ComfyUI Studio pins built-in and imported cards in a persistent group", async ({
+  page,
+}) => {
+  const catalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  await mock(page);
+  async function openStudio() {
+    await page.evaluate((cat) => {
+      const state = (window as any).__state;
+      state.workflows = [
+        ...cat.templates,
+        {
+          id: "custom-photo",
+          name: "人像修图",
+          source: "custom",
+          node_count: 3,
+          fields: [],
+        },
+      ];
+      state.tts_engines = cat.tts_engines;
+    }, catalog);
+    await navItem(page, "ComfyUI").click();
+  }
+  await openStudio();
+  const studio = page.locator(".co-comfy-studio-section");
+  const cards = studio.getByRole("listitem");
+  const pinned = studio.getByRole("list", { name: "已置顶" });
+  const others = studio.getByRole("list", { name: "其他工作流" });
+  const titles = ".co-comfy-wf-card-title";
+  await expect(cards).toHaveCount(6);
+  const initialOrder = await cards.locator(titles).allTextContents();
+  await expect(studio.getByRole("heading", { level: 3 })).toHaveCount(0);
+
+  await studio.getByRole("button", { name: "置顶工作流 人像修图" }).click();
+  await expect(pinned.locator(titles)).toHaveText(["人像修图"]);
+  await expect(studio.locator(".co-comfy-wf-grip")).toHaveCount(0);
+  await expect(others.getByRole("listitem")).toHaveCount(5);
+  await others
+    .getByRole("button", { name: "置顶工作流 口播数字人" })
+    .press("Enter");
+  const unpinHuman = pinned.getByRole("button", { name: "取消置顶 口播数字人" });
+  await expect(unpinHuman).toBeFocused();
+  await expect(unpinHuman).toHaveAttribute("aria-pressed", "true");
+  await expect(pinned.locator(titles)).toHaveText(["口播数字人", "人像修图"]);
+  await expect(studio.locator(".co-comfy-count-tag")).toHaveText("6 个工作流");
+  await expect(page.locator(".co-comfy-param-drawer-root")).toBeHidden();
+  await expect(cards).toHaveCount(6);
+
+  await page.reload();
+  await openStudio();
+  await expect(pinned.locator(titles)).toHaveText(["口播数字人", "人像修图"]);
+  await unpinHuman.click();
+  await pinned.getByRole("button", { name: "取消置顶 人像修图" }).click();
+  await expect(pinned).toHaveCount(0);
+  await expect(others).toHaveCount(0);
+  await expect(cards.locator(titles)).toHaveText(initialOrder);
+
+  await studio.getByRole("button", { name: "置顶工作流 人像修图" }).click();
+  await pinned.getByRole("button", { name: "删除自定义工作流" }).click();
+  await page.getByRole("button", { name: "确认删除" }).click();
+  await expect(cards).toHaveCount(5);
+  await expect(pinned).toHaveCount(0);
+  await page.reload();
+  await openStudio();
+  await expect(cards).toHaveCount(6);
+  await expect(pinned).toHaveCount(0);
+});
+
+test("ComfyUI Studio reorders pinned workflows by drag and keyboard and restores their order", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1160, height: 1200 });
+  await mock(page);
+  async function openStudio() {
+    await page.evaluate(() => {
+      (window as any).__state.workflows = ["修图", "配音", "插画", "剪辑"].map(
+        (name, i) => ({
+          id: "custom-" + i,
+          name,
+          source: "custom",
+          node_count: 2,
+          fields: [],
+        }),
+      );
+    });
+    await navItem(page, "ComfyUI").click();
+  }
+  await openStudio();
+  const studio = page.locator(".co-comfy-studio-section");
+  const pinned = studio.getByRole("list", { name: "已置顶" });
+  const others = studio.getByRole("list", { name: "其他工作流" });
+  const cards = pinned.getByRole("listitem");
+  const titles = cards.locator(".co-comfy-wf-card-title");
+  const grip = (name: string) =>
+    cards.filter({ hasText: name }).locator(".co-comfy-wf-grip");
+  for (const name of ["插画", "配音", "修图"]) {
+    await studio.getByRole("button", { name: "置顶工作流 " + name }).click();
+  }
+  await expect(titles).toHaveText(["修图", "配音", "插画"]);
+  await expect(others.locator(".co-comfy-wf-grip")).toHaveCount(0);
+  await grip("插画").dragTo(cards.first());
+  await expect(titles).toHaveText(["插画", "修图", "配音"]);
+  await cards.first().locator(".co-comfy-wf-card-trigger").dragTo(cards.nth(1));
+  await expect(titles).toHaveText(["修图", "插画", "配音"]);
+  await expect(page.locator(".co-comfy-param-drawer-root")).toBeHidden();
+
+  await grip("配音").hover();
+  await page.mouse.down();
+  await cards.first().hover();
+  await expect(cards.first()).toHaveClass(/is-drop-before/);
+  await page.keyboard.press("Escape");
+  await page.mouse.up();
+  await expect(page.locator(".co-comfy-wf-drag-preview")).toHaveCount(0);
+  await grip("配音").dragTo(others.getByRole("listitem"));
+  await expect(titles).toHaveText(["修图", "插画", "配音"]);
+  await expect(others.getByRole("listitem")).toHaveCount(1);
+  await page.reload();
+  await openStudio();
+  await expect(titles).toHaveText(["修图", "插画", "配音"]);
+
+  // The center gap of the two-column grid inserts between the first two cards.
+  const gridWidth = await pinned.evaluate((list) => list.clientWidth);
+  await grip("配音").dragTo(pinned, {
+    targetPosition: { x: gridWidth / 2, y: 50 },
+  });
+  await expect(titles).toHaveText(["修图", "配音", "插画"]);
+  await grip("配音").press("Home");
+  await expect(grip("配音")).toBeFocused();
+  await expect(titles).toHaveText(["配音", "修图", "插画"]);
+  await page.keyboard.press("ArrowDown");
+  await expect(titles).toHaveText(["修图", "配音", "插画"]);
+  await pinned.getByRole("button", { name: "取消置顶 配音" }).click();
+  await expect(titles).toHaveText(["修图", "插画"]);
+  await expect(others.locator(".co-comfy-wf-card-title")).toHaveText([
+    "配音",
+    "剪辑",
+  ]);
+});
+
 test("ComfyUI built-in digital human unified entry shows beginner essentials first, auto-selects InfiniteTalk on T4, and omits non-commercial badges and banners", async ({
   page,
 }) => {

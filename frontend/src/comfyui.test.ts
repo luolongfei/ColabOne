@@ -29,6 +29,7 @@ import {
   formatOutputCreatedAt,
   formatOutputCreatedAtISO,
   formatOutputSize,
+  groupColabOneStudioWorkflowEntries,
   groupWorkflowFields,
   guessColabOneFashionPhotoRole,
   hasNonCommercialNotice,
@@ -40,6 +41,7 @@ import {
   isColabOneWorkflowFieldVisible,
   isWorkflowFieldVisible,
   missingRequiredWorkflowFields,
+  moveColabOnePinnedWorkflow,
   outputBlobURL,
   parseColabOneFashionPhotoMeta,
   parseColabOneFashionPoseShots,
@@ -47,6 +49,7 @@ import {
   partitionWorkflowFields,
   pickColabOneNextFashionPoseRefSlotKeys,
   pickColabOneNextFashionSlotKeys,
+  readColabOnePinnedWorkflows,
   readColabOnePreferredDigitalHumanEngine,
   reconcileColabOneFashionPhotoList,
   remapColabOnePresetPromptFieldsForLocale,
@@ -69,6 +72,7 @@ import {
   serializeColabOneFashionPoseShots,
   transferColabOneDigitalHumanFields,
   workflowModelsTotalBytes,
+  writeColabOnePinnedWorkflows,
   writeColabOnePreferredDigitalHumanEngine,
 } from "./comfyui";
 import {
@@ -4256,6 +4260,75 @@ describe("unified digital human workflow helpers", () => {
       ]);
       expect(mixedEntries[1].isGroup).toBe(false);
       expect(mixedEntries[1].primary).toBe(collidingCustom);
+      expect(buildColabOneStudioWorkflowEntries([collidingCustom])[0].key).toBe(
+        mixedEntries[1].key,
+      );
+    });
+  });
+
+  describe("Workflow Studio pins", () => {
+    it("groups visible cards in pin order and preserves the original order of the rest", () => {
+      const workflows = [
+        makeWorkflow({ id: "a", source: "custom" }),
+        makeInfiniteTalkWorkflow(),
+        makeWorkflow({ id: "b", source: "custom" }),
+        makeLongCatWorkflow(),
+        makeWorkflow({ id: "c", source: "custom" }),
+      ];
+      const entries = buildColabOneStudioWorkflowEntries(workflows);
+      const [a, human, b, c] = entries;
+      const keys = ["c", "missing", human.key, "c"];
+      expect(groupColabOneStudioWorkflowEntries(entries, keys)).toEqual([
+        { pinned: true, entries: [c, human] },
+        { pinned: false, entries: [a, b] },
+      ]);
+      const custom = buildColabOneStudioWorkflowEntries(
+        filterColabOneVisibleWorkflows(workflows, false),
+      );
+      expect(groupColabOneStudioWorkflowEntries(custom, [human.key])).toEqual([
+        { pinned: false, entries: [a, b, c] },
+      ]);
+      expect(groupColabOneStudioWorkflowEntries(entries, [])).toEqual([
+        { pinned: false, entries: [a, human, b, c] },
+      ]);
+      expect(groupColabOneStudioWorkflowEntries([c], keys)).toEqual([
+        { pinned: true, entries: [c] },
+      ]);
+      expect(groupColabOneStudioWorkflowEntries([], keys)).toEqual([]);
+    });
+
+    it("moves pins in both directions without moving hidden pins or mutating the original order", () => {
+      const keys = ["a", "hidden", "b", "c", "d"];
+      const visible = ["a", "b", "c", "d"];
+      expect(moveColabOnePinnedWorkflow(keys, visible, "d", "a")).toEqual([
+        "d", "hidden", "a", "b", "c",
+      ]);
+      expect(moveColabOnePinnedWorkflow(keys, visible, "a", "c")).toEqual([
+        "b", "hidden", "c", "a", "d",
+      ]);
+      expect(moveColabOnePinnedWorkflow(keys, visible, "b", "b")).toBeNull();
+      expect(moveColabOnePinnedWorkflow(keys, visible, "a", "hidden")).toBeNull();
+      expect(moveColabOnePinnedWorkflow(keys, visible, "absent", "c")).toBeNull();
+      expect(keys).toEqual(["a", "hidden", "b", "c", "d"]);
+      expect(visible).toEqual(["a", "b", "c", "d"]);
+    });
+
+    it("remembers pins locally and ignores malformed or inaccessible storage", () => {
+      const storage = makeMockStorage();
+      const key = COLABONE_STORAGE_KEYS.comfyPinnedWorkflows;
+      const pins = ["custom", COLABONE_DIGITAL_HUMAN_GROUP_KEY];
+      writeColabOnePinnedWorkflows(pins, storage);
+      expect(readColabOnePinnedWorkflows(storage)).toEqual(pins);
+      writeColabOnePinnedWorkflows([], storage);
+      expect(storage.getItem(key)).toBeNull();
+      storage.setItem(key, '[null, "custom", 1, " ", "custom"]');
+      expect(readColabOnePinnedWorkflows(storage)).toEqual(["custom"]);
+      storage.setItem(key, "{");
+      expect(readColabOnePinnedWorkflows(storage)).toEqual([]);
+      expect(readColabOnePinnedWorkflows(makeThrowingStorage())).toEqual([]);
+      expect(() =>
+        writeColabOnePinnedWorkflows(pins, makeThrowingStorage()),
+      ).not.toThrow();
     });
   });
 
