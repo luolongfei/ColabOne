@@ -245,6 +245,7 @@ export interface ColabOneComfyPipelineSpec {
     | "digital_human"
     | "fashion_tryon"
     | "anime_drama"
+    | "short_drama"
     | "audio_extract";
   video_backend?:
     | "infinitetalk"
@@ -252,6 +253,7 @@ export interface ColabOneComfyPipelineSpec {
     | "longcat_avatar_native"
     | "anime_wan_hybrid"
     | "anime_ltx23"
+    | "minimax_h3_ref2va"
     | "custom";
   default_tts_engine?: string;
   supported_tts_engines?: string[];

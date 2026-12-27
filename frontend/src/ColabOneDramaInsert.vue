@@ -1,0 +1,77 @@
+<script setup lang="ts">
+import { ref } from "vue";
+import {
+  PhPlus,
+  PhMountains,
+  PhUser,
+  PhTextT,
+  PhFilmSlate,
+} from "@phosphor-icons/vue";
+import {
+  colabOneDramaKinds,
+  type ColabOneDramaRole,
+  type ColabOneDramaKind,
+} from "./colabOneShortDrama";
+defineProps<{
+  label: string;
+  roles?: ColabOneDramaRole[];
+  photos: Record<string, string>;
+  inline?: boolean;
+}>();
+const emit = defineEmits<{
+  insert: [kind: ColabOneDramaKind];
+  speak: [id: string];
+}>();
+const menu = ref<HTMLDetailsElement>();
+const symbols = {
+  cutaway: PhMountains,
+  reaction: PhUser,
+  card: PhTextT,
+  shot: PhFilmSlate,
+};
+function close() {
+  if (menu.value) menu.value.open = false;
+}
+</script>
+<template>
+  <details class="co-insert" ref="menu" name="co-drama-gap">
+    <summary :aria-label="label">
+      <span
+        ><PhPlus /><span class="co-gap-title">{{
+          inline ? "插入" : label
+        }}</span></span
+      >
+    </summary>
+    <div class="co-insert-menu">
+      <div class="co-insert-options">
+        <button
+          v-for="(text, kind) in colabOneDramaKinds"
+          :key="kind"
+          class="co-btn co-small"
+          @click="
+            close();
+            emit('insert', kind);
+          "
+        >
+          <component :is="symbols[kind]" :size="16" />{{ text }}
+        </button>
+      </div>
+      <div v-if="roles?.length" class="co-row co-gap">
+        <span class="co-meta">插入台词</span>
+        <button
+          v-for="a in roles"
+          :key="a.id"
+          class="co-person"
+          @click="
+            close();
+            emit('speak', a.id);
+          "
+        >
+          <span v-if="photos[a.photos[0]]" class="co-img"
+            ><img :src="photos[a.photos[0]]" alt="" /></span
+          ><PhUser v-else />{{ a.name }}
+        </button>
+      </div>
+    </div>
+  </details>
+</template>

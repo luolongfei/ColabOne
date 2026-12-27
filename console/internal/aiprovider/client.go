@@ -369,6 +369,30 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 // ChatCompleteJSON calls the configured OpenAI-compatible chat completions endpoint
 // and returns the extracted JSON object string along with the model identifier.
 func (c *ColabOneAIProviderClient) ChatCompleteJSON(ctx context.Context, profile ColabOneAIProviderProfile, systemPrompt, userPrompt string, endpointLabel string) (string, string, error) {
+	return c.chatCompleteJSON(ctx, profile, systemPrompt, strings.TrimSpace(userPrompt), endpointLabel)
+}
+
+// ChatCompleteVisionJSON labels each inline image with its role. Never send external URLs.
+func (c *ColabOneAIProviderClient) ChatCompleteVisionJSON(ctx context.Context, profile ColabOneAIProviderProfile, systemPrompt, userPrompt string, refs []ColabOneReferenceImage, endpointLabel string) (string, string, error) {
+	if len(refs) == 0 {
+		return "", "", errors.New("请先上传要分析的画面")
+	}
+	content := []map[string]any{{"type": "text", "text": strings.TrimSpace(userPrompt)}}
+	for _, ref := range refs {
+		if len(ref.Data) == 0 || (ref.MIME != "image/jpeg" && ref.MIME != "image/png" && ref.MIME != "image/webp") {
+			return "", "", errors.New("不支持的画面格式")
+		}
+		if ref.Role != "" {
+			content = append(content, map[string]any{"type": "text", "text": ref.Role})
+		}
+		content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{
+			"url": "data:" + ref.MIME + ";base64," + base64.StdEncoding.EncodeToString(ref.Data),
+		}})
+	}
+	return c.chatCompleteJSON(ctx, profile, systemPrompt, content, endpointLabel)
+}
+
+func (c *ColabOneAIProviderClient) chatCompleteJSON(ctx context.Context, profile ColabOneAIProviderProfile, systemPrompt string, content any, endpointLabel string) (string, string, error) {
 	valid, err := ValidateColabOneProviderProfile(profile)
 	if err != nil {
 		return "", "", err
@@ -382,9 +406,9 @@ func (c *ColabOneAIProviderClient) ChatCompleteJSON(ctx context.Context, profile
 	}
 	payload := map[string]any{
 		"model": modelName,
-		"messages": []map[string]string{
+		"messages": []map[string]any{
 			{"role": "system", "content": strings.TrimSpace(systemPrompt)},
-			{"role": "user", "content": strings.TrimSpace(userPrompt)},
+			{"role": "user", "content": content},
 		},
 		"response_format": map[string]string{"type": "json_object"},
 	}

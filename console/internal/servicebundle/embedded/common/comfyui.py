@@ -436,6 +436,7 @@ class ComfyPipelineSpec(BaseModel):
         "digital_human",
         "fashion_tryon",
         "anime_drama",
+        "short_drama",
         "audio_extract",
     ] = "comfy_standard"
     video_backend: Literal[
@@ -444,6 +445,7 @@ class ComfyPipelineSpec(BaseModel):
         "longcat_avatar_native",
         "anime_wan_hybrid",
         "anime_ltx23",
+        "minimax_h3_ref2va",
         "custom",
     ] = "custom"
     default_tts_engine: str = Field(
@@ -1433,6 +1435,77 @@ class ColabOneAnimeEpisodeSpec(BaseModel):
         return self
 
 
+class ColabOneShortDramaLine(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    speaker_name: str = Field(min_length=1, max_length=120)
+    text_primary: str = Field(min_length=1, max_length=1200)
+    language: Literal["zh", "ja", "en"] = "zh"
+    emotion_prompt: str = Field(default="", max_length=240)
+
+
+class ColabOneShortDramaShot(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+    shot_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    kind: Literal["shot", "reaction", "cutaway", "card"] = "shot"
+    scene: str = Field(default="", max_length=300)
+    take: int = Field(default=1, ge=1, le=999)
+    seed: int = Field(ge=0, le=2147483647)
+    duration_seconds: int = Field(ge=1, le=15)
+    visual_prompt: str = Field(min_length=1, max_length=4000)
+    framing: str = Field(default="", max_length=160)
+    camera_motion: str = Field(default="", max_length=240)
+    continuity: str = Field(default="", max_length=600)
+    sfx_prompt: str = Field(default="", max_length=600)
+    start_keyframe: str = Field(default="", max_length=128)
+    end_keyframe: str = Field(default="", max_length=128)
+    scene_image: str = Field(default="", max_length=128)
+    offscreen: bool = False
+    cast_images: list[str] = Field(default_factory=list, max_length=9)
+    cast_image_names: list[str] = Field(default_factory=list, max_length=9)
+    dialogues: list[ColabOneShortDramaLine] = Field(default_factory=list, max_length=8)
+
+    def media(self) -> list[str]:
+        # Keep this order consistent with the graph inputs and cache key.
+        return [v for v in (self.start_keyframe, self.end_keyframe, self.scene_image, *self.cast_images) if v]
+
+    @model_validator(mode="after")
+    def check_references(self) -> ColabOneShortDramaShot:
+        count = len(self.media())
+        if count > 9 or any(not ref.strip() for ref in self.cast_images):
+            raise ValueError("每个镜头最多使用 9 张有效参考图")
+        if self.offscreen and self.cast_images:
+            raise ValueError("角色不出镜时请移除角色参考图")
+        if self.kind == "card" and (not self.start_keyframe or count != 1 or self.dialogues):
+            raise ValueError("字幕卡需要单张画面且不能包含人物对白")
+        if len(self.cast_image_names) != len(self.cast_images) or any(
+            not name.strip() or len(name) > 120 for name in self.cast_image_names
+        ):
+            raise ValueError("角色名与参考图必须逐张对应")
+        return self
+
+
+class ColabOneShortDramaSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
+    project_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    title: str = Field(min_length=1, max_length=120)
+    quality: Literal["draft", "final"]
+    aspect_ratio: Literal["16:9", "9:16"] = "9:16"
+    style: str = Field(default="", max_length=400)
+    shots: list[ColabOneShortDramaShot] = Field(min_length=1, max_length=64)
+
+    @model_validator(mode="after")
+    def check_shots(self) -> ColabOneShortDramaSpec:
+        if len({shot.shot_id for shot in self.shots}) != len(self.shots):
+            raise ValueError("短剧镜头编号重复")
+        return self
+
+
+def colabone_short_drama_request(req: WorkflowRunRequest) -> tuple[ColabOneShortDramaSpec, set[str]]:
+    episode = ColabOneShortDramaSpec.model_validate_json(str(req.overrides.get("pipeline.episode_json") or ""))
+    refs = [ref for shot in episode.shots for ref in shot.media()]
+    return episode, _storyboard_input_ids(req, refs)
+
+
 def colabone_anime_storyboard_input_ids(req: WorkflowRunRequest) -> set[str]:
     """Validate storyboard media references and include assets beyond the 32 input slots."""
     if str(req.overrides.get("pipeline.work_mode") or "").strip().lower() != "storyboard":
@@ -1449,6 +1522,10 @@ def colabone_anime_storyboard_input_ids(req: WorkflowRunRequest) -> set[str]:
         refs.extend(shot.cast_images)
         for dialogue in shot.dialogues:
             refs.extend((dialogue.voice_ref_audio, dialogue.emotion_ref_audio))
+    return _storyboard_input_ids(req, refs)
+
+
+def _storyboard_input_ids(req: WorkflowRunRequest, refs: list[str]) -> set[str]:
     identities: set[str] = set()
     for value in refs:
         ref = value.strip()

@@ -1351,6 +1351,7 @@ from server.digital_human import (
     resolve_longcat_native_preset,
 )
 from server.anime_drama import ColabOneAnimeDramaRunner
+from server.short_drama import ColabOneShortDramaRunner
 from server.audio_extract import ColabOneAudioExtractRunner
 from server.fashion_model_gen import ColabOneFashionModelGenRunner
 from server.fashion_tryon import ColabOneFashionTryOnRunner
@@ -1439,6 +1440,7 @@ class ColabOneComfyManager:
         self.fashion_tryon = ColabOneFashionTryOnRunner(self)
         self.fashion_model_gen = ColabOneFashionModelGenRunner(self)
         self.anime_drama = ColabOneAnimeDramaRunner(self, self.tts)
+        self.short_drama = ColabOneShortDramaRunner(self)
         self.audio_extract = ColabOneAudioExtractRunner(self)
 
     def is_installed(self) -> bool:
@@ -2333,6 +2335,9 @@ class ColabOneComfyManager:
                 progress_range=progress_range,
             )
             return
+        if pipeline_kind == "short_drama":
+            self.short_drama.ensure_ready(task, hf_token=hf_token, progress_range=progress_range)
+            return
         if pipeline_kind == "anime_drama":
             self.anime_drama.ensure_ready(
                 task,
@@ -3149,6 +3154,8 @@ class ColabOneComfyManager:
                 return self.fashion_tryon.run(task, wf, req, resolved_inputs)
             if (wf.get("pipeline") or {}).get("kind") == "anime_drama":
                 return self.anime_drama.run(task, wf, req, resolved_inputs)
+            if (wf.get("pipeline") or {}).get("kind") == "short_drama":
+                return self.short_drama.run(task, wf, req)
             if (wf.get("pipeline") or {}).get("kind") == "audio_extract":
                 return self.audio_extract.run(task, wf, req, resolved_inputs)
 

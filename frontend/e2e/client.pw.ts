@@ -3767,9 +3767,9 @@ test("ComfyUI built-in digital human unified entry shows beginner essentials fir
   ).toBeVisible();
 
   const cards = page.locator(".co-comfy-workflow-list .co-comfy-workflow-item");
-  await expect(cards).toHaveCount(4);
-  await expect(page.locator(".co-comfy-count-tag")).toContainText("4 个工作流");
-  await expect(page.locator(".co-comfy-tab-badge")).toContainText("4");
+  await expect(cards).toHaveCount(5);
+  await expect(page.locator(".co-comfy-count-tag")).toContainText("5 个工作流");
+  await expect(page.locator(".co-comfy-tab-badge")).toContainText("5");
 
   const digitalHumanCard = cards.first();
   await expect(digitalHumanCard).toHaveAttribute(
@@ -3782,9 +3782,13 @@ test("ComfyUI built-in digital human unified entry shows beginner essentials fir
   );
   await expect(cards.nth(2)).toHaveAttribute(
     "data-workflow-entry-key",
-    "anime-drama-2d",
+    "short-drama-h3",
   );
   await expect(cards.nth(3)).toHaveAttribute(
+    "data-workflow-entry-key",
+    "anime-drama-2d",
+  );
+  await expect(cards.nth(4)).toHaveAttribute(
     "data-workflow-entry-key",
     "audio-extract-studio",
   );
@@ -3911,9 +3915,9 @@ test("ComfyUI built-in digital human unified entry translates cleanly to Japanes
   ).toBeVisible();
 
   const cards = page.locator(".co-comfy-workflow-list .co-comfy-workflow-item");
-  await expect(cards).toHaveCount(4);
+  await expect(cards).toHaveCount(5);
   await expect(page.locator(".co-comfy-count-tag")).toContainText(
-    "4 件のワークフロー",
+    "5 件のワークフロー",
   );
 
   const digitalHumanCard = cards.first();
@@ -4050,13 +4054,13 @@ test("ComfyUI built-in digital human unified entry translates cleanly to Japanes
   await expect(paramDrawer).not.toContainText("仅非商用");
   await expect(paramDrawer).not.toContainText("面壁智能开源");
 
-  // Switch to en-US to verify English plural workflow count ("4 workflows") and clean engine labels.
+  // Switch to en-US to verify English plural workflow count ("5 workflows") and clean engine labels.
   await page.keyboard.press("Escape");
   await expect(paramDrawer).toBeHidden();
   await page.getByTestId("topbar-locale-trigger").click();
   await page.locator('.co-locale-menu-item[data-locale="en-US"]').click();
   await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
-  await expect(page.locator(".co-comfy-count-tag")).toHaveText("4 workflows");
+  await expect(page.locator(".co-comfy-count-tag")).toHaveText("5 workflows");
   await expect(
     digitalHumanCard.locator(".co-comfy-wf-card-title"),
   ).toHaveText("Talking Digital Human");
@@ -4498,9 +4502,9 @@ test("ComfyUI unified digital human card preserves common inputs across engine s
   // 1. Built-in catalog collapses the 2 digital human engines into 1 unified card alongside AI Fashion Try-On, 2D Anime Drama, and Universal Audio Extract (count 4 in 2-column grid, half-grid width).
   const workflowList = page.locator(".co-comfy-workflow-list");
   const cards = workflowList.locator(".co-comfy-workflow-item");
-  await expect(cards).toHaveCount(4);
-  await expect(page.locator(".co-comfy-count-tag")).toContainText("4 个工作流");
-  await expect(page.locator(".co-comfy-tab-badge")).toContainText("4");
+  await expect(cards).toHaveCount(5);
+  await expect(page.locator(".co-comfy-count-tag")).toContainText("5 个工作流");
+  await expect(page.locator(".co-comfy-tab-badge")).toContainText("5");
 
   const unifiedCard = cards.first();
   await expect(unifiedCard).toHaveAttribute(
@@ -4969,7 +4973,7 @@ test("ComfyUI fresh-VM longcat_avatar_native runs directly while ComfyUI is stop
   const workflowList = page.locator('.co-comfy-workflow-list[role="list"]');
   await expect(workflowList).toBeVisible();
   const cards = workflowList.locator('.co-comfy-workflow-item[role="listitem"]');
-  await expect(cards).toHaveCount(4);
+  await expect(cards).toHaveCount(5);
 
   const unifiedCard = cards.first();
   const cardSpecs = unifiedCard.locator(".co-comfy-wf-specs");
@@ -14874,7 +14878,7 @@ test("ComfyUI defaults to Workflow Studio and Native Canvas with built-in workfl
   await expect(page.locator(".co-comfy-canvas-dev-tip")).toHaveCount(0);
   await expect(page.locator(".co-comfy-workflow-list")).toHaveCount(0);
 
-  // 4. Enabling built-in workflows while Studio tab is off auto-enables Studio tab too and reveals all 4 built-in entries.
+  // 4. Enabling built-in workflows while Studio tab is off auto-enables Studio tab too and reveals all 5 built-in entries.
   await navItem(page, "设置").click();
   await builtinSwitch.click();
   await expect(builtinSwitch).toHaveAttribute("aria-checked", "true");
@@ -14882,8 +14886,8 @@ test("ComfyUI defaults to Workflow Studio and Native Canvas with built-in workfl
 
   await navItem(page, "ComfyUI").click();
   const cards = page.locator(".co-comfy-workflow-list .co-comfy-workflow-item");
-  await expect(cards).toHaveCount(4);
-  await expect(page.locator(".co-comfy-count-tag")).toContainText("4 个工作流");
+  await expect(cards).toHaveCount(5);
+  await expect(page.locator(".co-comfy-count-tag")).toContainText("5 个工作流");
 
   // 5. Importing a custom workflow and hiding built-ins preserves ONLY the custom workflow.
   await page.evaluate(() => {
@@ -15197,4 +15201,312 @@ test("community version picker add-to-mine works while GPU is starting and shows
     repo: "org/Qwen-GGUF",
     download: false,
   });
+});
+
+async function openShortDramaStudio(page: import("@playwright/test").Page) {
+  const template = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  ).templates.find((t: any) => t.id === "short-drama-h3");
+  await mock(page, true);
+  await page.evaluate((t) => {
+    const w = window as any;
+    const state = w.__state;
+    state.workflows = [t];
+    state.runtime.capabilities.push(
+      "comfyui_short_drama_h3",
+      "comfyui_short_drama_frames",
+    );
+    state.runtime.gpu.total_mib = 98304;
+    state.runtime.resources.gpu.total_mib = 98304;
+    state.ai_providers = {
+      openai: {
+        provider_id: "openai",
+        prompt_ready: true,
+        configured: true,
+        text_model: "test",
+      },
+      volcengine: {},
+    };
+    const previous = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      const req = args[0];
+      if (
+        method === "ColabOneDesktop.Command" &&
+        req.action === "short_drama.create"
+      ) {
+        w.__calls.push(req);
+        if (req.payload.mode === "frames")
+          return JSON.stringify({ desc: "风吹起落叶，镜头移向渐亮的路灯。" });
+        const { cast } = JSON.parse(req.payload.input);
+        return JSON.stringify({
+          title: "归途",
+          shots: [
+            {
+              title: "重逢",
+              desc: "车站，雨停了。",
+              cast: cast.map((r: any) => r.id),
+              seconds: 8,
+              lines: [
+                { who: cast[0].id, text: "还记得这里吗？" },
+                { who: cast[1].id, text: "一直都记得。" },
+              ],
+            },
+          ],
+        });
+      }
+      if (
+        method === "ColabOneDesktop.Command" &&
+        req.action === "comfyui.run" &&
+        req.payload.workflow_id === t.id
+      ) {
+        w.__calls.push(req);
+        const id = "task-" + w.__calls.length;
+        if (
+          JSON.parse(req.payload.overrides["pipeline.episode_json"]).quality ===
+          "final"
+        ) {
+          state.runtime.tasks.unshift({
+            id,
+            kind: "comfyui_run",
+            state: "queued",
+            workflow_id: t.id,
+            message: "等待拍摄",
+            progress: 0,
+            created_at: Date.now() / 1000,
+          });
+          return JSON.stringify({ id, state: "queued" });
+        }
+        state.comfy_outputs.unshift({
+          id: w.__calls.length.toString(16).padStart(32, "0"),
+          workflow_id: t.id,
+          workflow_name: t.name,
+          task_id: id,
+          kind: "video",
+          extension: "mp4",
+          mime: "video/mp4",
+          filename: "rough.mp4",
+          size: 256,
+          created_at: Date.now() / 1000,
+          storage: "runtime",
+        });
+        return JSON.stringify({ id, state: "completed" });
+      }
+      return previous(method, ...args);
+    };
+  }, template);
+  await navItem(page, "ComfyUI").click();
+  const card = page
+    .locator('[data-workflow-entry-key="short-drama-h3"]')
+    .first();
+  await card.click();
+  const studio = page.getByTestId("short-drama-studio");
+  await expect(studio.getByText("谁来出演？")).toBeVisible();
+  return { studio, card };
+}
+
+test("Short Drama Studio opens on casting, arranges a pasted story, adds a line in one click and submits only approved shots", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  for (const name of ["林安", "何夏", "周明"]) {
+    await studio.getByRole("button", { name: "添加角色", exact: true }).click();
+    await studio.getByLabel("角色名", { exact: true }).fill(name);
+    await studio.getByLabel("性格和说话方式").fill("冷静克制");
+    if (name === "林安") {
+      const chooser = page.waitForEvent("filechooser");
+      await studio.getByText("上传角色照片").click();
+      const buffer = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64",
+      );
+      await (
+        await chooser
+      ).setFiles(
+        ["a", "b"].map((n) => ({
+          name: n + ".png",
+          mimeType: "image/png",
+          buffer,
+        })),
+      );
+      await expect(studio.getByText("参考图 · 2 张")).toBeVisible();
+    }
+    await studio.getByText("保存并加入本剧").click();
+  }
+  await studio
+    .getByRole("button", { name: "试镜", exact: true })
+    .first()
+    .click();
+  await studio.getByText("拍一条试镜").click();
+  await expect(studio.getByText("林安试镜").first()).toBeVisible();
+  await studio.getByText("返回创作").click();
+  await studio.getByText("下一步，写剧情").click();
+  const text = studio.getByLabel("整段剧情");
+  await text.fill("林安和何夏在车站重逢，周明走过来。");
+  await text.dispatchEvent("paste");
+  await expect(studio.getByLabel("输入台词")).toHaveCount(2);
+  await studio.getByRole("button", { name: "给周明加一句台词" }).click();
+  await expect(studio.getByText("已添加")).toBeVisible();
+  await expect(studio.getByLabel("输入台词").last()).toBeFocused();
+  await page.keyboard.insertText("好久不见。");
+  const chooseEnd = page.waitForEvent("filechooser");
+  await studio.getByRole("button", { name: "上传尾帧" }).click();
+  await (
+    await chooseEnd
+  ).setFiles({
+    name: "ending.png",
+    mimeType: "image/png",
+    buffer: Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  });
+  await studio.getByRole("button", { name: "角色不出镜" }).click();
+  await expect(studio.getByText("保留画外音，不带入角色照片。")).toBeVisible();
+  await expect(studio.getByLabel("输入台词").last()).toHaveValue("好久不见。");
+  await studio.getByLabel("在第 1 镜第 1 句后插入").click();
+  await studio.getByRole("button", { name: "空镜过场" }).click();
+  await studio.getByLabel("本镜画面").fill("清晨的铁轨。");
+  await expect(studio.getByText(/3 镜 · 3 句对白/)).toBeVisible();
+  await studio.getByText("连看前后").click();
+  await expect(studio.getByText("参考图预演")).toBeVisible();
+  await studio.getByRole("button", { name: "返回", exact: true }).click();
+  await studio.getByRole("button", { name: "删除本镜" }).click();
+  await expect(studio.getByLabel("输入台词")).toHaveCount(3);
+  await studio.getByLabel("在第 1 镜第 1 句后插入").click();
+  await studio.getByRole("button", { name: "时间字幕" }).click();
+  await studio.getByLabel("时间字幕", { exact: true }).fill("一年后");
+  await studio.getByRole("button", { name: "关闭短剧片场" }).click();
+  await card.click();
+  await expect(studio.getByLabel("时间字幕", { exact: true })).toHaveValue(
+    "一年后",
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() => studio.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await studio.getByRole("button", { name: "生成初剪" }).click();
+  await studio.getByRole("button", { name: /第 1 镜 重逢/ }).click();
+  await studio.getByRole("button", { name: "重拍本镜" }).click();
+  await expect(studio.locator(".co-versionbox .co-version")).toHaveCount(2);
+  await studio.getByText(/确认初剪，制作正式版/).click();
+  await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
+  await expect(studio.getByRole("button", { name: "拍摄中" })).toBeDisabled();
+  await studio.getByRole("button", { name: "关闭短剧片场" }).click();
+  await card.click();
+  await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
+  const [audition, ...runs] = await page.evaluate(() =>
+    (window as any).__calls
+      .filter((r: any) => r.action === "comfyui.run")
+      .map((r: any) =>
+        JSON.parse(r.payload.overrides["pipeline.episode_json"]),
+      ),
+  );
+  expect(audition.shots).toHaveLength(1);
+  expect(audition.shots[0].cast_image_names).toEqual(["林安", "林安"]);
+  expect(runs.map((r: any) => r.quality)).toEqual(["draft", "draft", "final"]);
+  expect(runs[0].shots.map((r: any) => r.kind)).toEqual([
+    "shot",
+    "card",
+    "shot",
+  ]);
+  expect(runs[0].shots[1].start_keyframe).toMatch(/^input:/);
+  expect(runs[0].shots[0].offscreen).toBe(true);
+  expect(runs[0].shots[0].cast_images).toEqual([]);
+  expect(runs[0].shots[0].end_keyframe).toBeUndefined();
+  expect(runs[0].shots[2].end_keyframe).toMatch(/^input:/);
+  expect(runs[0].shots[2].dialogues[1].text_primary).toBe("好久不见。");
+  expect(runs[1].shots.slice(1)).toEqual(runs[0].shots.slice(1));
+  expect(runs[1].shots[0].take).toBe(2);
+  expect(runs[2].shots).toEqual(runs[1].shots);
+  expect(JSON.stringify(runs)).not.toContain("base64");
+});
+
+test("Short Drama Studio starts from frames alone and keeps both endpoints through inference, restore and shooting", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  await studio.getByRole("button", { name: "先写剧情或传首尾帧" }).click();
+  const photos = await page.evaluate(() =>
+    ["#315a6f", "#dd9b47"].map((color) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 180;
+      canvas.height = 320;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 180, 320);
+      return canvas.toDataURL().split(",")[1];
+    }),
+  );
+  const chooser = page.waitForEvent("filechooser");
+  await studio.getByRole("button", { name: "上传首帧" }).click();
+  await (
+    await chooser
+  ).setFiles(
+    photos.map((data, i) => ({
+      name: i + ".png",
+      mimeType: "image/png",
+      buffer: Buffer.from(data, "base64"),
+    })),
+  );
+  const first = studio.getByAltText("首帧", { exact: true });
+  const last = studio.getByAltText("尾帧", { exact: true });
+  await expect(first).toBeVisible();
+  await expect(last).toBeVisible();
+  const start = await first.getAttribute("src"),
+    end = await last.getAttribute("src");
+  expect(start).not.toEqual(end);
+  expect(
+    await page.evaluate(() =>
+      (window as any).__calls.filter(
+        (r: any) => r.action === "short_drama.create",
+      ),
+    ),
+  ).toHaveLength(0);
+  await studio.getByLabel("交换首尾帧").click();
+  await expect(first).toHaveAttribute("src", end!);
+  await studio.getByLabel("撤销上次修改").click();
+  await expect(first).toHaveAttribute("src", start!);
+  await studio.getByRole("button", { name: "AI 推演剧情" }).click();
+  await expect(studio.getByLabel("本镜画面")).toHaveValue(/风吹起落叶/);
+  const inference = await page.evaluate(
+    () =>
+      (window as any).__calls.find(
+        (r: any) => r.action === "short_drama.create",
+      ).payload,
+  );
+  expect(inference.frames).toEqual({ first: start, last: end });
+  expect(JSON.parse(inference.input).cast).toEqual([]);
+  await studio.getByLabel("本镜画面").fill("街灯一盏盏亮起来。");
+  await studio.getByLabel("关闭短剧片场").click();
+  await card.click();
+  await expect(last).toHaveAttribute("src", end!);
+  await expect(studio.getByLabel("本镜画面")).toHaveValue("街灯一盏盏亮起来。");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() => studio.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await studio.getByRole("button", { name: "加一镜", exact: true }).click();
+  await studio.getByText("用上镜尾帧接拍").click();
+  await expect(first).toHaveAttribute("src", end!);
+  await studio.getByRole("button", { name: "生成初剪" }).click();
+  await expect(studio.getByText(/确认初剪，制作正式版/)).toBeVisible();
+  const episode = await page.evaluate(() =>
+    JSON.parse(
+      (window as any).__calls.find((r: any) => r.action === "comfyui.run")
+        .payload.overrides["pipeline.episode_json"],
+    ),
+  );
+  expect(episode.shots[0].cast_images).toEqual([]);
+  expect(episode.shots[0].start_keyframe).toBe("input:pipeline.drama_media_0");
+  expect(episode.shots[0].end_keyframe).toBe("input:pipeline.drama_media_1");
+  expect(episode.shots[1].start_keyframe).toEqual(
+    episode.shots[0].end_keyframe,
+  );
+  expect(episode.shots[1].end_keyframe).toBeUndefined();
+  expect(JSON.stringify(episode)).not.toContain("base64");
 });

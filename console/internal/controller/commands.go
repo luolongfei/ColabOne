@@ -1085,6 +1085,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if c.builtinTemplatePipelineKind(wfID) == "fashion_tryon" && requestUsesFashionPoseStudio(req) && c.readyRuntimeLacksCapability(ep, "comfyui_fashion_pose_studio") {
 			return nil, errors.New(colabOneFashionPoseStudioUpgradeHint)
 		}
+		if c.builtinTemplatePipelineKind(wfID) == "short_drama" && c.readyRuntimeLacksCapability(ep, "comfyui_short_drama_h3") {
+			return nil, errors.New("当前远端尚不支持短剧片场，请先热更新远端服务")
+		}
 		if c.builtinTemplatePipelineKind(wfID) == "audio_extract" && c.readyRuntimeLacksCapability(ep, colabOneAudioExtractCapability) {
 			return nil, errors.New(colabOneAudioExtractRemoteUpgradeHint)
 		}
@@ -2274,6 +2277,9 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 
 	case "anime.projects.asset":
 		return c.handleAnimeProjectsAsset(ctx, payload)
+
+	case "short_drama.create":
+		return c.handleShortDramaCreate(ctx, payload)
 
 	case "anime.director.breakdown":
 		return c.handleAnimeDirectorBreakdown(ctx, payload)

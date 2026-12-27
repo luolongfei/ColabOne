@@ -1,0 +1,161 @@
+<script setup lang="ts">
+import { Select as ASelect } from "ant-design-vue";
+import { computed, nextTick, ref } from "vue";
+import {
+  PhCheck,
+  PhUser,
+  PhUserPlus,
+  PhSparkle,
+  PhX,
+} from "@phosphor-icons/vue";
+import ColabOneDramaInsert from "./ColabOneDramaInsert.vue";
+import {
+  colabOneDramaAddLine,
+  type ColabOneDramaRole,
+  type ColabOneDramaShot,
+  type ColabOneDramaKind,
+} from "./colabOneShortDrama";
+const props = defineProps<{
+  roles: ColabOneDramaRole[];
+  photos: Record<string, string>;
+  shot: ColabOneDramaShot;
+  index: number;
+}>();
+const emit = defineEmits<{
+  library: [];
+  rewrite: [];
+  insert: [kind: ColabOneDramaKind, offset: number];
+  checkpoint: [];
+  error: [text: string];
+}>();
+const options = computed(() =>
+  props.roles.map((r) => ({ value: r.id, label: r.name })),
+);
+const added = ref("");
+const avatar = (id: string) =>
+  props.photos[props.roles.find((r) => r.id === id)?.photos[0] || ""];
+async function speak(who: string, position?: number) {
+  emit("checkpoint");
+  try {
+    added.value = colabOneDramaAddLine(props.shot, who, position) || "";
+    await nextTick();
+    const el = document.getElementById("co-drama-line-" + added.value);
+    el?.focus({ preventScroll: true });
+    el?.scrollIntoView({ block: "nearest" });
+  } catch (e) {
+    emit("error", String(e));
+  }
+}
+</script>
+<template>
+  <fieldset class="co-stack" :disabled="shot.locked">
+    <template v-if="shot.kind !== 'card'">
+      <div class="co-row co-gap co-add-speech" role="group" aria-label="加台词">
+        <span class="co-meta">{{
+          shot.excludeCast ? "加画外音" : "加台词"
+        }}</span>
+        <div class="co-row co-gap co-speaker-picks">
+          <button
+            v-for="a in roles"
+            :key="a.id"
+            class="co-person"
+            :aria-label="'给' + a.name + '加一句台词'"
+            @click="speak(a.id)"
+          >
+            <span v-if="avatar(a.id)" class="co-img"
+              ><img :src="avatar(a.id)" alt=""
+            /></span>
+            <span class="co-blank" v-else><PhUser /></span>{{ a.name }}
+          </button>
+          <button
+            class="co-btn co-tool"
+            title="添加出场角色"
+            aria-label="添加出场角色"
+            @click="emit('library')"
+          >
+            <PhUserPlus :size="18" />
+          </button>
+        </div>
+        <button
+          class="co-btn co-quiet co-small co-spark"
+          v-if="roles.length"
+          @click="emit('rewrite')"
+        >
+          <PhSparkle />AI 改台词
+        </button>
+      </div>
+      <template v-for="(l, j) in shot.lines" :key="l.id">
+        <ColabOneDramaInsert
+          v-if="j > 0 && !shot.locked"
+          inline
+          :label="'在第 ' + (index + 1) + ' 镜第 ' + j + ' 句后插入'"
+          :roles="roles"
+          :photos="photos"
+          @insert="emit('insert', $event, j)"
+          @speak="speak($event, j)"
+        />
+        <div class="co-scriptline">
+          <div class="co-row co-between">
+            <div class="co-row co-gap">
+              <span v-if="avatar(l.who)" class="co-img co-face-small"
+                ><img :src="avatar(l.who)" alt=""
+              /></span>
+              <span v-else class="co-blank co-face-small"><PhUser /></span>
+              <ASelect
+                size="small"
+                :disabled="shot.locked"
+                v-model:value="l.who"
+                aria-label="说话人"
+                :options="options"
+                @change="l.keep = true"
+              />
+              <input
+                v-model="l.mood"
+                aria-label="语气"
+                class="co-mood"
+                maxlength="100"
+                placeholder="语气"
+                @input="l.keep = true"
+              />
+              <span class="co-line-added" v-if="added === l.id" role="status"
+                ><PhCheck />已添加</span
+              >
+            </div>
+            <button
+              class="co-btn co-tool"
+              aria-label="移除台词"
+              @click="
+                emit('checkpoint');
+                shot.lines.splice(j, 1);
+              "
+            >
+              <PhX />
+            </button>
+          </div>
+          <textarea
+            class="co-line-text"
+            :id="'co-drama-line-' + l.id"
+            rows="1"
+            aria-label="输入台词"
+            placeholder="输入台词"
+            maxlength="1200"
+            v-model="l.text"
+            @input="
+              added = '';
+              l.keep = true;
+            "
+            @blur="added = ''"
+          />
+        </div>
+      </template>
+      <p v-if="!shot.lines.length" class="co-quiet-beat">
+        这一镜没有台词，保留环境声。
+      </p>
+    </template>
+  </fieldset>
+  <ColabOneDramaInsert
+    label="在本镜后插入"
+    :photos="photos"
+    @insert="emit('insert', $event, -1)"
+  />
+</template>

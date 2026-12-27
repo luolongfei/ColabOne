@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { defineAsyncComponent, computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
   colabOneUploadAnimeEpisodeMedia,
   ColabOneAnimeRunScope,
@@ -353,6 +353,8 @@ import type {
   WorkflowOutput,
   WorkflowTemplate,
 } from "./types";
+
+const ColabOneShortDramaStudio = defineAsyncComponent(() => import("./ColabOneShortDramaStudio.vue"));
 
 const props = defineProps<{
   state: ColabOneSnapshot;
@@ -929,6 +931,7 @@ const pendingWorkflowId = ref("");
 const selectedWorkflow = computed(() =>
   workflows.value.find((w) => w.id === selectedWorkflowId.value),
 );
+const isShortDrama = computed(() => selectedWorkflow.value?.pipeline?.kind === "short_drama");
 const workflowNeedsComfyServer = computed(
   () => selectedWorkflow.value?.pipeline?.video_backend !== "longcat_avatar_native",
 );
@@ -991,7 +994,7 @@ const viewportWidth = ref(
   typeof window !== "undefined" ? window.innerWidth : 1280,
 );
 const paramDrawerWidth = computed(() =>
-  Math.min(
+  isShortDrama.value ? Math.min(viewportWidth.value, 1160) : Math.min(
     viewportWidth.value,
     Math.min(620, Math.max(420, viewportWidth.value - 32)),
   ),
@@ -15085,7 +15088,7 @@ defineExpose({
                   'is-pipeline':
                     entry.primary.pipeline?.kind === 'digital_human' ||
                     entry.primary.pipeline?.kind === 'fashion_tryon' ||
-                    entry.primary.pipeline?.kind === 'anime_drama' ||
+                    ['anime_drama','short_drama'].includes(entry.primary.pipeline?.kind || '') ||
                     entry.primary.pipeline?.kind === 'audio_extract',
                 }"
                 aria-hidden="true"
@@ -15101,7 +15104,7 @@ defineExpose({
                   weight="duotone"
                 />
                 <PhFilmSlate
-                  v-else-if="entry.primary.pipeline?.kind === 'anime_drama'"
+                  v-else-if="['anime_drama','short_drama'].includes(entry.primary.pipeline?.kind || '')"
                   :size="20"
                   weight="duotone"
                 />
@@ -15638,7 +15641,7 @@ defineExpose({
                         'is-pipeline':
                           entry.primary.pipeline?.kind === 'digital_human' ||
                           entry.primary.pipeline?.kind === 'fashion_tryon' ||
-                          entry.primary.pipeline?.kind === 'anime_drama' ||
+                          ['anime_drama','short_drama'].includes(entry.primary.pipeline?.kind || '') ||
                           entry.primary.pipeline?.kind === 'audio_extract',
                       }"
                       aria-hidden="true"
@@ -15657,7 +15660,7 @@ defineExpose({
                       />
                       <PhFilmSlate
                         v-else-if="
-                          entry.primary.pipeline?.kind === 'anime_drama'
+                          ['anime_drama','short_drama'].includes(entry.primary.pipeline?.kind || '')
                         "
                         :size="20"
                         weight="duotone"
@@ -16377,8 +16380,30 @@ defineExpose({
       </ATabs>
     </div>
 
+    <ColabOneShortDramaStudio
+      v-if="paramDrawerOpen && isShortDrama && selectedWorkflow"
+      :key="isShareMode ? colabOneWorkflowShareId : 'host'"
+      :scope="isShareMode ? 'share.' + colabOneWorkflowShareId : 'host'"
+      :share="isShareMode"
+      :state="state"
+      :workflow-id="selectedWorkflow.id"
+      :providers="effectiveAIProviders"
+      :can-run="canSubmitWorkflowRun"
+      :can-download="shareCanDownloadOutput"
+      :auto-release="(!isShareMode || shareCanAutoRelease) && workflowAutoReleaseEnabled"
+      :run-hint="runButtonDisabledTooltip"
+      :allow-external="shareAllowExternalApi"
+      @settings="openAIProviderModal"
+      @cancel="cancelTaskById"
+      @device="closeParamDrawer(); emit('device')"
+      @upgrade="emit('upgrade')"
+      @sync="emit('sync')"
+      @close="closeParamDrawer"
+      @outputs="openOutputsDrawerWithScope(selectedWorkflowId, '短剧片场')"
+    />
+
     <!-- Drawer 1: Workflow Parameter Configuration Drawer -->
-    <ADrawer
+    <ADrawer v-if="!isShortDrama"
       :open="paramDrawerOpen && !!selectedWorkflow"
       placement="right"
       :width="paramDrawerWidth"
@@ -17848,7 +17873,7 @@ defineExpose({
           <PhFilmSlate
             v-else-if="
               isOutputsWorkflowScoped &&
-              scopedOutputsStudioEntry?.primary.pipeline?.kind === 'anime_drama'
+              ['anime_drama','short_drama'].includes(scopedOutputsStudioEntry?.primary.pipeline?.kind || '')
             "
             :size="18"
             weight="duotone"

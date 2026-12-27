@@ -154,6 +154,7 @@ var (
 		"digital_human":  true,
 		"fashion_tryon":  true,
 		"anime_drama":    true,
+		"short_drama":    true,
 		"audio_extract":  true,
 	}
 
@@ -163,6 +164,7 @@ var (
 		"longcat_avatar_native": true,
 		"anime_wan_hybrid":      true,
 		"anime_ltx23":           true,
+		"minimax_h3_ref2va":     true,
 		"custom":                true,
 	}
 

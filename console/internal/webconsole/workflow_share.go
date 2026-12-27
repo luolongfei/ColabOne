@@ -269,31 +269,31 @@ type ColabOneWorkflowShareCapabilities struct {
 }
 
 type colabOneWorkflowShareRecord struct {
-	ID                  string   `json:"id"`
-	Label               string   `json:"label"`
-	Title               string   `json:"title"`
-	WorkflowIDs         []string `json:"workflow_ids"`
-	TTLMode             string   `json:"ttl_mode"`
-	SingleUse           bool     `json:"single_use"`
-	NonceB64            string   `json:"nonce"`
-	CreatedAt           int64    `json:"created_at"`
-	ExpiresAt           int64    `json:"expires_at"`
-	RevokedAt           int64    `json:"revoked_at,omitempty"`
-	DeleteRequested     bool     `json:"delete_requested,omitempty"`
-	StopGPURequested    bool     `json:"stop_gpu_requested,omitempty"`
-	ConsumedAt          int64    `json:"consumed_at,omitempty"`
-	PolicyVersion       int      `json:"policy_version,omitempty"`
-	Paused              bool     `json:"paused,omitempty"`
-	AllowGPUUse         bool     `json:"allow_gpu_use"`
-	GPUMode             string   `json:"gpu_mode,omitempty"`
-	AllowGPUStart       bool     `json:"allow_gpu_start"`
-	CULimit             float64  `json:"cu_limit"`
-	CUUsed              float64  `json:"cu_used"`
-	QuotaVersion        uint64   `json:"quota_version,omitempty"`
-	AllowedGPUs         []string `json:"allowed_gpus,omitempty"`
-	PreferredGPU        string   `json:"preferred_gpu,omitempty"`
-	IdleMinutes         int      `json:"idle_minutes,omitempty"`
-	ReleaseMode         string   `json:"release_mode,omitempty"`
+	ID                  string                           `json:"id"`
+	Label               string                           `json:"label"`
+	Title               string                           `json:"title"`
+	WorkflowIDs         []string                         `json:"workflow_ids"`
+	TTLMode             string                           `json:"ttl_mode"`
+	SingleUse           bool                             `json:"single_use"`
+	NonceB64            string                           `json:"nonce"`
+	CreatedAt           int64                            `json:"created_at"`
+	ExpiresAt           int64                            `json:"expires_at"`
+	RevokedAt           int64                            `json:"revoked_at,omitempty"`
+	DeleteRequested     bool                             `json:"delete_requested,omitempty"`
+	StopGPURequested    bool                             `json:"stop_gpu_requested,omitempty"`
+	ConsumedAt          int64                            `json:"consumed_at,omitempty"`
+	PolicyVersion       int                              `json:"policy_version,omitempty"`
+	Paused              bool                             `json:"paused,omitempty"`
+	AllowGPUUse         bool                             `json:"allow_gpu_use"`
+	GPUMode             string                           `json:"gpu_mode,omitempty"`
+	AllowGPUStart       bool                             `json:"allow_gpu_start"`
+	CULimit             float64                          `json:"cu_limit"`
+	CUUsed              float64                          `json:"cu_used"`
+	QuotaVersion        uint64                           `json:"quota_version,omitempty"`
+	AllowedGPUs         []string                         `json:"allowed_gpus,omitempty"`
+	PreferredGPU        string                           `json:"preferred_gpu,omitempty"`
+	IdleMinutes         int                              `json:"idle_minutes,omitempty"`
+	ReleaseMode         string                           `json:"release_mode,omitempty"`
 	AllowExternalAPI    bool                             `json:"allow_external_api"`
 	AllowHostAPIKeys    bool                             `json:"allow_host_api_keys,omitempty"`
 	AllowDownloadOutput bool                             `json:"allow_download_output"`
@@ -4334,6 +4334,12 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		if rawOverrides, hasOv := cleanPayload["overrides"]; hasOv && rawOverrides != nil {
 			if ovMap, ok := rawOverrides.(map[string]any); ok {
+				if wfID == "short-drama-h3" {
+					if !w.ownsDramaReferences(shareID, shareAsString(ovMap["pipeline.episode_json"])) {
+						writeJSONError(rw, http.StatusForbidden, "短剧引用的素材已失效或未获授权")
+						return
+					}
+				}
 				if mid := strings.TrimSpace(shareAsString(ovMap["pipeline.media_input_id"])); mid != "" {
 					if !w.ownsInputForShare(shareID, mid) {
 						writeJSONError(rw, http.StatusForbidden, "无权使用该音视频媒体输入素材")
@@ -4947,6 +4953,23 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		scoped := cloneShallowMap(payload)
 		scoped["_share_id"] = shareID
+		scoped["_forbid_loopback"] = forbidLoopback
+		res, err := w.opts.CallBridge(r.Context(), action, scoped)
+		if err != nil {
+			writeBridgeErr(err)
+			return
+		}
+		writeRawJSON(res)
+		return
+
+	case "short_drama.create":
+		if !allowedSet["short-drama-h3"] || !rec.AllowExternalAPI {
+			writeJSONError(rw, http.StatusForbidden, "当前分享未授权短剧 AI 创作")
+			return
+		}
+		scoped := cloneShallowMap(payload)
+		scoped["_share_id"] = shareID
+		scoped["_allow_host_api_keys"] = rec.AllowHostAPIKeys
 		scoped["_forbid_loopback"] = forbidLoopback
 		res, err := w.opts.CallBridge(r.Context(), action, scoped)
 		if err != nil {
@@ -6496,4 +6519,31 @@ func (w *ColabOneWebConsole) handleHostWorkflowShareDelete(rw http.ResponseWrite
 		return
 	}
 	writeJSON(rw, http.StatusOK, state)
+}
+
+// Check direct media IDs beyond the ordinary 32 request slots as well.
+func (w *ColabOneWebConsole) ownsDramaReferences(shareID, raw string) bool {
+	var episode struct {
+		Shots []struct {
+			Frame string   `json:"start_keyframe"`
+			End   string   `json:"end_keyframe"`
+			Scene string   `json:"scene_image"`
+			Cast  []string `json:"cast_images"`
+		} `json:"shots"`
+	}
+	if json.Unmarshal([]byte(raw), &episode) != nil || len(episode.Shots) == 0 {
+		return false
+	}
+	for _, shot := range episode.Shots {
+		for _, ref := range append(shot.Cast, shot.Frame, shot.End, shot.Scene) {
+			ref = strings.TrimSpace(ref)
+			if ref == "" || strings.HasPrefix(ref, "input:") {
+				continue
+			}
+			if !strings.HasPrefix(ref, "input_id:") || !w.ownsInputForShare(shareID, strings.TrimPrefix(ref, "input_id:")) {
+				return false
+			}
+		}
+	}
+	return true
 }

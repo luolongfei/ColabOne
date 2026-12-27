@@ -321,6 +321,13 @@ def colabone_infer_workflow_keep_set(
                 keep.tts_engines.add("voxcpm2")
         return keep
 
+    if kind == "short_drama":
+        from server.short_drama import colabone_h3_models
+
+        for variant in ("ref2va", "fl2va"):
+            _add_comfy_models_to_keep(packs, colabone_h3_models(int(gpu_total_mib or 0), variant), keep.comfy_model_paths)
+        return keep
+
     if kind == "anime_drama":
         try:
             from server.anime_drama import COLABONE_ANIME_MODEL_FILES

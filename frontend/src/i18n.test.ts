@@ -1866,6 +1866,12 @@ describe("ColabOne ComfyUI catalog & digital human backend i18n", () => {
         expect(garmentField?.required).toBe(true);
         continue;
       }
+      if (tpl.pipeline?.kind === "short_drama") {
+        expect(tpl.id).toBe("short-drama-h3");
+        expect(tpl.pipeline.video_backend).toBe("minimax_h3_ref2va");
+        expect(tpl.fields.map((f) => f.key)).toEqual(["pipeline.episode_json"]);
+        continue;
+      }
       if (tpl.pipeline?.kind === "anime_drama") {
         expect(tpl.id).toBe("anime-drama-2d");
         expect(tpl.commercial_ok).toBe(false);

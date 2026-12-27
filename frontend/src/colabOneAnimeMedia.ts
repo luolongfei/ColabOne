@@ -49,21 +49,34 @@ export async function colabOneUploadAnimeEpisodeMedia(
     data: string;
   }) => Promise<{ id?: string }>,
   isCurrent: () => boolean,
+  prefix: "anime" | "drama" = "anime",
 ): Promise<{
   cleanPayload: Record<string, unknown>;
   extraInputs: Record<string, string>;
 }> {
-  const cloned = JSON.parse(JSON.stringify(episodePayload)) as Record<
-    string,
-    unknown
-  >;
+  // Clone only the edited containers. Serializing a full episode here could
+  // duplicate the same high-resolution portrait hundreds of times in memory.
+  const cloned: Record<string, unknown> = { ...episodePayload };
+  for (const key of ["scenes", "shots"]) {
+    const rows = episodePayload[key];
+    if (Array.isArray(rows))
+      cloned[key] = rows.map((row) => {
+        if (!row || typeof row !== "object") return row;
+        const copy = { ...row };
+        if (Array.isArray(row.dialogues))
+          copy.dialogues = row.dialogues.map((d: unknown) =>
+            d && typeof d === "object" ? { ...d } : d,
+          );
+        return copy;
+      });
+  }
   const extraInputs: Record<string, string> = {};
   const dedup = new Map<string, string>();
   let uploadIndex = 0;
 
   async function offloadIfDataUrl(
     val: unknown,
-    prefix: string,
+    filePrefix: string,
     defaultExt: string,
   ): Promise<unknown> {
     if (!isCurrent())
@@ -77,7 +90,7 @@ export async function colabOneUploadAnimeEpisodeMedia(
     if (!match)
       throw new Error("分镜素材不是有效的 Base64 数据，请重新选择素材");
     const ext = animeMimeToExt(match[1], defaultExt);
-    const filename = `${prefix}_${uploadIndex + 1}.${ext}`;
+    const filename = `${filePrefix}_${uploadIndex + 1}.${ext}`;
     const res = await upload({
       filename,
       data: match[2],
@@ -93,7 +106,7 @@ export async function colabOneUploadAnimeEpisodeMedia(
     uploadIndex += 1;
     let marker: string;
     if (idx < 32) {
-      const slotKey = `pipeline.anime_media_${idx}`;
+      const slotKey = `pipeline.${prefix}_media_${idx}`;
       extraInputs[slotKey] = assetId;
       marker = `input:${slotKey}`;
     } else {
@@ -110,12 +123,12 @@ export async function colabOneUploadAnimeEpisodeMedia(
       const scObj = sc as Record<string, unknown>;
       scObj.location_image = await offloadIfDataUrl(
         scObj.location_image,
-        `anime_scene_${si + 1}_loc`,
+        `${prefix}_scene_${si + 1}_loc`,
         "png",
       );
       scObj.bgm_audio = await offloadIfDataUrl(
         scObj.bgm_audio,
-        `anime_scene_${si + 1}_bgm`,
+        `${prefix}_scene_${si + 1}_bgm`,
         "wav",
       );
     }
@@ -128,22 +141,22 @@ export async function colabOneUploadAnimeEpisodeMedia(
       const shObj = sh as Record<string, unknown>;
       shObj.start_keyframe = await offloadIfDataUrl(
         shObj.start_keyframe,
-        `anime_shot_${i + 1}_start`,
+        `${prefix}_shot_${i + 1}_start`,
         "png",
       );
       shObj.end_keyframe = await offloadIfDataUrl(
         shObj.end_keyframe,
-        `anime_shot_${i + 1}_end`,
+        `${prefix}_shot_${i + 1}_end`,
         "png",
       );
       shObj.scene_image = await offloadIfDataUrl(
         shObj.scene_image,
-        `anime_shot_${i + 1}_scene`,
+        `${prefix}_shot_${i + 1}_scene`,
         "png",
       );
       shObj.custom_sfx_audio = await offloadIfDataUrl(
         shObj.custom_sfx_audio,
-        `anime_shot_${i + 1}_sfx`,
+        `${prefix}_shot_${i + 1}_sfx`,
         "wav",
       );
       if (Array.isArray(shObj.cast_images)) {
@@ -152,7 +165,7 @@ export async function colabOneUploadAnimeEpisodeMedia(
           nextCast.push(
             await offloadIfDataUrl(
               shObj.cast_images[ci],
-              `anime_shot_${i + 1}_cast_${ci + 1}`,
+              `${prefix}_shot_${i + 1}_cast_${ci + 1}`,
               "png",
             ),
           );
@@ -166,12 +179,12 @@ export async function colabOneUploadAnimeEpisodeMedia(
           const dObj = dlg as Record<string, unknown>;
           dObj.voice_ref_audio = await offloadIfDataUrl(
             dObj.voice_ref_audio,
-            `anime_shot_${i + 1}_dlg_${di + 1}_voice`,
+            `${prefix}_shot_${i + 1}_dlg_${di + 1}_voice`,
             "wav",
           );
           dObj.emotion_ref_audio = await offloadIfDataUrl(
             dObj.emotion_ref_audio,
-            `anime_shot_${i + 1}_dlg_${di + 1}_emo`,
+            `${prefix}_shot_${i + 1}_dlg_${di + 1}_emo`,
             "wav",
           );
         }

@@ -120,6 +120,8 @@ def test_status_and_snapshot_report_protocol_7_and_comfyui_capabilities(
             "idle_release_modes",
             "comfyui_workflow_queue",
             "comfyui_anime_drama",
+            "comfyui_short_drama_h3",
+            "comfyui_short_drama_frames",
             "comfyui_anime_gen",
             "comfyui_anime_gen_task_id",
             "comfyui_audio_extract",

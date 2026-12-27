@@ -99,6 +99,10 @@ Remote Universal Audio, Instrument, Gender and Character Voice Extraction workfl
 - SenseVoiceSmall by FunAudioLLM (Hugging Face FunAudioLLM/SenseVoiceSmall rev 3847d57b6bdf2dd8875cb1508d2af43d80a16bf7), licensed under the MIT License.
 See third_party/SOURCES.md.
 
+MiniMax H3 (Ref2VA and FL2VA) is used by the short drama workflow on the remote runtime.
+Model weights are downloaded separately from https://huggingface.co/Comfy-Org/MiniMax-H3
+and are subject to the MiniMax H3 Community License at https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE.
+
 Non-Commercial Compliance Summary: Because the bundled digital-human, 2D anime drama, and universal audio extraction flagship pipelines integrate non-commercial / research-only open-weight models (including Fish Audio Drama 3, Breeze TTS 2, IndexTTS-2.5, Fish Speech S2-Pro, MiniMax-H3-Image, Qwen-Image-2.1, Bria RMBG 3.0, 2x-AnimeSharpV4, LTX-2.3, HunyuanVideo-Foley, SoloSpeech, Meta SAM Audio, and Meta SAM 3), these integrated flagship pipelines are strictly restricted to personal study, experimentation, and non-commercial research/demonstration, and must NOT be used commercially or for hosted service resale.
 
 Avatar-Mini experimental integration:

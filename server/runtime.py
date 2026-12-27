@@ -42,6 +42,7 @@ from common.comfyui import (
     WorkflowTemplate,
     apply_workflow_overrides,
     colabone_anime_storyboard_input_ids,
+    colabone_short_drama_request,
     extract_workflow_fields,
     validate_colabone_hf_token,
 )
@@ -877,6 +878,10 @@ def _build_workflow_task_summary(
         if pose_count > 0:
             parts.append(f"{pose_count} 姿势")
         summary = " · ".join(parts)
+    elif pipeline_kind == "short_drama":
+        episode, _ = colabone_short_drama_request(req)
+        quality = "480P 初剪" if episode.quality == "draft" else "768P 正式版"
+        summary = f"{quality} · {len(episode.shots)} 镜 · {sum(s.duration_seconds for s in episode.shots)} 秒"
     elif pipeline_kind == "digital_human":
         audio_source = str(overrides.get("pipeline.audio_source") or "").strip().lower()
         if audio_source == "audio":
@@ -1729,6 +1734,8 @@ class ColabOneRuntime:
                 "idle_release_modes",
                 "comfyui_workflow_queue",
                 "comfyui_anime_drama",
+                "comfyui_short_drama_h3",
+                "comfyui_short_drama_frames",
                 "comfyui_anime_gen",
                 "comfyui_anime_gen_task_id",
                 "comfyui_audio_extract",
@@ -7258,6 +7265,9 @@ class ColabOneRuntime:
         wf = self._lookup_comfy_workflow(req.workflow_id)
         if (wf.get("pipeline") or {}).get("kind") == "anime_drama":
             input_ids = tuple(sorted(set(input_ids) | colabone_anime_storyboard_input_ids(req)))
+        elif (wf.get("pipeline") or {}).get("kind") == "short_drama":
+            _, media_ids = colabone_short_drama_request(req)
+            input_ids = tuple(sorted(set(input_ids) | media_ids))
         workflow_name = str(wf.get("name") or req.workflow_id).strip()[:160]
         summary = _build_workflow_task_summary(wf, req)
 

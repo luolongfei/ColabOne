@@ -5012,6 +5012,55 @@
       "node_count": 2
     },
     {
+      "id": "short-drama-h3",
+      "name": "短剧片场 · MiniMax H3",
+      "description": "选好角色，粘贴剧情与台词，按镜头排练。每镜最多参考 9 张图，先看有声初剪，再用原分镜精制 768P 短剧。",
+      "source": "builtin",
+      "min_vram_mib": 22528,
+      "min_disk_mib": 45056,
+      "recommended_gpu": "G4 96 GB / A100 80 GB",
+      "license": "MiniMax H3 Community License",
+      "commercial_ok": false,
+      "license_notice": "使用前请核对 MiniMax H3 社区许可及素材授权。",
+      "custom_nodes": [],
+      "node_patches": [],
+      "pip_packages": [],
+      "models": [],
+      "pipeline": {
+        "kind": "short_drama",
+        "video_backend": "minimax_h3_ref2va",
+        "default_tts_engine": "",
+        "supported_tts_engines": [],
+        "max_segment_seconds": 15,
+        "output_fps": 24,
+        "target_width": 1344,
+        "target_height": 768,
+        "upscale_mode": "none"
+      },
+      "workflow": {
+        "1": {
+          "class_type": "LoadImage",
+          "inputs": { "image": "cast.png" }
+        }
+      },
+      "fields": [
+        {
+          "key": "pipeline.episode_json",
+          "label": "分镜",
+          "description": "",
+          "node_id": "pipeline",
+          "input_name": "episode_json",
+          "field_type": "textarea",
+          "default": "",
+          "required": true,
+          "group": "basic",
+          "options": [],
+          "option_labels": {}
+        }
+      ],
+      "node_count": 1
+    },
+    {
       "id": "anime-drama-2d",
       "name": "2D 动漫 / 漫剧工坊",
       "description": "上传角色定妆照（或 1 图生成四视图定妆库），支持 AI 导演拆镜、全分镜 2D 关键帧先审后渲、按镜自动调度 Index-AniSora V3.2 / Wan2.2-S2V / InfiniteTalk 单双人 / LTX-2.3 / Bria RMBG 3.0 2.5D 视差，配合中日双语配音、HunyuanVideo-Foley 48kHz 拟音、ACE-Step 1.5 场景 BGM、四轨闪避混音与双语 ASS 字幕一键成片。",

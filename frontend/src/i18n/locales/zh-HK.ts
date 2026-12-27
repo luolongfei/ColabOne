@@ -2763,7 +2763,7 @@ export const zhHKMessages: ColabOneMessages = {
     "在 ComfyUI 頁面顯示「工作流工坊」分頁，支援匯入 API JSON 表單一鍵執行、檢視輸出與分享工作流；關閉後將隱藏該分頁，僅顯示「原生畫布」。",
   "settings.comfyShowBuiltinWorkflowsLabel": "顯示內置工作流",
   "settings.comfyShowBuiltinWorkflowsDesc":
-    "在「工作流工坊」中顯示內置工作流（口播數碼人、AI 模特換裝棚拍、2D 動漫 / 漫劇工坊、萬能聲音提取）；關閉時僅顯示自行匯入的工作流。",
+    "在「工作流工坊」中顯示內置工作流（口播數碼人、AI 模特換裝棚拍、短劇片場、2D 動漫 / 漫劇工坊、萬能聲音提取）；關閉時僅顯示自行匯入的工作流。",
   "settings.comfyBuiltinNeedStudioTag": "需開啟工作流工坊",
   "settings.comfyShowLiveTabLabel": "顯示「實時演播」分頁",
   "settings.comfyShowLiveTabDesc":
