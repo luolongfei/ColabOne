@@ -901,6 +901,7 @@ def test_comfy_run_route_uploads_inputs_saves_output_and_snapshot_hides_canvas_t
             "comfyui_short_drama_1080p",
             "comfyui_short_drama_score",
             "comfyui_short_drama_motion",
+            "comfyui_short_drama_subtitles",
             "comfyui_anime_gen",
             "comfyui_anime_gen_task_id",
             "comfyui_audio_extract",

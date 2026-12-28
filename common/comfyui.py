@@ -29,11 +29,12 @@ MAX_WORKFLOW_NESTING_DEPTH = 32
 MAX_OUTPUT_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_IMAGE_INPUT_BYTES = 16 * 1024 * 1024  # 16 MiB
 MAX_AUDIO_INPUT_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_FONT_INPUT_BYTES = 24 * 1024 * 1024  # 24 MiB
 MAX_MEDIA_EXTRACT_INPUT_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_MEDIA_EXTRACT_CHUNK_BYTES = 6 * 1024 * 1024  # 6 MiB per chunk (4 MiB raw default)
 MAX_OVERRIDE_STRING_LENGTH = 200_000
 
-ALLOWED_OUTPUT_MIME: dict[str, tuple[Literal["image", "video", "audio"], str]] = {
+ALLOWED_OUTPUT_MIME: dict[str, tuple[Literal["image", "video", "audio", "subtitle"], str]] = {
     "png": ("image", "image/png"),
     "jpg": ("image", "image/jpeg"),
     "jpeg": ("image", "image/jpeg"),
@@ -44,7 +45,11 @@ ALLOWED_OUTPUT_MIME: dict[str, tuple[Literal["image", "video", "audio"], str]] =
     "wav": ("audio", "audio/wav"),
     "mp3": ("audio", "audio/mpeg"),
     "flac": ("audio", "audio/flac"),
+    "srt": ("subtitle", "application/x-subrip"),
+    "ass": ("subtitle", "text/x-ssa"),
 }
+
+FONT_INPUT_EXTENSIONS: frozenset[str] = frozenset({"ttf", "otf"})
 
 ALLOWED_INPUT_EXTENSIONS: set[str] = {
     "png",
@@ -56,7 +61,27 @@ ALLOWED_INPUT_EXTENSIONS: set[str] = {
     "flac",
     "ogg",
     "m4a",
+    "ttf",
+    "otf",
 }
+
+
+def is_valid_colabone_font_bytes(data: bytes, ext: str) -> bool:
+    """Verify SFNT (TrueType / OpenType) header magic bytes and table count."""
+    if len(data) < 12:
+        return False
+    tag = data[:4]
+    norm = ext.lstrip(".").lower()
+    if norm == "otf":
+        if tag != b"OTTO":
+            return False
+    elif norm == "ttf":
+        if tag not in (b"\x00\x01\x00\x00", b"true", b"typ1"):
+            return False
+    else:
+        return False
+    num_tables = int.from_bytes(data[4:6], "big")
+    return 1 <= num_tables <= 128 and len(data) >= 12 + num_tables * 16
 
 ALLOWED_VIDEO_INPUT_EXTENSIONS: set[str] = {
     "mp4",
@@ -1213,10 +1238,10 @@ class WorkflowOutputRecord(BaseModel):
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
     workflow_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,80}$")
     workflow_name: str = Field(min_length=1, max_length=160)
-    kind: Literal["image", "video", "audio"]
+    kind: Literal["image", "video", "audio", "subtitle"]
     filename: str = Field(min_length=1, max_length=255)
     extension: Literal[
-        "png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "wav", "mp3", "flac"
+        "png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "wav", "mp3", "flac", "srt", "ass"
     ]
     mime: str = Field(min_length=1, max_length=100)
     size: int = Field(gt=0, le=MAX_OUTPUT_BYTES)
@@ -1546,6 +1571,82 @@ class ColabOneDramaScore(BaseModel):
         return self
 
 
+class ColabOneDramaSubtitleStyle(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False, hide_input_in_errors=True)
+    preset: Literal["cinema", "vertical_viral", "karaoke_pop", "capsule", "custom"] = "cinema"
+    font_id: Literal[
+        "noto_sans_cjk", "noto_serif_cjk", "smiley_sans", "lxgw_wenkai", "zcool_kuaile", "custom"
+    ] = "noto_sans_cjk"
+    custom_font: str = Field(default="", max_length=128)
+    custom_font_name: str = Field(default="", max_length=120)
+    font_size: int = Field(default=54, ge=20, le=140)
+    bold: StrictBool = True
+    italic: StrictBool = False
+    letter_spacing: float = Field(default=1.0, ge=-4.0, le=20.0)
+    primary_color: str = Field(default="#FFFFFF", pattern=r"^#[0-9A-Fa-f]{6}$")
+    highlight_color: str = Field(default="#FFE047", pattern=r"^#[0-9A-Fa-f]{6}$")
+    outline_color: str = Field(default="#111318", pattern=r"^#[0-9A-Fa-f]{6}$")
+    outline_width: float = Field(default=3.0, ge=0.0, le=12.0)
+    shadow_depth: float = Field(default=1.5, ge=0.0, le=10.0)
+    bg_enabled: StrictBool = False
+    bg_color: str = Field(default="#0B0D14", pattern=r"^#[0-9A-Fa-f]{6}$")
+    bg_opacity: float = Field(default=0.68, ge=0.0, le=1.0)
+    margin_v_pct: float = Field(default=14.0, ge=2.0, le=45.0)
+    max_chars_per_line: int = Field(default=14, ge=4, le=48)
+    highlight_mode: Literal["none", "karaoke_fill", "karaoke_pop", "keyword"] = "none"
+
+    @model_validator(mode="after")
+    def check_font(self) -> ColabOneDramaSubtitleStyle:
+        if self.font_id == "custom" and not self.custom_font:
+            raise ValueError("选择自定义字体时请先上传 TTF 或 OTF 字体文件")
+        if self.font_id != "custom" and self.custom_font:
+            raise ValueError("内置字体模式不应携带自定义字体文件引用")
+        return self
+
+
+class ColabOneDramaSubtitleWord(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
+    text: str = Field(min_length=1, max_length=80)
+    start_ms: int = Field(strict=True, ge=0, le=3_600_000)
+    end_ms: int = Field(strict=True, ge=0, le=3_600_000)
+    emphasis: StrictBool = False
+
+    @model_validator(mode="after")
+    def check_span(self) -> ColabOneDramaSubtitleWord:
+        if self.end_ms < self.start_ms:
+            raise ValueError("字幕词语结束时间不能早于开始时间")
+        return self
+
+
+class ColabOneDramaSubtitleCue(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False, hide_input_in_errors=True)
+    id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    shot_id: str = Field(default="", max_length=64)
+    speaker: str = Field(default="", max_length=120)
+    text: str = Field(min_length=1, max_length=600)
+    start_ms: int = Field(strict=True, ge=0, le=3_600_000)
+    end_ms: int = Field(strict=True, ge=1, le=3_600_000)
+    language: Literal["zh", "en", "ja"] = "zh"
+    words: list[ColabOneDramaSubtitleWord] = Field(default_factory=list, max_length=256)
+
+    @model_validator(mode="after")
+    def check_span(self) -> ColabOneDramaSubtitleCue:
+        if self.end_ms <= self.start_ms:
+            raise ValueError("单句字幕结束时间必须晚于开始时间")
+        return self
+
+
+class ColabOneDramaSubtitles(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
+    mode: Literal["auto", "off"] = "auto"
+    burn_in_draft: StrictBool = False
+    burn_in_final: StrictBool = True
+    export_clean_master: StrictBool = True
+    repackage_only: StrictBool = False
+    style: ColabOneDramaSubtitleStyle = Field(default_factory=ColabOneDramaSubtitleStyle)
+    cues: list[ColabOneDramaSubtitleCue] = Field(default_factory=list, max_length=1024)
+
+
 class ColabOneShortDramaSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
     project_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
@@ -1556,6 +1657,7 @@ class ColabOneShortDramaSpec(BaseModel):
     reuse_draft_audio: bool = False
     # Absent on legacy clients and dry auditions. Whole-film clients send the director's plan.
     score: ColabOneDramaScore | None = None
+    subtitles: ColabOneDramaSubtitles | None = None
     aspect_ratio: Literal["16:9", "9:16"] = "9:16"
     style: str = Field(default="", max_length=400)
     shots: list[ColabOneShortDramaShot] = Field(min_length=1, max_length=64)
@@ -1567,6 +1669,8 @@ class ColabOneShortDramaSpec(BaseModel):
                 raise ValueError("配乐段落超出了分镜范围")
             if self.score.remix_only and self.delivery == "h3_1080":
                 raise ValueError("仅混音不会提交官方付费再生成，请使用初剪或 Colab 正式版")
+        if self.subtitles and self.subtitles.repackage_only and self.delivery == "h3_1080":
+            raise ValueError("仅重压字幕不会提交官方付费再生成，请使用初剪或 Colab 正式版")
         if self.delivery and self.quality != "final":
             raise ValueError("仅正式版可输出 1080P")
         if self.delivery == "h3_1080" and any(shot.motion_sheets for shot in self.shots):
@@ -1589,6 +1693,8 @@ def colabone_short_drama_request(req: WorkflowRunRequest) -> tuple[ColabOneShort
     elif req.minimax_api_key or req.minimax_region:
         raise ValueError("仅 MiniMax 官方再生成可使用专用凭据")
     refs = [ref for shot in episode.shots for ref in (*shot.media(), *shot.motion_sheets)]
+    if episode.subtitles and episode.subtitles.style.custom_font:
+        refs.append(episode.subtitles.style.custom_font)
     return episode, _storyboard_input_ids(req, refs)
 
 

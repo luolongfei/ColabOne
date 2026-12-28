@@ -1690,6 +1690,7 @@ export const zhCNMessages = {
   "comfy.deleteOutputAria": "删除作品",
   "comfy.kindVideo": "视频",
   "comfy.kindAudio": "音频",
+  "comfy.kindSubtitle": "字幕",
   "comfy.kindImage": "图片",
   "comfy.canvasSectionAria": "ComfyUI 原生画布",
   "comfy.canvasHeading": "原生节点画布安全访问",

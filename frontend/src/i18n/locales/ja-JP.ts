@@ -1717,6 +1717,7 @@ export const jaJPMessages: ColabOneMessages = {
   "comfy.deleteOutputAria": "出力を削除",
   "comfy.kindVideo": "動画",
   "comfy.kindAudio": "音声",
+  "comfy.kindSubtitle": "字幕",
   "comfy.kindImage": "画像",
   "comfy.canvasSectionAria": "ComfyUI ネイティブキャンバス",
   "comfy.canvasHeading": "ネイティブノードキャンバス（安全アクセス）",

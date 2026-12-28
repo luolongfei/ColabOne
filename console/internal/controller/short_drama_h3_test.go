@@ -277,3 +277,14 @@ func TestColabOneDramaOfficialRejectsIndependentMotionBeforeAuthorization(t *tes
 		}
 	}
 }
+
+func TestColabOneDramaOfficialRejectsSubtitleRepackageOnly(t *testing.T) {
+	rawPaid := strings.TrimSuffix(dramaTestPaid, "}") + `,"subtitles":{"mode":"auto","repackage_only":true}}`
+	if _, err := colabOneDramaDelivery(rawPaid); err == nil || !strings.Contains(err.Error(), "仅重压字幕") {
+		t.Fatalf("expected repackage_only rejection on h3_1080, got %v", err)
+	}
+	rawSR := strings.TrimSuffix(dramaTestSR, "}") + `,"subtitles":{"mode":"auto","repackage_only":true}}`
+	if _, err := colabOneDramaDelivery(rawSR); err != nil {
+		t.Fatalf("unexpected error for repackage_only on sr1080: %v", err)
+	}
+}

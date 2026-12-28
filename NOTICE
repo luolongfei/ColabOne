@@ -102,6 +102,12 @@ See third_party/SOURCES.md.
 MiniMax H3 (Ref2VA and FL2VA) is used by the short drama workflow on the remote runtime.
 Model weights are downloaded separately from https://huggingface.co/Comfy-Org/MiniMax-H3
 and are subject to the MiniMax H3 Community License at https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE.
+The short drama subtitle pipeline also fetches the following open-source assets on demand onto the remote Colab runtime (not bundled in the desktop binary):
+- Qwen3-ForcedAligner-0.6B and qwen-asr==0.0.6 by Alibaba Qwen (Hugging Face: Qwen/Qwen3-ForcedAligner-0.6B rev c7cbfc2048c462b0d63a45797104fc9db3ad62b7), licensed under the Apache License, Version 2.0 (Apache-2.0).
+- Noto Sans CJK SC and Noto Serif CJK SC (https://github.com/notofonts/noto-cjk), licensed under the SIL Open Font License 1.1 (SIL OFL 1.1).
+- Smiley Sans v2.0.1 (https://github.com/atelier-anchor/smiley-sans), licensed under the SIL Open Font License 1.1 (SIL OFL 1.1).
+- LXGW WenKai v1.530 (https://github.com/lxgw/LxgwWenKai), licensed under the SIL Open Font License 1.1 (SIL OFL 1.1).
+- ZCOOL KuaiLe (https://github.com/google/fonts, ofl/zcoolkuaile), licensed under the SIL Open Font License 1.1 (SIL OFL 1.1).
 
 Non-Commercial Compliance Summary: Because the bundled digital-human, 2D anime drama, and universal audio extraction flagship pipelines integrate non-commercial / research-only open-weight models (including Fish Audio Drama 3, Breeze TTS 2, IndexTTS-2.5, Fish Speech S2-Pro, MiniMax-H3-Image, Qwen-Image-2.1, Bria RMBG 3.0, 2x-AnimeSharpV4, LTX-2.3, HunyuanVideo-Foley, SoloSpeech, Meta SAM Audio, and Meta SAM 3), these integrated flagship pipelines are strictly restricted to personal study, experimentation, and non-commercial research/demonstration, and must NOT be used commercially or for hosted service resale.
 

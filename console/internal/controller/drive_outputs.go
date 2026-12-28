@@ -202,6 +202,8 @@ var allowedDriveOutputKindMIME = map[string][2]string{
 	"wav":  {"audio", "audio/wav"},
 	"mp3":  {"audio", "audio/mpeg"},
 	"flac": {"audio", "audio/flac"},
+	"srt":  {"subtitle", "application/x-subrip"},
+	"ass":  {"subtitle", "text/x-ssa"},
 }
 
 // ColabOneDriveOutputRecord stores metadata for a workflow output persisted in Google Drive,

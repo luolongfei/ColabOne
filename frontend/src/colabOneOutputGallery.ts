@@ -23,6 +23,7 @@ const COLABONE_INSPECT_FILENAME_RE =
 export interface ColabOneInspectableOutput {
   filename?: string;
   is_inspect?: boolean;
+  kind?: string;
 }
 
 export interface ColabOneSortableGalleryItem extends ColabOneInspectableOutput {
@@ -108,24 +109,27 @@ export function sortColabOneGalleryItems<T extends ColabOneSortableGalleryItem>(
   items: readonly T[],
 ): T[] {
   const primary: T[] = [];
+  const subtitles: T[] = [];
   const inspect: T[] = [];
   for (const item of items) {
     if (!item) continue;
     if (isColabOneInspectOutput(item)) {
       inspect.push(item);
+    } else if (item.kind === "subtitle") {
+      subtitles.push(item);
     } else {
       primary.push(item);
     }
   }
   primary.sort(compareColabOneOutputFilename);
+  subtitles.sort(compareColabOneOutputFilename);
   inspect.sort(compareColabOneOutputFilename);
-  return [...primary, ...inspect];
+  return [...primary, ...subtitles, ...inspect];
 }
 
 /**
  * Picks up to `maxCount` cover thumbnails for an album, prioritizing primary
- * finished outputs and falling back to inspect outputs only when no primary
- * items exist.
+ * visual/media outputs over subtitle sidecars and auxiliary inspect outputs.
  */
 export function resolveColabOneCoverItems<T extends ColabOneInspectableOutput>(
   items: readonly T[],
@@ -135,7 +139,13 @@ export function resolveColabOneCoverItems<T extends ColabOneInspectableOutput>(
   if (limit === 0 || items.length === 0) {
     return [];
   }
-  const primary = items.filter((item) => !isColabOneInspectOutput(item));
+  const primaryVisual = items.filter(
+    (item) => !isColabOneInspectOutput(item) && item.kind !== "subtitle",
+  );
+  const primary =
+    primaryVisual.length > 0
+      ? primaryVisual
+      : items.filter((item) => !isColabOneInspectOutput(item));
   const source = primary.length > 0 ? primary : items;
   return source.slice(0, limit);
 }

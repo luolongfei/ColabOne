@@ -305,6 +305,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_short_drama_1080p",
             "comfyui_short_drama_score",
             "comfyui_short_drama_motion",
+            "comfyui_short_drama_subtitles",
             "comfyui_anime_gen",
             "comfyui_anime_gen_task_id",
             "comfyui_audio_extract",

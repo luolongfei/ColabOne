@@ -9,6 +9,7 @@ import {
 import {
   PhArrowsClockwise,
   PhClock,
+  PhClosedCaptioning,
   PhDownloadSimple,
   PhEye,
   PhFileArchive,
@@ -1021,6 +1022,14 @@ onUnmounted(() => {
                     class="co-gal-single-video"
                     @error="onGuestMediaError(group.items[0])"
                   />
+
+                  <div
+                    v-else-if="group.items[0].kind === 'subtitle'"
+                    class="co-gal-single-audio"
+                  >
+                    <PhClosedCaptioning :size="28" class="co-gal-audio-icon" />
+                    <span class="co-gal-filename">{{ group.items[0].filename }}</span>
+                  </div>
 
                   <div v-else class="co-gal-single-audio">
                     <PhWaveform :size="28" class="co-gal-audio-icon" />

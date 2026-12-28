@@ -25,6 +25,7 @@ import {
   PhCheck,
   PhCheckCircle,
   PhClock,
+  PhClosedCaptioning,
   PhCopy,
   PhCpu,
   PhDownloadSimple,
@@ -932,10 +933,13 @@ function entryShareId(entry: ColabOneStudioWorkflowEntry): string {
   return entry.isGroup ? COLABONE_DIGITAL_HUMAN_GROUP_KEY : entry.primary.id;
 }
 
-function normalizeWorkMediaKind(kind: string): "image" | "video" | "audio" {
+function normalizeWorkMediaKind(
+  kind: string,
+): "image" | "video" | "audio" | "subtitle" {
   const lower = (kind || "").trim().toLowerCase();
   if (lower === "video") return "video";
   if (lower === "audio") return "audio";
+  if (lower === "subtitle") return "subtitle";
   return "image";
 }
 
@@ -4586,6 +4590,14 @@ watch(
                             <PhWaveform :size="20" weight="duotone" />
                           </div>
                           <div
+                            v-else-if="
+                              normalizeWorkMediaKind(coverItem.kind) === 'subtitle'
+                            "
+                            class="co-ws-album-tile-fallback"
+                          >
+                            <PhClosedCaptioning :size="20" weight="duotone" />
+                          </div>
+                          <div
                             v-else-if="workPreviewLoading[coverItem.id]"
                             class="co-ws-album-tile-fallback"
                           >
@@ -4897,6 +4909,17 @@ watch(
                           <span>{{ t("workflowShare.worksFilterVideo") }}</span>
                         </div>
                       </template>
+
+                      <div
+                        v-else-if="
+                          normalizeWorkMediaKind(group.items[0].kind) ===
+                          'subtitle'
+                        "
+                        class="co-ws-work-placeholder"
+                      >
+                        <PhClosedCaptioning :size="24" weight="duotone" />
+                        <span>{{ t("comfy.kindSubtitle") }}</span>
+                      </div>
 
                       <div v-else class="co-ws-work-placeholder">
                         <PhWaveform :size="24" weight="duotone" />

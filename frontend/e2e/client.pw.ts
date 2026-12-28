@@ -17877,3 +17877,53 @@ test("Short Drama Studio dual-mode switcher persists pro NLE layout, falls back 
     .evaluate((el) => el.getBoundingClientRect().width);
   expect(menuWidth).toBeGreaterThanOrEqual(110);
 });
+
+test("Short Drama Subtitle Studio supports presets, live safe zone, cue edits, card styling, and zero-reshoot repackage", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page);
+  await page.evaluate(() => {
+    const w = window as any;
+    const caps: string[] = w.__state.runtime.capabilities;
+    for (const c of [
+      "comfyui_short_drama_h3",
+      "comfyui_short_drama_frames",
+      "comfyui_short_drama_score",
+      "comfyui_short_drama_subtitles",
+    ]) {
+      if (!caps.includes(c)) caps.push(c);
+    }
+  });
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  await click("添加角色");
+  await studio.getByLabel("角色名", { exact: true }).fill("林岚");
+  await studio.getByText("保存并加入本剧").click();
+  await click("剧本对白");
+  await studio
+    .getByLabel("整段剧情")
+    .fill("外景 · 雨夜街角 · 夜\n林岚回头喊住同伴。\n林岚：今晚别回头，快往前面跑！");
+  await click("按原文分镜");
+  await click("审片交付");
+
+  const panel = studio.getByTestId("drama-subtitles-panel");
+  await expect(panel).toBeVisible();
+  await panel.getByTestId("drama-subtitles-expand").click();
+  await expect(panel.getByTestId("drama-sub-preset-karaoke_pop")).toBeVisible();
+  await panel.getByTestId("drama-sub-preset-karaoke_pop").click();
+  await expect(panel.locator(".co-sub-pill")).toHaveText("卡拉 OK 高亮");
+
+  await panel.getByTestId("drama-sub-safezone-toggle").check();
+  await panel.getByTestId("drama-subtitles-tab-timeline").click();
+  await expect(panel.getByTestId("drama-sub-cue-0")).toBeVisible();
+  const cueInput = panel.getByLabel("编辑第 1 句字幕");
+  await cueInput.fill("手工精修字幕！");
+  await cueInput.blur();
+  await panel.getByTestId("drama-sub-cue-0").locator(".co-sub-word-chip").first().click();
+  await expect(
+    panel.getByTestId("drama-sub-cue-0").locator(".co-sub-word-chip.is-emphasis"),
+  ).toHaveCount(1);
+
+  await panel.getByTestId("drama-subtitles-tab-card").click();
+  await expect(panel.locator(".co-sub-card-preview")).toBeVisible();
+});

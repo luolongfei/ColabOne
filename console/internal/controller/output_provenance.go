@@ -42,6 +42,9 @@ type ColabOneOutputRunConfig struct {
 	TTSEngine        string         `json:"tts_engine,omitempty"`
 	VoicePreset      string         `json:"voice_preset,omitempty"`
 	VSREngine        string         `json:"vsr_engine,omitempty"`
+	ArtifactRole     string         `json:"artifact_role,omitempty"`
+	SubtitleMode     string         `json:"subtitle_mode,omitempty"`
+	SubtitlePreset   string         `json:"subtitle_preset,omitempty"`
 	Params           map[string]any `json:"params,omitempty"`
 }
 
@@ -318,6 +321,9 @@ func sanitizeRunConfig(cfg ColabOneOutputRunConfig) ColabOneOutputRunConfig {
 	cfg.TTSEngine = strings.TrimSpace(cfg.TTSEngine)
 	cfg.VoicePreset = strings.TrimSpace(cfg.VoicePreset)
 	cfg.VSREngine = strings.TrimSpace(cfg.VSREngine)
+	cfg.ArtifactRole = strings.TrimSpace(cfg.ArtifactRole)
+	cfg.SubtitleMode = strings.TrimSpace(cfg.SubtitleMode)
+	cfg.SubtitlePreset = strings.TrimSpace(cfg.SubtitlePreset)
 	cfg.Params = sanitizeRunConfigParams(cfg.Params)
 	return cfg
 }

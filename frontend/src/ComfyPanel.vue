@@ -165,6 +165,7 @@ import {
   PhVideoCamera,
   PhWarningCircle,
   PhWaveform,
+  PhClosedCaptioning,
   PhMusicNotes,
   PhWifiSlash,
 } from "@phosphor-icons/vue";
@@ -13714,12 +13715,14 @@ async function deleteOutput(target: WorkflowOutput) {
 function outputKindLabel(kind: WorkflowOutput["kind"]) {
   if (kind === "video") return t("comfy.kindVideo");
   if (kind === "audio") return t("comfy.kindAudio");
+  if (kind === "subtitle") return t("comfy.kindSubtitle");
   return t("comfy.kindImage");
 }
 
 function outputKindColor(kind: WorkflowOutput["kind"]) {
   if (kind === "video") return "purple";
   if (kind === "audio") return "cyan";
+  if (kind === "subtitle") return "gold";
   return "blue";
 }
 
@@ -18954,6 +18957,12 @@ defineExpose({
                     >
                       <PhWaveform :size="22" weight="duotone" />
                     </div>
+                    <div
+                      v-else-if="coverItem.kind === 'subtitle'"
+                      class="co-comfy-album-tile-media-fallback"
+                    >
+                      <PhClosedCaptioning :size="22" weight="duotone" />
+                    </div>
                     <ColabOneSkeleton
                       v-else-if="fetchingOutputs[coverItem.id]"
                       width="100%"
@@ -19690,6 +19699,16 @@ defineExpose({
                     @ended="clearInlineAutoplay(item.id)"
                     @error="onOutputMediaError(item)"
                   />
+                </div>
+                <div
+                  v-else-if="item.kind === 'subtitle'"
+                  class="co-comfy-audio-box co-sk-reveal"
+                >
+                  <PhClosedCaptioning :size="28" class="co-comfy-audio-icon" />
+                  <span class="co-comfy-output-meta">
+                    {{ (item.extension || "sub").toUpperCase() }} ·
+                    {{ t("comfy.kindSubtitle") }}
+                  </span>
                 </div>
                 <div
                   v-else-if="fetchingOutputs[item.id]"

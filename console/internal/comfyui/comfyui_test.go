@@ -125,8 +125,11 @@ func TestExportedConstants(t *testing.T) {
 	if MaxAudioInputBytes != 64*1024*1024 {
 		t.Fatalf("MaxAudioInputBytes = %d, want 64 MiB", MaxAudioInputBytes)
 	}
-	if len(AllowedOutputMIME) != 10 {
-		t.Fatalf("len(AllowedOutputMIME) = %d, want 10", len(AllowedOutputMIME))
+	if MaxFontInputBytes != 24*1024*1024 {
+		t.Fatalf("MaxFontInputBytes = %d, want 24 MiB", MaxFontInputBytes)
+	}
+	if len(AllowedOutputMIME) != 12 {
+		t.Fatalf("len(AllowedOutputMIME) = %d, want 12", len(AllowedOutputMIME))
 	}
 	if got := AllowedOutputMIME["mp4"]; got.Kind != "video" || got.MIME != "video/mp4" {
 		t.Fatalf("AllowedOutputMIME[mp4] = %+v", got)
@@ -134,10 +137,16 @@ func TestExportedConstants(t *testing.T) {
 	if got := AllowedOutputMIME["flac"]; got.Kind != "audio" || got.MIME != "audio/flac" {
 		t.Fatalf("AllowedOutputMIME[flac] = %+v", got)
 	}
-	if len(AllowedInputExtensions) != 9 {
-		t.Fatalf("len(AllowedInputExtensions) = %d, want 9", len(AllowedInputExtensions))
+	if got := AllowedOutputMIME["srt"]; got.Kind != "subtitle" || got.MIME != "application/x-subrip" {
+		t.Fatalf("AllowedOutputMIME[srt] = %+v", got)
 	}
-	for _, ext := range []string{"png", "jpg", "jpeg", "webp", "wav", "mp3", "flac", "ogg", "m4a"} {
+	if got := AllowedOutputMIME["ass"]; got.Kind != "subtitle" || got.MIME != "text/x-ssa" {
+		t.Fatalf("AllowedOutputMIME[ass] = %+v", got)
+	}
+	if len(AllowedInputExtensions) != 11 {
+		t.Fatalf("len(AllowedInputExtensions) = %d, want 11", len(AllowedInputExtensions))
+	}
+	for _, ext := range []string{"png", "jpg", "jpeg", "webp", "wav", "mp3", "flac", "ogg", "m4a", "ttf", "otf"} {
 		if !AllowedInputExtensions[ext] {
 			t.Fatalf("AllowedInputExtensions missing %q", ext)
 		}
@@ -2640,6 +2649,22 @@ func TestValidateComfyInputUploadHardening(t *testing.T) {
 		if err := ValidateComfyInputUpload(badFile, validPNG); err == nil || !strings.Contains(err.Error(), "不支持的输入文件格式") {
 			t.Fatalf("forbidden extension %q: err = %v, want unsupported format error", badFile, err)
 		}
+	}
+
+	// Custom subtitle fonts (.ttf / .otf): valid SFNT accepted, forged bytes rejected.
+	validTTF := append([]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00}, make([]byte, 16)...)
+	validOTF := append([]byte{'O', 'T', 'T', 'O', 0x00, 0x01, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00}, make([]byte, 16)...)
+	if err := ValidateComfyInputUpload("brand.ttf", base64.StdEncoding.EncodeToString(validTTF)); err != nil {
+		t.Fatalf("valid TTF rejected: %v", err)
+	}
+	if err := ValidateComfyInputUpload("brand.otf", base64.StdEncoding.EncodeToString(validOTF)); err != nil {
+		t.Fatalf("valid OTF rejected: %v", err)
+	}
+	if err := ValidateComfyInputUpload("fake.ttf", base64.StdEncoding.EncodeToString(validOTF)); err == nil || !strings.Contains(err.Error(), "字体文件格式无效") {
+		t.Fatalf("mismatched OTF-as-TTF accepted: %v", err)
+	}
+	if err := ValidateComfyInputUpload("evil.otf", base64.StdEncoding.EncodeToString([]byte("not-a-font-payload-at-all"))); err == nil || !strings.Contains(err.Error(), "字体文件格式无效") {
+		t.Fatalf("invalid OTF payload accepted: %v", err)
 	}
 
 	// Path traversal and unsafe filenames rejected.

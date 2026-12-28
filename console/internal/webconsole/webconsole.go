@@ -424,6 +424,8 @@ var (
 		"wav":  "audio/wav",
 		"mp3":  "audio/mpeg",
 		"flac": "audio/flac",
+		"srt":  "application/x-subrip",
+		"ass":  "text/x-ssa",
 	}
 
 	staticMIMEByExt = map[string]string{

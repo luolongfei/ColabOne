@@ -127,6 +127,8 @@ var (
 		"wav":  "audio",
 		"mp3":  "audio",
 		"flac": "audio",
+		"srt":  "subtitle",
+		"ass":  "subtitle",
 	}
 
 	windowsReservedArchiveNames = map[string]bool{
@@ -1259,6 +1261,10 @@ func extensionForAllowedOutputMIME(mimeType string) string {
 		return "mp3"
 	case "audio/flac", "audio/x-flac":
 		return "flac"
+	case "application/x-subrip":
+		return "srt"
+	case "text/x-ssa", "text/x-ass":
+		return "ass"
 	default:
 		return ""
 	}
@@ -1291,6 +1297,8 @@ func canonicalizeOutputExtKindMIME(rawExt, rawFilename, rawKind, rawMime string)
 		return "", "video", "application/octet-stream"
 	case "audio":
 		return "", "audio", "application/octet-stream"
+	case "subtitle":
+		return "", "subtitle", "text/plain; charset=utf-8"
 	default:
 		return "", "image", "application/octet-stream"
 	}

@@ -5,6 +5,18 @@ import {
   colabOneDramaMusicPlan,
 } from "./colabOneDramaMusic";
 import {
+  colabOneDramaDefaultCardStyle,
+  colabOneDramaDefaultSubtitles,
+  colabOneDramaFontDataValid,
+  colabOneDramaSubtitlePlanSignature,
+  type ColabOneDramaCardStyle,
+  type ColabOneDramaSubtitleConfig,
+  type ColabOneDramaSubtitleCue,
+  type ColabOneDramaSubtitleFontId,
+  type ColabOneDramaSubtitleHighlightMode,
+  type ColabOneDramaSubtitlePresetId,
+} from "./colabOneDramaSubtitles";
+import {
   colabOneDramaId,
   colabOneDramaSetupFields,
   colabOneDramaDirection,
@@ -59,6 +71,9 @@ export function colabOneDramaFile(
 ) {
   const plan = colabOneDramaSnapshot(project);
   const keys = new Set(plan.roles.flatMap((r) => r.photos));
+  if (plan.subtitles?.style.customFontKey)
+    keys.add(plan.subtitles.style.customFontKey);
+  if (plan.cardStyle?.customFontKey) keys.add(plan.cardStyle.customFontKey);
   for (const s of plan.shots)
     for (const key of [s.firstFrame, s.lastFrame, s.image, s.motion?.key])
       if (key) keys.add(key);
@@ -178,6 +193,16 @@ export async function colabOneOpenDramaFile(
     photos[fresh] = url;
     return fresh;
   }
+  const fonts = new Map<string, string>();
+  function fontKey(v: unknown) {
+    const key = id(v);
+    const url = source[key];
+    check(colabOneDramaFontDataValid(url));
+    const fresh = fonts.get(key) ?? colabOneDramaId();
+    fonts.set(key, fresh);
+    photos[fresh] = url;
+    return fresh;
+  }
   const project = colabOneDramaProject();
   const original = id(raw.id);
   if (!existingIds.has(original)) project.id = original;
@@ -195,6 +220,158 @@ export async function colabOneOpenDramaFile(
     project.scoreMode = raw.scoreMode;
   check(raw.format === "16:9" || raw.format === "9:16");
   project.format = raw.format;
+  if (raw.subtitles !== undefined) {
+    const subRaw = record(raw.subtitles);
+    const defaults = colabOneDramaDefaultSubtitles(project.format);
+    const stRaw = subRaw.style ? record(subRaw.style) : {};
+    const validPresets: ColabOneDramaSubtitlePresetId[] = [
+      "cinema",
+      "vertical_viral",
+      "karaoke_pop",
+      "capsule",
+      "custom",
+    ];
+    const validFonts: ColabOneDramaSubtitleFontId[] = [
+      "noto_sans_cjk",
+      "noto_serif_cjk",
+      "smiley_sans",
+      "lxgw_wenkai",
+      "zcool_kuaile",
+      "custom",
+    ];
+    const validHighlights: ColabOneDramaSubtitleHighlightMode[] = [
+      "none",
+      "karaoke_fill",
+      "karaoke_pop",
+      "keyword",
+    ];
+    const hex = (val: unknown, fb: string) =>
+      typeof val === "string" && /^#[0-9a-fA-F]{6}$/.test(val) ? val : fb;
+    const num = (val: unknown, min: number, max: number, fb: number) =>
+      typeof val === "number" && Number.isFinite(val)
+        ? Math.max(min, Math.min(max, val))
+        : fb;
+    const customFontKey =
+      stRaw.customFontKey !== undefined ? fontKey(stRaw.customFontKey) : undefined;
+    const fontId: ColabOneDramaSubtitleFontId = validFonts.includes(
+      stRaw.fontId as ColabOneDramaSubtitleFontId,
+    )
+      ? (stRaw.fontId as ColabOneDramaSubtitleFontId)
+      : defaults.style.fontId;
+    const parsedSub: ColabOneDramaSubtitleConfig = {
+      mode: subRaw.mode === "off" ? "off" : "auto",
+      burnInDraft: Boolean(subRaw.burnInDraft),
+      burnInFinal: subRaw.burnInFinal !== false,
+      exportCleanMaster: subRaw.exportCleanMaster !== false,
+      style: {
+        preset: validPresets.includes(stRaw.preset as ColabOneDramaSubtitlePresetId)
+          ? (stRaw.preset as ColabOneDramaSubtitlePresetId)
+          : defaults.style.preset,
+        fontId: fontId === "custom" && !customFontKey ? "noto_sans_cjk" : fontId,
+        ...(customFontKey ? { customFontKey } : {}),
+        ...(typeof stRaw.customFontName === "string" && stRaw.customFontName.trim()
+          ? { customFontName: text(stRaw.customFontName, 120) }
+          : {}),
+        fontSize: Math.round(num(stRaw.fontSize, 20, 140, defaults.style.fontSize)),
+        bold: typeof stRaw.bold === "boolean" ? stRaw.bold : defaults.style.bold,
+        italic: typeof stRaw.italic === "boolean" ? stRaw.italic : defaults.style.italic,
+        letterSpacing: num(stRaw.letterSpacing, -4, 20, defaults.style.letterSpacing),
+        primaryColor: hex(stRaw.primaryColor, defaults.style.primaryColor),
+        highlightColor: hex(stRaw.highlightColor, defaults.style.highlightColor),
+        outlineColor: hex(stRaw.outlineColor, defaults.style.outlineColor),
+        outlineWidth: num(stRaw.outlineWidth, 0, 12, defaults.style.outlineWidth),
+        shadowDepth: num(stRaw.shadowDepth, 0, 10, defaults.style.shadowDepth),
+        bgEnabled: typeof stRaw.bgEnabled === "boolean" ? stRaw.bgEnabled : defaults.style.bgEnabled,
+        bgColor: hex(stRaw.bgColor, defaults.style.bgColor),
+        bgOpacity: num(stRaw.bgOpacity, 0, 1, defaults.style.bgOpacity),
+        marginVPct: num(stRaw.marginVPct, 2, 45, defaults.style.marginVPct),
+        maxCharsPerLine: Math.round(num(stRaw.maxCharsPerLine, 4, 48, defaults.style.maxCharsPerLine)),
+        highlightMode: validHighlights.includes(
+          stRaw.highlightMode as ColabOneDramaSubtitleHighlightMode,
+        )
+          ? (stRaw.highlightMode as ColabOneDramaSubtitleHighlightMode)
+          : defaults.style.highlightMode,
+      },
+      ...(typeof subRaw.cuesEdited === "boolean" ? { cuesEdited: subRaw.cuesEdited } : {}),
+      ...(typeof subRaw.alignmentSource === "string"
+        ? { alignmentSource: text(subRaw.alignmentSource, 64) }
+        : {}),
+    };
+    if (Array.isArray(subRaw.cues)) {
+      const parsedCues: ColabOneDramaSubtitleCue[] = [];
+      for (const item of rows(subRaw.cues, 1024)) {
+        const c = record(item);
+        const startMs = whole(c.startMs, 0, 3_600_000);
+        const endMs = whole(c.endMs, startMs + 1, 3_600_000);
+        const lang = c.language === "en" || c.language === "ja" ? c.language : "zh";
+        const words = Array.isArray(c.words)
+          ? rows(c.words, 256).map((w) => {
+              const wr = record(w);
+              const ws = whole(wr.startMs, 0, 3_600_000);
+              const we = whole(wr.endMs, ws, 3_600_000);
+              return {
+                text: text(wr.text, 80),
+                startMs: ws,
+                endMs: we,
+                ...(wr.emphasis === true ? { emphasis: true } : {}),
+              };
+            })
+          : [];
+        parsedCues.push({
+          id: id(c.id),
+          shotId: typeof c.shotId === "string" ? text(c.shotId, 64) : "",
+          speaker: typeof c.speaker === "string" ? text(c.speaker, 120) : "",
+          text: text(c.text, 600),
+          startMs,
+          endMs,
+          language: lang,
+          words,
+        });
+      }
+      parsedSub.cues = parsedCues;
+    }
+    project.subtitles = parsedSub;
+  }
+  if (raw.cardStyle !== undefined) {
+    const csRaw = record(raw.cardStyle);
+    const defCard = colabOneDramaDefaultCardStyle();
+    const hex = (val: unknown, fb: string) =>
+      typeof val === "string" && /^#[0-9a-fA-F]{6}$/.test(val) ? val : fb;
+    const customCardFont =
+      csRaw.customFontKey !== undefined ? fontKey(csRaw.customFontKey) : undefined;
+    const parsedCard: ColabOneDramaCardStyle = {
+      followSubtitle: csRaw.followSubtitle !== false,
+      bgColor: hex(csRaw.bgColor, defCard.bgColor),
+      textColor: hex(csRaw.textColor, defCard.textColor),
+      fontId:
+        typeof csRaw.fontId === "string" &&
+        [
+          "noto_sans_cjk",
+          "noto_serif_cjk",
+          "smiley_sans",
+          "lxgw_wenkai",
+          "zcool_kuaile",
+          "custom",
+        ].includes(csRaw.fontId)
+          ? (csRaw.fontId as ColabOneDramaSubtitleFontId)
+          : defCard.fontId,
+      ...(customCardFont ? { customFontKey: customCardFont } : {}),
+      ...(typeof csRaw.customFontName === "string" && csRaw.customFontName.trim()
+        ? { customFontName: text(csRaw.customFontName, 120) }
+        : {}),
+      fontScale:
+        typeof csRaw.fontScale === "number" && Number.isFinite(csRaw.fontScale)
+          ? Math.max(0.6, Math.min(1.6, csRaw.fontScale))
+          : defCard.fontScale,
+      outlineColor: hex(csRaw.outlineColor, defCard.outlineColor),
+      outlineWidth:
+        typeof csRaw.outlineWidth === "number" && Number.isFinite(csRaw.outlineWidth)
+          ? Math.max(0, Math.min(12, csRaw.outlineWidth))
+          : defCard.outlineWidth,
+      align: csRaw.align === "lower" ? "lower" : "center",
+    };
+    project.cardStyle = parsedCard;
+  }
   const actors = new Map<string, string>();
   const names = new Set<string>();
   project.roles = rows(raw.roles, 256).map((item) => {
@@ -344,6 +521,9 @@ export async function colabOneOpenDramaFile(
     }
     return shot;
   });
+  if (project.subtitles?.cues?.length && !project.subtitles.cuesSignature) {
+    project.subtitles.cuesSignature = colabOneDramaSubtitlePlanSignature(project);
+  }
   const links = record(data.links || {});
   const ids: Partial<Record<(typeof cutKeys)[number], string>> = {};
   for (const pass of cutKeys) {

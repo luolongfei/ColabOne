@@ -118,6 +118,8 @@ export interface ColabOneDramaPlan {
   style: string;
   autoCamera?: boolean;
   scoreMode?: "auto" | "off";
+  subtitles?: import("./colabOneDramaSubtitles").ColabOneDramaSubtitleConfig;
+  cardStyle?: import("./colabOneDramaSubtitles").ColabOneDramaCardStyle;
   roles: ColabOneDramaRole[];
   shots: ColabOneDramaShot[];
 }
@@ -131,6 +133,9 @@ export type ColabOneDramaMix = {
   scoreMode?: "auto" | "off";
   scoreCues?: ColabOneDramaMusicCue[];
   reuseDraftAudio?: boolean;
+  subtitleMode?: "auto" | "off";
+  subtitlePreset?: string;
+  subtitleBurnedIn?: boolean;
 };
 export type ColabOneDramaLink = ColabOneDramaMix & {
   key: "draft" | ColabOneDramaDelivery;
@@ -138,12 +143,16 @@ export type ColabOneDramaLink = ColabOneDramaMix & {
 };
 export type ColabOneDramaVersion = ColabOneDramaMix & {
   remixedFrom?: string;
+  repackagedFrom?: string;
   task: string;
   runtimeId?: string;
   pass: ColabOneDramaPass;
   delivery?: Exclude<ColabOneDramaDelivery, "final">;
   plan: ColabOneDramaPlan;
   output?: string;
+  cleanOutput?: string;
+  srtOutput?: string;
+  assOutput?: string;
 };
 export function colabOneDramaVersionKey(v: ColabOneDramaVersion) {
   return v.pass === "final" ? (v.delivery ?? "final") : v.pass;
@@ -232,7 +241,18 @@ export function colabOneDramaShot(
   };
 }
 export function colabOneDramaSnapshot(p: ColabOneDramaPlan): ColabOneDramaPlan {
-  const { id, title, story, style, format, roles, shots, autoCamera } = p;
+  const {
+    id,
+    title,
+    story,
+    style,
+    format,
+    roles,
+    shots,
+    autoCamera,
+    subtitles,
+    cardStyle,
+  } = p;
   return JSON.parse(
     JSON.stringify({
       id,
@@ -245,6 +265,8 @@ export function colabOneDramaSnapshot(p: ColabOneDramaPlan): ColabOneDramaPlan {
       shots,
       autoCamera,
       scoreMode: p.scoreMode,
+      ...(subtitles ? { subtitles } : {}),
+      ...(cardStyle ? { cardStyle } : {}),
     }),
   );
 }

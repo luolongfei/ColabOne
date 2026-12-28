@@ -31,6 +31,8 @@ const (
 	MaxImageInputBytes = 16 * 1024 * 1024
 	// MaxAudioInputBytes is the maximum size of an uploaded ComfyUI input audio file (64 MiB).
 	MaxAudioInputBytes = 64 * 1024 * 1024
+	// MaxFontInputBytes is the maximum size of an uploaded ComfyUI custom subtitle font file (24 MiB).
+	MaxFontInputBytes = 24 * 1024 * 1024
 	// MaxWorkflowNestingDepth is the maximum JSON container nesting depth allowed in a workflow.
 	MaxWorkflowNestingDepth = 32
 	// MaxOverrideStringRunes is the maximum rune count allowed for a single string override value.
@@ -62,6 +64,8 @@ var AllowedOutputMIME = map[string]ColabOneOutputMediaSpec{
 	"wav":  {Kind: "audio", MIME: "audio/wav"},
 	"mp3":  {Kind: "audio", MIME: "audio/mpeg"},
 	"flac": {Kind: "audio", MIME: "audio/flac"},
+	"srt":  {Kind: "subtitle", MIME: "application/x-subrip"},
+	"ass":  {Kind: "subtitle", MIME: "text/x-ssa"},
 }
 
 // AllowedInputExtensions enumerates supported input media file extensions.
@@ -75,6 +79,8 @@ var AllowedInputExtensions = map[string]bool{
 	"flac": true,
 	"ogg":  true,
 	"m4a":  true,
+	"ttf":  true,
+	"otf":  true,
 }
 
 var defaultAllowedOutputMIME = map[string]ColabOneOutputMediaSpec{
@@ -88,6 +94,8 @@ var defaultAllowedOutputMIME = map[string]ColabOneOutputMediaSpec{
 	"wav":  {Kind: "audio", MIME: "audio/wav"},
 	"mp3":  {Kind: "audio", MIME: "audio/mpeg"},
 	"flac": {Kind: "audio", MIME: "audio/flac"},
+	"srt":  {Kind: "subtitle", MIME: "application/x-subrip"},
+	"ass":  {Kind: "subtitle", MIME: "text/x-ssa"},
 }
 
 var (
@@ -140,9 +148,10 @@ var (
 	}
 
 	allowedOutputKinds = map[string]bool{
-		"image": true,
-		"video": true,
-		"audio": true,
+		"image":    true,
+		"video":    true,
+		"audio":    true,
+		"subtitle": true,
 	}
 
 	allowedNodePatchKinds = map[string]bool{
@@ -210,6 +219,11 @@ var (
 		"jpg":  true,
 		"jpeg": true,
 		"webp": true,
+	}
+
+	fontInputExtensions = map[string]bool{
+		"ttf": true,
+		"otf": true,
 	}
 
 	imageLoaderInputNames = map[string]bool{
@@ -2777,6 +2791,8 @@ func ValidateComfyInputUpload(filename, dataB64 string) error {
 	maxBytes := MaxAudioInputBytes
 	if imageInputExtensions[ext] {
 		maxBytes = MaxImageInputBytes
+	} else if fontInputExtensions[ext] {
+		maxBytes = MaxFontInputBytes
 	}
 	limitMB := maxBytes / (1024 * 1024)
 
@@ -2815,6 +2831,8 @@ func ValidateComfyInputUpload(filename, dataB64 string) error {
 
 	const b64ChunkSize = 4096 // multiple of 4
 	var decodeBuf [(b64ChunkSize / 4) * 3]byte
+	var fontHeader [12]byte
+	fontHeaderLen := 0
 	totalDecoded := 0
 	for offset := 0; offset < len(clean); offset += b64ChunkSize {
 		end := offset + b64ChunkSize
@@ -2830,6 +2848,10 @@ func ValidateComfyInputUpload(filename, dataB64 string) error {
 		if err != nil {
 			return errors.New("输入文件 Base64 编码无效")
 		}
+		if fontInputExtensions[ext] && fontHeaderLen < len(fontHeader) && n > 0 {
+			copied := copy(fontHeader[fontHeaderLen:], decodeBuf[:n])
+			fontHeaderLen += copied
+		}
 		totalDecoded += n
 		if totalDecoded > maxBytes {
 			return fmt.Errorf("输入文件超过大小限制（最大 %d MB）", limitMB)
@@ -2838,7 +2860,33 @@ func ValidateComfyInputUpload(filename, dataB64 string) error {
 	if totalDecoded == 0 {
 		return errors.New("输入文件内容为空")
 	}
+	if fontInputExtensions[ext] && !isValidColabOneFontHeader(fontHeader[:fontHeaderLen], ext, totalDecoded) {
+		return errors.New("字体文件格式无效，仅支持标准 TTF 或 OTF 字体")
+	}
 	return nil
+}
+
+func isValidColabOneFontHeader(header []byte, ext string, totalBytes int) bool {
+	if len(header) < 12 || totalBytes < 12 {
+		return false
+	}
+	tag := header[:4]
+	switch ext {
+	case "otf":
+		if !bytes.Equal(tag, []byte("OTTO")) {
+			return false
+		}
+	case "ttf":
+		if !bytes.Equal(tag, []byte{0x00, 0x01, 0x00, 0x00}) &&
+			!bytes.Equal(tag, []byte("true")) &&
+			!bytes.Equal(tag, []byte("typ1")) {
+			return false
+		}
+	default:
+		return false
+	}
+	numTables := int(header[4])<<8 | int(header[5])
+	return numTables >= 1 && numTables <= 128 && totalBytes >= 12+numTables*16
 }
 
 // ValidateComfyAPIWorkflow validates a ComfyUI API-format workflow JSON object,

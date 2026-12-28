@@ -3,10 +3,18 @@ import {
   type ColabOneDramaDesk,
   type ColabOneDramaPlan,
 } from "./colabOneShortDrama";
+import {
+  colabOneDramaResolveCssFont,
+  type ColabOneDramaCardStyle,
+  type ColabOneDramaSubtitleStyle,
+} from "./colabOneDramaSubtitles";
 
 function photoKeys(desk: ColabOneDramaDesk) {
   const keys = new Set(desk.library.flatMap((role) => role.photos));
   function include(plan: ColabOneDramaPlan) {
+    if (plan.subtitles?.style.customFontKey)
+      keys.add(plan.subtitles.style.customFontKey);
+    if (plan.cardStyle?.customFontKey) keys.add(plan.cardStyle.customFontKey);
     for (const role of plan.roles) for (const key of role.photos) keys.add(key);
     for (const shot of plan.shots) {
       for (const key of [
@@ -131,11 +139,13 @@ export async function colabOneDramaPhoto(file: File) {
   }
 }
 
-// Rasterize with local system fonts, so CJK text works on minimal GPU images.
+// Rasterize with local system or loaded custom fonts, so CJK text works on minimal GPU images.
 export function colabOneDramaCard(
   text: string,
   format: "9:16" | "16:9",
   hd = false,
+  cardStyle?: ColabOneDramaCardStyle,
+  subtitleStyle?: ColabOneDramaSubtitleStyle,
 ) {
   const canvas = document.createElement("canvas");
   const short = hd ? 1080 : 768,
@@ -145,15 +155,42 @@ export function colabOneDramaCard(
   const ctx = canvas.getContext("2d")!;
   const w = canvas.width,
     h = canvas.height;
-  ctx.fillStyle = "#101116";
+  const follow = cardStyle ? cardStyle.followSubtitle : false;
+  const bgColor = cardStyle?.bgColor || "#101116";
+  const textColor =
+    follow && subtitleStyle
+      ? subtitleStyle.primaryColor
+      : cardStyle?.textColor || "#FFFFFF";
+  const fontFamily =
+    follow && subtitleStyle
+      ? colabOneDramaResolveCssFont(subtitleStyle)
+      : cardStyle
+        ? colabOneDramaResolveCssFont({
+            fontId: cardStyle.fontId,
+            customFontName: cardStyle.customFontName,
+          })
+        : "sans-serif";
+  const fontScale = Math.max(0.6, Math.min(1.6, cardStyle?.fontScale ?? 1.0));
+  const outlineColor =
+    follow && subtitleStyle
+      ? subtitleStyle.outlineColor
+      : cardStyle?.outlineColor || "#000000";
+  const outlineWidth =
+    follow && subtitleStyle
+      ? subtitleStyle.outlineWidth
+      : cardStyle?.outlineWidth ?? 0;
+  const align = cardStyle?.align ?? "center";
+
+  ctx.fillStyle = bgColor;
   ctx.fillRect(0, 0, w, h);
-  ctx.fillStyle = "#fff";
+  ctx.fillStyle = textColor;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  let size = hd ? 79 : 56,
+  const weight = follow && subtitleStyle ? (subtitleStyle.bold ? "700" : "500") : "600";
+  let size = Math.round((hd ? 79 : 56) * fontScale),
     lines: string[] = [];
   do {
-    ctx.font = "500 " + size + "px sans-serif";
+    ctx.font = `${weight} ${size}px ${fontFamily}`;
     lines = [];
     for (const row of text.trim().split("\n")) {
       let line = "";
@@ -169,12 +206,17 @@ export function colabOneDramaCard(
     if (lines.length * size * 1.6 < h * 0.86) break;
     size -= 2;
   } while (size > 12);
-  lines.forEach((line, i) =>
-    ctx.fillText(
-      line,
-      w / 2,
-      h / 2 + (i - (lines.length - 1) / 2) * size * 1.6,
-    ),
-  );
+  const anchorY = align === "lower" ? h * 0.72 : h / 2;
+  const strokePx = outlineWidth > 0 ? outlineWidth * (hd ? 1.5 : 1.0) : 0;
+  if (strokePx > 0) {
+    ctx.strokeStyle = outlineColor;
+    ctx.lineWidth = strokePx * 2;
+    ctx.lineJoin = "round";
+  }
+  lines.forEach((line, i) => {
+    const y = anchorY + (i - (lines.length - 1) / 2) * size * 1.6;
+    if (strokePx > 0) ctx.strokeText(line, w / 2, y);
+    ctx.fillText(line, w / 2, y);
+  });
   return canvas.toDataURL("image/png");
 }

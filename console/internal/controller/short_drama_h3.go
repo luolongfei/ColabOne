@@ -176,6 +176,9 @@ func colabOneDramaDelivery(raw string) (string, error) {
 			return "", errors.New("请先确认本次 MiniMax 官方高清再生成费用")
 		}
 		if delivery == "h3_1080" {
+			if subs := asMap(episode["subtitles"]); asBool(subs["repackage_only"]) {
+				return "", errors.New("仅重压字幕不会提交官方付费再生成，请使用初剪或 Colab 正式版")
+			}
 			shots, _ := episode["shots"].([]any)
 			for _, rawShot := range shots {
 				shot := asMap(rawShot)

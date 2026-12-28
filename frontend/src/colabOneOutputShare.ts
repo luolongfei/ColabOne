@@ -76,7 +76,7 @@ export interface ColabOneOutputShareManifestItem {
   id: string;
   filename: string;
   extension?: string;
-  kind: "image" | "video" | "audio";
+  kind: "image" | "video" | "audio" | "subtitle";
   mime: string;
   size: number;
   workflow_id: string;
@@ -126,11 +126,8 @@ const VALID_STATUSES: ReadonlySet<ColabOneOutputShareStatus> = new Set([
   "expired",
   "revoked",
 ]);
-const VALID_MEDIA_KINDS: ReadonlySet<"image" | "video" | "audio"> = new Set([
-  "image",
-  "video",
-  "audio",
-]);
+const VALID_MEDIA_KINDS: ReadonlySet<"image" | "video" | "audio" | "subtitle"> =
+  new Set(["image", "video", "audio", "subtitle"]);
 
 /**
  * Unambiguous alphanumeric alphabet (excludes 0/O/o and 1/I/i/l) for
@@ -351,10 +348,10 @@ function normalizeManifestItem(
     return null;
   }
   const rawKind = typeof rec.kind === "string" ? rec.kind.trim() : "";
-  const kind: "image" | "video" | "audio" = VALID_MEDIA_KINDS.has(
-    rawKind as "image" | "video" | "audio",
+  const kind: "image" | "video" | "audio" | "subtitle" = VALID_MEDIA_KINDS.has(
+    rawKind as "image" | "video" | "audio" | "subtitle",
   )
-    ? (rawKind as "image" | "video" | "audio")
+    ? (rawKind as "image" | "video" | "audio" | "subtitle")
     : "image";
   const filename = typeof rec.filename === "string" ? rec.filename.trim() : "";
   const extension =

@@ -2,7 +2,7 @@
 export interface ColabOneGalleryModalItem {
   id: string;
   filename: string;
-  kind: "image" | "video" | "audio";
+  kind: "image" | "video" | "audio" | "subtitle";
   size: number;
   created_at?: number;
   workflow_name?: string;
@@ -37,6 +37,7 @@ import {
   PhArrowsIn,
   PhCaretLeft,
   PhCaretRight,
+  PhClosedCaptioning,
   PhCornersOut,
   PhDownloadSimple,
   PhExport,
@@ -612,6 +613,7 @@ function requestLoadIfNeeded(
   priority: "active" | "prefetch" = "prefetch",
 ) {
   if (!item || !props.open) return;
+  if (item.kind === "subtitle") return;
   if (!checkItemAvailable(item)) return;
   if (props.getItemError && props.getItemError(item)) return;
   if (getMediaSrc(item) || checkItemLoading(item)) return;
@@ -1528,6 +1530,22 @@ onBeforeUnmount(() => {
               <p>{{ t("outputGallery.itemOfflineNotice") }}</p>
             </div>
 
+            <!-- Subtitle File (never requires media stream loading) -->
+            <div v-else-if="activeItem.kind === 'subtitle'" class="co-gal-stage-audio">
+              <div class="co-gal-audio-emblem">
+                <PhClosedCaptioning :size="36" weight="duotone" />
+              </div>
+              <strong class="co-gal-audio-name">{{ activeItem.filename }}</strong>
+              <AButton
+                v-if="allowDownload"
+                type="primary"
+                @click="emit('download-item', activeItem)"
+              >
+                <template #icon><PhDownloadSimple :size="15" /></template>
+                {{ t("outputGallery.downloadCurrent") }}
+              </AButton>
+            </div>
+
             <!-- Load Error State with Retry -->
             <div
               v-else-if="stageImageError || activeItemError"
@@ -1725,6 +1743,12 @@ onBeforeUnmount(() => {
             >
               <PhWaveform :size="26" weight="duotone" />
             </div>
+            <div
+              v-else-if="item.kind === 'subtitle'"
+              class="co-gal-grid-placeholder"
+            >
+              <PhClosedCaptioning :size="26" weight="duotone" />
+            </div>
             <ColabOneSkeleton
               v-else
               width="100%"
@@ -1797,6 +1821,9 @@ onBeforeUnmount(() => {
             </span>
             <span v-else-if="item.kind === 'audio'" class="co-gal-thumb-icon">
               <PhWaveform :size="18" />
+            </span>
+            <span v-else-if="item.kind === 'subtitle'" class="co-gal-thumb-icon">
+              <PhClosedCaptioning :size="18" />
             </span>
             <span v-else class="co-gal-thumb-icon">
               <PhImage :size="18" />

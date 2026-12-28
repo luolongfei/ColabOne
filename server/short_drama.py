@@ -14,16 +14,29 @@ from pathlib import Path
 from typing import Any
 
 from common.comfyui import (
+    FONT_INPUT_EXTENSIONS,
+    ColabOneDramaSubtitleCue,
     ColabOneShortDramaShot,
     ColabOneShortDramaSpec,
     WorkflowRunRequest,
     colabone_short_drama_request,
+    is_valid_colabone_font_bytes,
 )
 from server.digital_human import _run_ffmpeg_command
+from server.short_drama_align import colabone_drama_align_shots
 from server.short_drama_mix import colabone_drama_mix
 from server.short_drama_music import colabone_drama_score
 from server.short_drama_regen import colabone_drama_regenerate
 from server.short_drama_sr import COLABONE_DRAMA_SR_REVISION, colabone_drama_super_resolve
+from server.short_drama_subtitles import (
+    COLABONE_SUBTITLE_FONTS,
+    colabone_build_drama_ass,
+    colabone_build_drama_srt,
+    colabone_burn_drama_subtitles,
+    colabone_extract_font_family_name,
+    colabone_stage_subtitle_font,
+    sanitize_colabone_font_family,
+)
 
 COLABONE_H3_VIDEO_NODE = "14"
 COLABONE_H3_REVISION = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
@@ -650,15 +663,33 @@ class ColabOneShortDramaRunner:
         spec, ids = colabone_short_drama_request(req)
         scoring = bool(spec.score and spec.score.mode == "auto")
         remix = bool(spec.score and spec.score.remix_only)
+        subtitles_enabled = bool(spec.subtitles and spec.subtitles.mode == "auto")
+        repackage = bool(remix or (spec.subtitles and spec.subtitles.repackage_only))
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("远端缺少 ffmpeg，无法剪辑短剧")
+
+        def resolve(ref: str) -> str:
+            return req.inputs[ref[6:]] if ref.startswith("input:") else ref[9:]
+
+        custom_font_id = (
+            resolve(spec.subtitles.style.custom_font)
+            if (spec.subtitles and spec.subtitles.style.custom_font)
+            else ""
+        )
+        custom_font_path: Path | None = None
         files: dict[str, Path] = {}
         digests: dict[str, str] = {}
         sizes: dict[str, tuple[int, int]] = {}
         for uid in ids:
             task.check()
             _, path = self.comfy.store.input_file(uid)
+            if custom_font_id and uid == custom_font_id:
+                ext = path.suffix.lstrip(".").lower()
+                if ext not in FONT_INPUT_EXTENSIONS or not is_valid_colabone_font_bytes(path.read_bytes(), ext):
+                    raise ValueError("自定义字幕字体必须为有效的 TTF 或 OTF 字体文件")
+                custom_font_path = path
+                continue
             if path.suffix.lower() != ".png":
                 raise ValueError("短剧参考素材必须为已上传的图片")
             files[uid] = path
@@ -680,9 +711,6 @@ class ColabOneShortDramaRunner:
         takes: list[_Take] = []
         native_spec = spec.model_copy(update={"delivery": "", "h3_confirmed": False})
         sheet_size = (1920, 3456) if spec.aspect_ratio == "9:16" else (3456, 1920)
-
-        def resolve(ref: str) -> str:
-            return req.inputs[ref[6:]] if ref.startswith("input:") else ref[9:]
 
         for index, shot in enumerate(spec.shots, 1):
             media = [resolve(ref) for ref in shot.media()]
@@ -715,8 +743,11 @@ class ColabOneShortDramaRunner:
                 output = _cached_clip(cache, ["h3-2k-1080-v1", req.minimax_region, base.name])
             # Preflight the *whole* edit before doing any work. A missing
             # 1080P take cannot fall back to re-upscaling the 768P source.
-            if remix and not _has_clip(output):
-                raise ValueError(f"第 {index} 镜的原始素材不在当前实例，无法单独混音。已保留原版，未重拍。")
+            # Static title cards (kind == "card") can be re-encoded locally in FFmpeg
+            # without GPU sampling when the user adjusts cardStyle during repackage.
+            if repackage and shot.kind != "card" and not _has_clip(output):
+                action_label = "单独重压字幕" if (spec.subtitles and spec.subtitles.repackage_only and not remix) else "单独混音"
+                raise ValueError(f"第 {index} 镜的原始素材不在当前实例，无法{action_label}。已保留原版，未重拍。")
             if models and not _has_clip(output) and not _has_clip(base):
                 pending[index - 1] = _variant(shot)
                 needed.update((m["path"], m) for m in models)
@@ -732,7 +763,12 @@ class ColabOneShortDramaRunner:
             # Each H3 checkpoint can exceed 40 GB. Only the sampling order changes.
             # A remix only links preflighted takes. If a cache entry vanishes
             # between preflight and linking, never enter the generation path.
-            order = [] if remix else _render_order(count, pending)
+            # During repackage, never enter GPU sampling; only re-encode uncached static title cards.
+            order = (
+                [i for i, t in enumerate(takes) if t.shot.kind == "card" and not _has_clip(t.output)]
+                if repackage
+                else _render_order(count, pending)
+            )
             grouped = order != list(range(count))
             for position, idx in enumerate(order):
                 task.check()
@@ -805,14 +841,43 @@ class ColabOneShortDramaRunner:
                 task.update(progress=end, monotonic_progress=True)
 
             task.check()
-            if spec.delivery and not remix:
+            if spec.delivery and not repackage:
                 self._deliver(task, req, spec, ffmpeg, work, files, takes)
             for index, take in enumerate(takes, 1):
-                if remix and not _has_clip(take.output):
-                    raise ValueError(f"第 {index} 镜缓存已失效，已停止混音，未重拍。")
+                if repackage and not _has_clip(take.output):
+                    raise ValueError(f"第 {index} 镜缓存已失效，已停止后期封装，未重拍。")
                 if not (work / take.output.name).exists():
                     (work / take.output.name).hardlink_to(take.output)
             task.check()
+
+            # Stage A (pre-BGM): word-level forced alignment on clean per-shot clips.
+            subtitle_cues: list[ColabOneDramaSubtitleCue] = []
+            alignment_source = "none"
+            if subtitles_enabled and spec.subtitles is not None:
+                if spec.subtitles.cues:
+                    subtitle_cues = list(spec.subtitles.cues)
+                    alignment_source = "manual"
+                elif any(s.kind != "card" and s.dialogues for s in spec.shots):
+                    free = getattr(self.comfy, "free_memory", None)
+                    if callable(free) and self.comfy.is_running():
+                        free(unload_models=True, release_tts_warm=False)
+                    task.update(progress=0.94, message="正在使用 Qwen3-ForcedAligner 对齐对白字幕", monotonic_progress=True)
+                    align_cache = cache.parent / "short-drama-subtitles"
+                    models_dir = Path(getattr(self.comfy, "models_dir", Path(self.comfy.runtime.root) / "comfyui-models"))
+                    subtitle_cues, alignment_source = colabone_drama_align_shots(
+                        task,
+                        ffmpeg,
+                        spec,
+                        [take.output for take in takes],
+                        cache_dir=align_cache,
+                        models_dir=models_dir,
+                        work=work,
+                        hf_token=req.hf_token,
+                    )
+                    if not align_cache.is_symlink():
+                        _trim_cache(align_cache, 128 * 1024**2, suffix=".json")
+            task.check()
+
             task.update(progress=0.95, message="正在合成短剧与现场声音", monotonic_progress=True)
             task.note("正在合成短剧与现场声音")
             # Only internally generated hex basenames enter the concat file.
@@ -840,7 +905,7 @@ class ColabOneShortDramaRunner:
                     score = colabone_drama_score(task, self.comfy, ffmpeg, spec, music_cache, work,
                                                  hf_token=req.hf_token)
                     task.check()
-                    task.update(progress=0.99, message="正在混音 · 对白自动压低配乐", monotonic_progress=True)
+                    task.update(progress=0.98, message="正在混音 · 对白自动压低配乐", monotonic_progress=True)
                     master = work / "scored.mp4"
                     colabone_drama_mix(task, ffmpeg, result, score, master, spec, work)
                     task.check()
@@ -853,26 +918,182 @@ class ColabOneShortDramaRunner:
                     if not music_cache.is_symlink():
                         _trim_cache(music_cache, 512 * 1024**2, suffix=".wav")
             task.check()
+
             quality = "1080P" if spec.delivery else ("480P" if spec.quality == "draft" else "768P")
             title = "".join(ch for ch in spec.title if ch.isalnum() or ch in " _-")[:48] or "短剧"
             audio_tag = "_配乐版" if scoring else ("_原声版" if remix else "")
-            record = self.comfy.store.save_output_file(
-                src_path=result, workflow_id=wf["id"], workflow_name=wf["name"],
-                filename=f"{title}_{quality}{audio_tag}.mp4", elapsed=time.monotonic() - start, task_id=task.id,
-                run_config={"pipeline": "short_drama", "project_id": spec.project_id,
-                            "quality": spec.quality, "aspect_ratio": spec.aspect_ratio, "shots": count,
-                            **({"score_mode": spec.score.mode, "reuse_draft_audio": spec.reuse_draft_audio,
-                                "remix_only": remix,
-                                "params": {"score_mode": spec.score.mode, "reuse_draft_audio": spec.reuse_draft_audio}
-                                } if spec.score else {}),
-                            **({"delivery": spec.delivery, "resolution": quality} if spec.delivery else {})},
-            )
+            base_run_config: dict[str, Any] = {
+                "pipeline": "short_drama",
+                "project_id": spec.project_id,
+                "quality": spec.quality,
+                "aspect_ratio": spec.aspect_ratio,
+                "shots": count,
+            }
+            params_meta: dict[str, Any] = {}
+            if spec.score:
+                base_run_config["score_mode"] = spec.score.mode
+                base_run_config["reuse_draft_audio"] = spec.reuse_draft_audio
+                base_run_config["remix_only"] = remix
+                params_meta["score_mode"] = spec.score.mode
+                params_meta["reuse_draft_audio"] = spec.reuse_draft_audio
+            if spec.delivery:
+                base_run_config["delivery"] = spec.delivery
+                base_run_config["resolution"] = quality
+                params_meta["delivery"] = spec.delivery
+                params_meta["resolution"] = quality
+
+            records: list[dict] = []
+            if subtitles_enabled and spec.subtitles is not None:
+                sub_cfg = spec.subtitles
+                sub_style = sub_cfg.style
+                will_burn = bool(
+                    subtitle_cues
+                    and (
+                        (spec.quality == "draft" and sub_cfg.burn_in_draft)
+                        or (spec.quality == "final" and sub_cfg.burn_in_final)
+                    )
+                )
+                base_run_config["subtitle_mode"] = "auto"
+                base_run_config["subtitle_preset"] = sub_style.preset
+                params_meta["subtitle_mode"] = "auto"
+                params_meta["subtitle_preset"] = sub_style.preset
+                params_meta["subtitle_alignment"] = alignment_source
+                params_meta["repackage_only"] = bool(sub_cfg.repackage_only)
+
+                out_w, out_h = _delivery_dimensions(spec)
+                srt_path = work / "subtitles.srt"
+                ass_path = work / "subtitles.ass"
+                fonts_dir: Path | None = None
+                if will_burn:
+                    task.update(progress=0.99, message="正在烧录短剧硬字幕", monotonic_progress=True)
+                    fonts_cache = cache.parent / "short-drama-fonts"
+                    font_family, fonts_dir = colabone_stage_subtitle_font(
+                        task, sub_style, fonts_cache, work, custom_font_path=custom_font_path
+                    )
+                elif sub_style.font_id == "custom" and custom_font_path is not None:
+                    extracted = colabone_extract_font_family_name(custom_font_path.read_bytes())
+                    font_family = sanitize_colabone_font_family(extracted or sub_style.custom_font_name)
+                else:
+                    font_family = COLABONE_SUBTITLE_FONTS.get(
+                        sub_style.font_id, COLABONE_SUBTITLE_FONTS["noto_sans_cjk"]
+                    )["family"]
+
+                srt_text = colabone_build_drama_srt(subtitle_cues)
+                ass_text = colabone_build_drama_ass(
+                    subtitle_cues,
+                    sub_style,
+                    width=out_w,
+                    height=out_h,
+                    font_family=font_family,
+                    alignment_source=alignment_source,
+                    project_id=spec.project_id,
+                )
+                if srt_text:
+                    srt_path.write_text(srt_text, encoding="utf-8")
+                ass_path.write_text(ass_text, encoding="utf-8")
+
+                burned_mp4: Path | None = None
+                if will_burn and fonts_dir is not None:
+                    burned_mp4 = work / "subtitled.mp4"
+                    colabone_burn_drama_subtitles(
+                        task,
+                        ffmpeg,
+                        result,
+                        ass_path,
+                        fonts_dir,
+                        burned_mp4,
+                        crf=19 if spec.quality == "draft" else 16,
+                    )
+                    task.check()
+
+                elapsed_total = time.monotonic() - start
+                if burned_mp4 is not None and burned_mp4.is_file():
+                    sub_rc = {
+                        **base_run_config,
+                        "artifact_role": "subtitled_master",
+                        "params": {**params_meta, "artifact_role": "subtitled_master", "subtitle_burned_in": True},
+                    }
+                    records.append(
+                        self.comfy.store.save_output_file(
+                            src_path=burned_mp4, workflow_id=wf["id"], workflow_name=wf["name"],
+                            filename=f"{title}_{quality}{audio_tag}_字幕版.mp4",
+                            elapsed=elapsed_total, task_id=task.id, run_config=sub_rc,
+                        )
+                    )
+                    if sub_cfg.export_clean_master:
+                        clean_rc = {
+                            **base_run_config,
+                            "artifact_role": "clean_master",
+                            "params": {**params_meta, "artifact_role": "clean_master", "subtitle_burned_in": False},
+                        }
+                        records.append(
+                            self.comfy.store.save_output_file(
+                                src_path=result, workflow_id=wf["id"], workflow_name=wf["name"],
+                                filename=f"{title}_{quality}{audio_tag}_净版.mp4",
+                                elapsed=elapsed_total, task_id=task.id, run_config=clean_rc,
+                            )
+                        )
+                else:
+                    clean_rc = {
+                        **base_run_config,
+                        "artifact_role": "clean_master",
+                        "params": {**params_meta, "artifact_role": "clean_master", "subtitle_burned_in": False},
+                    }
+                    records.append(
+                        self.comfy.store.save_output_file(
+                            src_path=result, workflow_id=wf["id"], workflow_name=wf["name"],
+                            filename=f"{title}_{quality}{audio_tag}.mp4",
+                            elapsed=elapsed_total, task_id=task.id, run_config=clean_rc,
+                        )
+                    )
+
+                if subtitle_cues and srt_path.is_file():
+                    srt_rc = {
+                        **base_run_config,
+                        "artifact_role": "subtitle_srt",
+                        "params": {**params_meta, "artifact_role": "subtitle_srt"},
+                    }
+                    records.append(
+                        self.comfy.store.save_output_file(
+                            src_path=srt_path, workflow_id=wf["id"], workflow_name=wf["name"],
+                            filename=f"{title}_{quality}{audio_tag}.srt",
+                            elapsed=elapsed_total, task_id=task.id, run_config=srt_rc,
+                        )
+                    )
+                if subtitle_cues and ass_path.is_file():
+                    ass_rc = {
+                        **base_run_config,
+                        "artifact_role": "subtitle_ass",
+                        "params": {**params_meta, "artifact_role": "subtitle_ass"},
+                    }
+                    records.append(
+                        self.comfy.store.save_output_file(
+                            src_path=ass_path, workflow_id=wf["id"], workflow_name=wf["name"],
+                            filename=f"{title}_{quality}{audio_tag}.ass",
+                            elapsed=elapsed_total, task_id=task.id, run_config=ass_rc,
+                        )
+                    )
+            else:
+                if params_meta:
+                    base_run_config["params"] = params_meta
+                records.append(
+                    self.comfy.store.save_output_file(
+                        src_path=result, workflow_id=wf["id"], workflow_name=wf["name"],
+                        filename=f"{title}_{quality}{audio_tag}.mp4", elapsed=time.monotonic() - start, task_id=task.id,
+                        run_config=base_run_config,
+                    )
+                )
+
             with task.lock:
-                task.outputs.append(record)
+                task.outputs.extend(records)
             _trim_cache(cache)
             message = f"{quality} 短剧制作完成 · 共 {count} 镜"
             if scoring:
                 message += " · 已配乐与混音"
+            if subtitles_enabled and subtitle_cues:
+                message += " · 已烧录字幕并附带净版与字幕轨" if any(
+                    (r.get("run_config") or {}).get("artifact_role") == "subtitled_master" for r in records
+                ) else " · 已生成字幕轨"
             task.update(message=message)
             task.note(message)
-            return [record]
+            return records

@@ -41,6 +41,9 @@ function animeMimeToExt(mime: string, fallback: string): string {
   if (m.includes("ogg")) return "ogg";
   if (m.includes("mp4") || m.includes("m4a")) return "m4a";
   if (m.includes("wav")) return "wav";
+  if (m.includes("otf") || m.includes("opentype")) return "otf";
+  if (m.includes("ttf") || m.includes("truetype") || m.includes("sfnt"))
+    return "ttf";
   return fallback;
 }
 
@@ -272,6 +275,25 @@ export async function colabOneUploadAnimeEpisodeMedia(
         }
       }
     }
+  }
+
+  if (cloned.subtitles && typeof cloned.subtitles === "object") {
+    const subObj = { ...(cloned.subtitles as Record<string, unknown>) };
+    if (subObj.style && typeof subObj.style === "object") {
+      const styleObj = { ...(subObj.style as Record<string, unknown>) };
+      if (
+        typeof styleObj.custom_font === "string" &&
+        styleObj.custom_font.trim().startsWith("data:")
+      ) {
+        styleObj.custom_font = await offloadIfDataUrl(
+          styleObj.custom_font,
+          `${prefix}_subtitle_font`,
+          "ttf",
+        );
+      }
+      subObj.style = styleObj;
+    }
+    cloned.subtitles = subObj;
   }
 
   return { cleanPayload: cloned, extraInputs };

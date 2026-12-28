@@ -1689,6 +1689,7 @@ export const zhTWMessages: ColabOneMessages = {
   "comfy.deleteOutputAria": "刪除作品",
   "comfy.kindVideo": "影片",
   "comfy.kindAudio": "音訊",
+  "comfy.kindSubtitle": "字幕",
   "comfy.kindImage": "圖片",
   "comfy.canvasSectionAria": "ComfyUI 原生畫布",
   "comfy.canvasHeading": "原生節點畫布安全存取",

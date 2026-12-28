@@ -32,7 +32,9 @@ import requests
 from common.comfyui import (
     ALLOWED_INPUT_EXTENSIONS,
     ALLOWED_OUTPUT_MIME,
+    FONT_INPUT_EXTENSIONS,
     MAX_AUDIO_INPUT_BYTES,
+    MAX_FONT_INPUT_BYTES,
     MAX_IMAGE_INPUT_BYTES,
     MAX_OUTPUT_BYTES,
     ComfyCatalog,
@@ -44,6 +46,7 @@ from common.comfyui import (
     WorkflowTemplate,
     apply_workflow_overrides,
     format_colabone_duration_zh,
+    is_valid_colabone_font_bytes,
 )
 from common.files import (
     COLABONE_SENSITIVE_SUBPROCESS_ENV_KEYS,
@@ -55,7 +58,7 @@ from server.comfy_proxy import ColabOneComfyCanvasGateway
 MAX_TOTAL_INPUT_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_IMAGE_PIXELS = 16_777_216  # 16M pixels (4096 x 4096)
 IMAGE_INPUT_EXTENSIONS = frozenset({"png", "jpg", "jpeg", "webp"})
-AUDIO_INPUT_EXTENSIONS = frozenset(ALLOWED_INPUT_EXTENSIONS - IMAGE_INPUT_EXTENSIONS)
+AUDIO_INPUT_EXTENSIONS = frozenset(ALLOWED_INPUT_EXTENSIONS - IMAGE_INPUT_EXTENSIONS - FONT_INPUT_EXTENSIONS)
 TORCH_SKIP_PACKAGES = frozenset({"torch", "torchvision", "torchaudio", "xformers"})
 COMFY_MODEL_SUBDIRS = (
     "checkpoints",
@@ -396,11 +399,23 @@ class ColabOneComfyWorkflowStore:
         if not ext or ext not in ALLOWED_INPUT_EXTENSIONS:
             raise ValueError(f"不支持的输入文件格式：{ext or '未知'}")
         is_image = ext in IMAGE_INPUT_EXTENSIONS
-        max_bytes = MAX_IMAGE_INPUT_BYTES if is_image else MAX_AUDIO_INPUT_BYTES
+        is_font = ext in FONT_INPUT_EXTENSIONS
+        max_bytes = (
+            MAX_IMAGE_INPUT_BYTES
+            if is_image
+            else MAX_FONT_INPUT_BYTES
+            if is_font
+            else MAX_AUDIO_INPUT_BYTES
+        )
         raw = _decode_input_b64(encoded_b64, max_bytes)
         if is_image:
             data = _normalize_image_bytes(raw)
             stored_ext = "png"
+        elif is_font:
+            if not is_valid_colabone_font_bytes(raw, ext):
+                raise ValueError("字体文件格式无效，仅支持标准 TTF 或 OTF 字体")
+            data = raw
+            stored_ext = ext
         else:
             data = raw
             stored_ext = ext

@@ -1714,6 +1714,7 @@ export const koKRMessages: ColabOneMessages = {
   "comfy.deleteOutputAria": "결과물 삭제",
   "comfy.kindVideo": "비디오",
   "comfy.kindAudio": "오디오",
+  "comfy.kindSubtitle": "자막",
   "comfy.kindImage": "이미지",
   "comfy.canvasSectionAria": "ComfyUI 네이티브 캔버스",
   "comfy.canvasHeading": "네이티브 노드 캔버스 보안 접속",

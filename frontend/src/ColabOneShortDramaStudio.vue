@@ -63,6 +63,20 @@ import {
 } from "./colabOneDramaStorage";
 import { colabOneDramaMusic } from "./colabOneDramaMusic";
 import ColabOneDramaScore from "./ColabOneDramaScore.vue";
+import ColabOneDramaSubtitles from "./ColabOneDramaSubtitles.vue";
+import ColabOneDramaSubtitleOverlay from "./ColabOneDramaSubtitleOverlay.vue";
+import {
+  colabOneDramaDefaultCardStyle,
+  colabOneDramaDefaultSubtitles,
+  colabOneDramaResolveCssFont,
+  colabOneDramaSubtitlePlanSignature,
+  colabOneDramaSubtitlesPayload,
+  colabOneEstimateDramaCues,
+  colabOneParseDramaASSTimeline,
+  colabOneRegisterCustomFontFace,
+  type ColabOneDramaCardStyle,
+  type ColabOneDramaSubtitleConfig,
+} from "./colabOneDramaSubtitles";
 import {
   colabOneDramaMixLabel,
   colabOneDramaMixMatches,
@@ -142,7 +156,11 @@ import {
   type ColabOneDramaKind,
   type ColabOneDramaVersion,
 } from "./colabOneShortDrama";
-import type { ColabOneSnapshot, ColabOneAIProvidersState } from "./types";
+import type {
+  ColabOneSnapshot,
+  ColabOneAIProvidersState,
+  WorkflowOutput,
+} from "./types";
 import {
   colabOneCheckDramaPhotos,
   colabOneImportDramaInbox,
@@ -1999,14 +2017,53 @@ const labels = {
   trial: "单镜试演",
   audition: "角色试镜",
 };
-const outputs = computed(
+const allWorkflowOutputs = computed(
   () =>
     props.state.comfy_outputs?.filter(
-      (o) => o.workflow_id === props.workflowId && o.kind === "video",
+      (o) => o.workflow_id === props.workflowId,
     ) || [],
 );
-const outputOf = (v: ColabOneDramaVersion) =>
-  outputs.value.find((o) => o.task_id === v.task || o.id === v.output);
+const outputs = computed(() =>
+  allWorkflowOutputs.value.filter((o) => o.kind === "video"),
+);
+function artifactRoleOf(o: WorkflowOutput) {
+  const rc = o.run_config;
+  const params = rc?.params as Record<string, unknown> | undefined;
+  const role = String(rc?.artifact_role ?? params?.artifact_role ?? "").trim();
+  if (role) return role;
+  const ext = String(o.extension || "").toLowerCase();
+  if (ext === "srt") return "subtitle_srt";
+  if (ext === "ass") return "subtitle_ass";
+  const fname = String(o.filename || "");
+  if (fname.includes("_字幕版.")) return "subtitled_master";
+  if (fname.includes("_净版.")) return "clean_master";
+  return "";
+}
+function artifactsOf(v: ColabOneDramaVersion | undefined) {
+  if (!v) return { primary: undefined, subtitled: undefined, clean: undefined, srt: undefined, ass: undefined };
+  const matching = allWorkflowOutputs.value.filter(
+    (o) =>
+      (Boolean(v.task) && o.task_id === v.task) ||
+      (Boolean(v.output) && o.id === v.output) ||
+      (Boolean(v.cleanOutput) && o.id === v.cleanOutput) ||
+      (Boolean(v.srtOutput) && o.id === v.srtOutput) ||
+      (Boolean(v.assOutput) && o.id === v.assOutput),
+  );
+  const videos = matching.filter((o) => o.kind === "video");
+  const subtitled = videos.find((o) => artifactRoleOf(o) === "subtitled_master");
+  const clean =
+    videos.find((o) => artifactRoleOf(o) === "clean_master") ||
+    (!subtitled ? videos[0] : undefined);
+  const primary = subtitled || clean || videos[0];
+  const srt = matching.find(
+    (o) => o.kind === "subtitle" && (artifactRoleOf(o) === "subtitle_srt" || o.extension === "srt"),
+  );
+  const ass = matching.find(
+    (o) => o.kind === "subtitle" && (artifactRoleOf(o) === "subtitle_ass" || o.extension === "ass"),
+  );
+  return { primary, subtitled, clean, srt, ass };
+}
+const outputOf = (v: ColabOneDramaVersion) => artifactsOf(v).primary;
 const taskOf = (v: ColabOneDramaVersion) =>
   props.state.runtime.tasks?.find((t) => t.id === v.task);
 const activeVersions = computed(() =>
@@ -2083,15 +2140,20 @@ function selectDelivery(value: ColabOneDramaDelivery) {
 const result = computed(() => version.value && outputOf(version.value));
 const task = computed(() => version.value && taskOf(version.value));
 const working = computed(() => !!version.value && inProgress(version.value));
-const remixSource = computed(() =>
-  version.value?.remixedFrom
-    ? activeVersions.value.find(
-        (v) => v.task === version.value?.remixedFrom && outputOf(v),
-      )
-    : undefined,
-);
+const remixSource = computed(() => {
+  const srcTask = version.value?.remixedFrom || version.value?.repackagedFrom;
+  return srcTask
+    ? activeVersions.value.find((v) => v.task === srcTask && outputOf(v))
+    : undefined;
+});
 const cutStatus = computed(() => {
   const state = task.value?.state;
+  if (version.value?.repackagedFrom) {
+    if (working.value) return "正在重压硬字幕";
+    if (state === "failed") return "重压硬字幕失败，保留原版";
+    if (state === "cancelled") return "重压硬字幕已取消";
+    return "正在同步字幕版";
+  }
   if (version.value?.remixedFrom) {
     if (working.value) return "正在混音";
     if (state === "failed") return "混音失败，保留原版";
@@ -2151,8 +2213,234 @@ const previousTake = computed(() =>
 const showingOldTake = computed(
   () => comparingTake.value && !!previousTake.value,
 );
-const displayedOutput = computed(() =>
-  showingOldTake.value ? outputOf(previousTake.value!) : result.value,
+const versionArtifacts = computed(() => artifactsOf(version.value));
+const subtitlePreviewMode = ref<"live" | "burned">("live");
+const subtitleHydrateNonce = ref(0);
+const showSafeZone = ref(false);
+const subtitlePlayheadMs = ref(0);
+function setSubtitlePreviewMode(mode: "live" | "burned") {
+  if (subtitlePreviewMode.value === mode) return;
+  const player = video.value;
+  const arts = versionArtifacts.value;
+  const willSwapSource = Boolean(
+    player &&
+      reviewing.value &&
+      !singleReview.value &&
+      arts.clean &&
+      arts.subtitled &&
+      arts.clean.id !== arts.subtitled.id,
+  );
+  if (willSwapSource && player) {
+    compareAt = {
+      task: currentTask.value,
+      seconds: player.currentTime,
+      playing: !player.paused,
+    };
+  }
+  subtitlePreviewMode.value = mode;
+}
+const cardMonitorStyle = computed(() => {
+  const cs = p.value.cardStyle ?? colabOneDramaDefaultCardStyle();
+  const st = activeSubtitlesConfig.value.style;
+  const follow = cs.followSubtitle;
+  const color = follow ? st.primaryColor : cs.textColor;
+  const outlineColor = follow ? st.outlineColor : cs.outlineColor;
+  const outlineW = follow ? st.outlineWidth : cs.outlineWidth;
+  const fontFamily = follow
+    ? colabOneDramaResolveCssFont(st)
+    : colabOneDramaResolveCssFont({
+        fontId: cs.fontId,
+        customFontName: cs.customFontName,
+      });
+  return {
+    backgroundColor: cs.bgColor,
+    color,
+    fontFamily,
+    alignItems: cs.align === "lower" ? "end" : "center",
+    paddingBottom: cs.align === "lower" ? "14%" : undefined,
+    textShadow:
+      outlineW > 0
+        ? `0 0 ${Math.max(1, outlineW)}px ${outlineColor}, 1px 1px 0 ${outlineColor}, -1px -1px 0 ${outlineColor}`
+        : undefined,
+  };
+});
+const activeSubtitlesConfig = computed<ColabOneDramaSubtitleConfig>(
+  () => p.value.subtitles ?? colabOneDramaDefaultSubtitles(p.value.format),
+);
+const subtitlesEnabled = computed(() => activeSubtitlesConfig.value.mode !== "off");
+const currentCueSignature = computed(() =>
+  colabOneDramaSubtitlePlanSignature(p.value),
+);
+const activeSubtitleCues = computed(() => {
+  const cfg = activeSubtitlesConfig.value;
+  const sigMatch =
+    !cfg.cuesSignature || cfg.cuesSignature === currentCueSignature.value;
+  if (sigMatch && cfg.cues && cfg.cues.length) return cfg.cues;
+  return colabOneEstimateDramaCues(p.value, cfg.style.maxCharsPerLine);
+});
+const activeAlignmentSource = computed(() => {
+  const cfg = activeSubtitlesConfig.value;
+  if (cfg.cuesSignature && cfg.cuesSignature !== currentCueSignature.value) {
+    return "estimated";
+  }
+  return cfg.alignmentSource || "estimated";
+});
+const showLiveSubtitleOverlay = computed(
+  () =>
+    reviewing.value &&
+    !singleReview.value &&
+    !showingOldTake.value &&
+    subtitlesEnabled.value &&
+    (subtitlePreviewMode.value === "live" || !versionArtifacts.value.subtitled),
+);
+const displayedOutput = computed(() => {
+  if (showingOldTake.value) return outputOf(previousTake.value!);
+  const arts = versionArtifacts.value;
+  if (
+    subtitlesEnabled.value &&
+    subtitlePreviewMode.value === "live" &&
+    !singleReview.value &&
+    arts.clean
+  ) {
+    return arts.clean;
+  }
+  return arts.subtitled || arts.primary || result.value;
+});
+watch(
+  [() => version.value?.task, () => versionArtifacts.value.subtitled?.id],
+  ([taskId, subId]) => {
+    const cfg = activeSubtitlesConfig.value;
+    const vPlan = version.value?.plan;
+    const vSub = vPlan?.subtitles ?? colabOneDramaDefaultSubtitles(p.value.format);
+    const styleMatches = JSON.stringify(cfg.style) === JSON.stringify(vSub.style);
+    const cuesMatch =
+      !cfg.cuesEdited ||
+      JSON.stringify(cfg.cues ?? []) === JSON.stringify(vSub.cues ?? []);
+    const hasCards = p.value.shots.some((sh) => sh.kind === "card");
+    const cardMatches =
+      !hasCards ||
+      JSON.stringify(p.value.cardStyle ?? colabOneDramaDefaultCardStyle()) ===
+        JSON.stringify(vPlan?.cardStyle ?? colabOneDramaDefaultCardStyle());
+    const isSyncedBurn =
+      Boolean(subId) && styleMatches && cuesMatch && cardMatches;
+    setSubtitlePreviewMode(isSyncedBurn ? "burned" : "live");
+    if (isSyncedBurn && version.value?.repackagedFrom && p.value.subtitles) {
+      p.value.subtitles = {
+        ...p.value.subtitles,
+        syncedTaskId: taskId,
+      };
+    }
+  },
+);
+watch(
+  [
+    () => p.value.subtitles?.style.customFontKey,
+    () => p.value.subtitles?.style.customFontName,
+    () => {
+      const k = p.value.subtitles?.style.customFontKey;
+      return k ? photos[k] : undefined;
+    },
+    () => p.value.cardStyle?.customFontKey,
+    () => p.value.cardStyle?.customFontName,
+    () => {
+      const k = p.value.cardStyle?.customFontKey;
+      return k ? photos[k] : undefined;
+    },
+  ],
+  ([subKey, subName, subUrl, cardKey, cardName, cardUrl]) => {
+    if (subKey && subName && subUrl) {
+      void colabOneRegisterCustomFontFace(subName, subUrl);
+    }
+    if (cardKey && cardName && cardUrl) {
+      void colabOneRegisterCustomFontFace(cardName, cardUrl);
+    }
+  },
+  { immediate: true },
+);
+const hydratedAssIds = new Set<string>();
+async function fetchOutputText(assetId: string, signal: AbortSignal): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  let offset = 0;
+  for (let guard = 0; guard < 16; guard += 1) {
+    signal.throwIfAborted();
+    const res = await colabOneCommand<{
+      data_b64?: string;
+      done?: boolean;
+      next_offset?: number;
+    }>("comfyui.output.asset", { id: assetId, offset });
+    if (res.data_b64) {
+      const raw = atob(res.data_b64);
+      const buf = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i += 1) buf[i] = raw.charCodeAt(i);
+      chunks.push(buf);
+    }
+    if (res.done || !res.data_b64 || typeof res.next_offset !== "number" || res.next_offset <= offset) {
+      break;
+    }
+    offset = res.next_offset;
+  }
+  const total = chunks.reduce((n, b) => n + b.length, 0);
+  const merged = new Uint8Array(total);
+  let pos = 0;
+  for (const ch of chunks) {
+    merged.set(ch, pos);
+    pos += ch.length;
+  }
+  return new TextDecoder("utf-8").decode(merged);
+}
+watch(
+  [
+    () => version.value?.task,
+    () => versionArtifacts.value.ass?.id,
+    reviewing,
+    subtitleHydrateNonce,
+  ],
+  async ([taskId, assId, isReviewing], _, cleanup) => {
+    if (!isReviewing || !taskId || !assId) return;
+    const cfg = p.value.subtitles;
+    const hasValidManualCues = Boolean(
+      cfg?.cuesEdited &&
+        cfg.cues?.length &&
+        (!cfg.cuesSignature || cfg.cuesSignature === currentCueSignature.value),
+    );
+    if (hasValidManualCues) return;
+    if (
+      hydratedAssIds.has(assId) &&
+      cfg?.syncedTaskId === taskId &&
+      cfg.cues?.length &&
+      (!cfg.cuesSignature || cfg.cuesSignature === currentCueSignature.value)
+    ) {
+      return;
+    }
+    const abort = new AbortController();
+    cleanup(() => abort.abort());
+    try {
+      const text = await fetchOutputText(assId, abort.signal);
+      if (abort.signal.aborted || disposed) return;
+      const parsed = colabOneParseDramaASSTimeline(text);
+      if (!parsed || !parsed.cues.length) return;
+      hydratedAssIds.add(assId);
+      const base = p.value.subtitles ?? colabOneDramaDefaultSubtitles(p.value.format);
+      const baseHasValidManualCues = Boolean(
+        base.cuesEdited &&
+          base.cues?.length &&
+          (!base.cuesSignature ||
+            base.cuesSignature === currentCueSignature.value),
+      );
+      if (baseHasValidManualCues) return;
+      p.value.subtitles = {
+        ...base,
+        cues: parsed.cues,
+        cuesEdited: false,
+        cuesSignature: currentCueSignature.value,
+        alignmentSource: parsed.alignmentSource,
+        syncedTaskId: taskId,
+      };
+    } catch {
+      /* Graceful fallback to local script estimate if offline or unfetchable. */
+    }
+  },
+  { immediate: true },
 );
 watch([reviewing, currentTask, () => p.value.id], leaveTakeReview);
 function compareTake() {
@@ -2185,14 +2473,16 @@ function toggleLoop() {
   loopIndex.value = p.value.index;
   replayShot();
 }
-// Browser timeupdate can be a quarter second late, which is visible on action cuts.
+// Browser timeupdate can be a quarter second late, which is visible on action cuts and karaoke cues.
 watch(
-  [video, loopIndex, showingOldTake],
-  ([player, index, old], _, cleanup) => {
-    if (!player || (index === undefined && !old)) return;
+  [video, loopIndex, showingOldTake, showLiveSubtitleOverlay],
+  ([player, index, old, liveSub], _, cleanup) => {
+    if (!player || (index === undefined && !old && !liveSub)) return;
     let frameId = 0;
     function tick() {
-      if (!player || player.paused) return;
+      if (!player) return;
+      subtitlePlayheadMs.value = Math.round(player.currentTime * 1000);
+      if (player.paused) return;
       timeUpdate();
       frameId = requestAnimationFrame(tick);
     }
@@ -2201,10 +2491,12 @@ watch(
       tick();
     };
     player.addEventListener("play", start);
+    player.addEventListener("seeked", tick);
     start();
     cleanup(() => {
       cancelAnimationFrame(frameId);
       player.removeEventListener("play", start);
+      player.removeEventListener("seeked", tick);
     });
   },
 );
@@ -2215,13 +2507,17 @@ const alternate = computed(() => {
   return candidate && outputOf(candidate) ? candidate : undefined;
 });
 watch(
-  [outputs, () => p.value.versions, ready, home],
+  [allWorkflowOutputs, () => p.value.versions, ready, home],
   () => {
     if (home.value) return;
     colabOneRestoreDramaLinks(p.value, outputs.value);
     for (const v of p.value.versions) {
-      const out = outputOf(v);
+      const arts = artifactsOf(v);
+      const out = arts.primary;
       if (out && v.output !== out.id) v.output = out.id;
+      if (arts.clean && v.cleanOutput !== arts.clean.id) v.cleanOutput = arts.clean.id;
+      if (arts.srt && v.srtOutput !== arts.srt.id) v.srtOutput = arts.srt.id;
+      if (arts.ass && v.assOutput !== arts.ass.id) v.assOutput = arts.ass.id;
       const info = out?.run_config;
       const mode = info?.score_mode ?? info?.params?.score_mode;
       if (!v.scoreMode && (mode === "auto" || mode === "off"))
@@ -2229,6 +2525,9 @@ watch(
       const guided = info?.reuse_draft_audio ?? info?.params?.reuse_draft_audio;
       if (v.reuseDraftAudio === undefined && typeof guided === "boolean")
         v.reuseDraftAudio = guided;
+      const sm = info?.subtitle_mode ?? info?.params?.subtitle_mode;
+      if (!v.subtitleMode && (sm === "auto" || sm === "off"))
+        v.subtitleMode = sm;
     }
   },
   { deep: true },
@@ -2310,6 +2609,7 @@ function timeUpdate(event?: Event) {
   )
     return;
   const i = p.value.index;
+  subtitlePlayheadMs.value = Math.round(player.currentTime * 1000);
   if (inspectFrames.value) playhead.value = player.currentTime;
   if (loopIndex.value === i || showingOldTake.value) {
     const start = lengthOf(p.value.shots.slice(0, i));
@@ -2369,6 +2669,131 @@ const supportsScore = computed(
   () =>
     !!props.state.runtime.capabilities?.includes("comfyui_short_drama_score"),
 );
+const supportsSubtitles = computed(
+  () =>
+    !!props.state.runtime.capabilities?.includes(
+      "comfyui_short_drama_subtitles",
+    ),
+);
+const subtitlesOutdated = computed(
+  () => props.state.runtime.state === "ready" && !supportsSubtitles.value,
+);
+const canRepackageSubtitles = computed(() => {
+  const v = version.value;
+  return Boolean(
+    canShoot.value &&
+      supportsSubtitles.value &&
+      v &&
+      (v.pass === "draft" || v.pass === "final") &&
+      result.value &&
+      matched(v) &&
+      v.delivery !== "h3_1080" &&
+      !pendingCut.value,
+  );
+});
+function onUpdateSubtitles(next: ColabOneDramaSubtitleConfig) {
+  p.value.subtitles = {
+    ...next,
+    syncedTaskId: undefined,
+    ...(next.cuesEdited ? { cuesSignature: currentCueSignature.value } : {}),
+  };
+  if (next.mode === "auto") setSubtitlePreviewMode("live");
+}
+function onUpdateCardStyle(next: ColabOneDramaCardStyle) {
+  p.value.cardStyle = next;
+}
+function onUploadSubtitleFont(payload: {
+  id: string;
+  url: string;
+  family: string;
+  target: "subtitle" | "card";
+}) {
+  photos[payload.id] = payload.url;
+  if (payload.target === "subtitle") {
+    const base =
+      p.value.subtitles ?? colabOneDramaDefaultSubtitles(p.value.format);
+    p.value.subtitles = {
+      ...base,
+      mode: "auto",
+      syncedTaskId: undefined,
+      style: {
+        ...base.style,
+        preset: "custom",
+        fontId: "custom",
+        customFontKey: payload.id,
+        customFontName: payload.family,
+      },
+    };
+    setSubtitlePreviewMode("live");
+  } else {
+    const base = p.value.cardStyle ?? colabOneDramaDefaultCardStyle();
+    p.value.cardStyle = {
+      ...base,
+      followSubtitle: false,
+      fontId: "custom",
+      customFontKey: payload.id,
+      customFontName: payload.family,
+    };
+  }
+  toast("已载入自定义字体「" + payload.family + "」");
+}
+function seekToMs(ms: number) {
+  const sec = Math.max(0, ms / 1000);
+  subtitlePlayheadMs.value = Math.round(ms);
+  if (video.value && reviewing.value) {
+    video.value.currentTime = Math.min(sec, video.value.duration || sec);
+    timeUpdate();
+  } else {
+    previewTime.value = Math.min(sec, previewDuration.value);
+  }
+}
+async function downloadSubtitleArtifact(
+  role: "subtitled" | "clean" | "srt" | "ass",
+) {
+  const arts = versionArtifacts.value;
+  const target =
+    role === "subtitled"
+      ? arts.subtitled
+      : role === "clean"
+        ? arts.clean
+        : role === "srt"
+          ? arts.srt
+          : arts.ass;
+  if (!target) return;
+  try {
+    await colabOneExportWorkflowOutput(target.id);
+  } catch (e) {
+    fail(e);
+  }
+}
+function resetSubtitleCues() {
+  const base =
+    p.value.subtitles ?? colabOneDramaDefaultSubtitles(p.value.format);
+  const assId = versionArtifacts.value.ass?.id;
+  if (assId) hydratedAssIds.delete(assId);
+  checkpoint();
+  p.value.subtitles = {
+    ...base,
+    cues: undefined,
+    cuesEdited: false,
+    cuesSignature: undefined,
+    alignmentSource: undefined,
+    syncedTaskId: undefined,
+  };
+  subtitleHydrateNonce.value += 1;
+}
+function repackageSubtitles() {
+  const v = version.value;
+  if (!v || !canRepackageSubtitles.value) return;
+  return shoot(
+    v.pass,
+    false,
+    undefined,
+    v.pass === "final" ? (v.delivery ?? "final") : undefined,
+    v,
+    true,
+  );
+}
 const scoreOutdated = computed(
   () => props.state.runtime.state === "ready" && !supportsScore.value,
 );
@@ -2459,11 +2884,12 @@ async function shoot(
   },
   requested?: ColabOneDramaDelivery,
   remix?: ColabOneDramaVersion,
+  repackageOnly = false,
 ) {
   if (busy.value && !execution) return;
   if (
     remix &&
-    (!supportsScore.value ||
+    ((repackageOnly ? !supportsSubtitles.value : !supportsScore.value) ||
       (pass !== "draft" && pass !== "final") ||
       remix.pass !== pass ||
       remix.delivery === "h3_1080" ||
@@ -2474,7 +2900,11 @@ async function shoot(
       retake ||
       execution?.replacements)
   )
-    return fail("只能对当前分镜的原画或超分版本单独混音。");
+    return fail(
+      repackageOnly
+        ? "只能对当前分镜的原画或超分版本单独重压字幕。"
+        : "只能对当前分镜的原画或超分版本单独混音。",
+    );
   if (!remix && !execution && pass === "draft" && !retake && revisedDraft.value)
     retake = "marked";
   if (retake) {
@@ -2526,7 +2956,12 @@ async function shoot(
       throw new Error(
         "官方再生成不支持独立运动参考，请选用 Colab 正式版或超分。",
       );
-    const score = colabOneDramaScore(plan, pass, musicSupported, !!remix);
+    const score = colabOneDramaScore(
+      plan,
+      pass,
+      musicSupported,
+      !!remix && !repackageOnly,
+    );
     const retakes =
       execution?.replacements?.indices ??
       (retake
@@ -2535,12 +2970,53 @@ async function shoot(
             retake === "marked" ? "marked" : target.index,
           )
         : []);
+    const subFontKey = plan.subtitles?.style.customFontKey;
+    const subFontName = plan.subtitles?.style.customFontName;
+    if (subFontKey && subFontName && photos[subFontKey]) {
+      await colabOneRegisterCustomFontFace(subFontName, photos[subFontKey]);
+    }
+    const cardFontKey = plan.cardStyle?.customFontKey;
+    const cardFontName = plan.cardStyle?.customFontName;
+    if (cardFontKey && cardFontName && photos[cardFontKey]) {
+      await colabOneRegisterCustomFontFace(cardFontName, photos[cardFontKey]);
+    }
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      await document.fonts.ready.catch(() => {});
+    }
     const payload = colabOneDramaPayload(
       plan,
       pass === "final" ? "final" : "draft",
       photo,
-      (text) => colabOneDramaCard(text, plan.format, !!hd),
+      (text) =>
+        colabOneDramaCard(
+          text,
+          plan.format,
+          !!hd,
+          plan.cardStyle,
+          plan.subtitles?.style,
+        ),
     );
+    const subPayload = supportsSubtitles.value
+      ? colabOneDramaSubtitlesPayload(
+          plan,
+          (key) => {
+            if (!photos[key]) {
+              throw new Error(
+                "找不到自定义字幕字体，请重新上传 TTF 或 OTF 字体，或改选内置字体。",
+              );
+            }
+            return photos[key];
+          },
+          {
+            repackageOnly: Boolean(repackageOnly),
+            forceBurnIn: Boolean(repackageOnly),
+            includeManualCues: Boolean(repackageOnly && plan.subtitles?.cues?.length),
+          },
+        )
+      : undefined;
+    if (subPayload) {
+      (payload as Record<string, unknown>).subtitles = subPayload;
+    }
     // Pre-update runtimes forbid unknown shot fields. Keep the same image order on both.
     if (!supportsViewHints.value)
       for (const sh of payload.shots) delete sh.cast_image_views;
@@ -2596,7 +3072,11 @@ async function shoot(
         throw new Error("本次付费授权无效，请重新确认。");
       authorization = receipt.authorization;
     }
-    busy.value = remix ? "正在提交混音任务" : "正在提交拍摄任务";
+    busy.value = repackageOnly
+      ? "正在提交硬字幕重压任务"
+      : remix
+        ? "正在提交混音任务"
+        : "正在提交拍摄任务";
     const res = await colabOneCommand<{ id?: string; task?: { id: string } }>(
       "comfyui.run",
       {
@@ -2627,8 +3107,16 @@ async function shoot(
       runtimeId: runtime,
       scoreMode: score?.mode ?? "off",
       ...(score?.mode === "auto" && { scoreCues: score.cues }),
+      ...(subPayload && {
+        subtitleMode: subPayload.mode,
+        subtitlePreset: subPayload.style.preset,
+        subtitleBurnedIn:
+          subPayload.mode === "auto" &&
+          (pass === "final" ? subPayload.burn_in_final : subPayload.burn_in_draft),
+      }),
       ...(pass === "final" && { reuseDraftAudio: guided }),
-      ...(remix && { remixedFrom: remix.task }),
+      ...(remix && !repackageOnly && { remixedFrom: remix.task }),
+      ...(remix && repackageOnly && { repackagedFrom: remix.task }),
       ...(hd ? { delivery: hd } : {}),
     });
     if (target.versions.length > 40) target.versions.length = 40;
@@ -4728,6 +5216,36 @@ const currentShotReviewTime = computed(() => {
                   @compare="otherMix && showVersion(otherMix)"
                   @seek="seek"
                 />
+                <ColabOneDramaSubtitles
+                  v-if="
+                    reviewing && !singleReview && !showingOldTake && !pendingCut
+                  "
+                  :plan="p"
+                  :cues="activeSubtitleCues"
+                  :alignment-source="activeAlignmentSource"
+                  :outdated="subtitlesOutdated"
+                  :upgrade="!share && !needsUpgrade"
+                  :disabled="!!busy || working"
+                  :can-repackage="canRepackageSubtitles"
+                  :paid="!!result && version?.delivery === 'h3_1080'"
+                  :preview-mode="subtitlePreviewMode"
+                  :has-burned-master="!!versionArtifacts.subtitled"
+                  :has-clean-master="!!versionArtifacts.clean"
+                  :has-remote-srt="!!versionArtifacts.srt"
+                  :has-remote-ass="!!versionArtifacts.ass"
+                  :show-safe-zone="showSafeZone"
+                  @checkpoint="checkpoint"
+                  @update-subtitles="onUpdateSubtitles"
+                  @update-card-style="onUpdateCardStyle"
+                  @upload-font="onUploadSubtitleFont"
+                  @repackage="repackageSubtitles"
+                  @upgrade="emit('upgrade')"
+                  @seek-ms="seekToMs"
+                  @set-preview-mode="setSubtitlePreviewMode"
+                  @toggle-safe-zone="showSafeZone = $event"
+                  @download-artifact="downloadSubtitleArtifact"
+                  @reset-cues="resetSubtitleCues"
+                />
                 <label
                   v-if="
                     reviewing &&
@@ -4748,22 +5266,32 @@ const currentShotReviewTime = computed(() => {
                 <div class="co-review">
                   <div>
                     <div class="co-screen">
-                      <video
-                        v-if="movieUrl && reviewing"
-                        :src="movieUrl"
-                        ref="video"
-                        :key="movieUrl"
-                        playsinline
-                        controls
-                        preload="metadata"
-                        @timeupdate="timeUpdate"
-                        @ended="timeUpdate"
-                        @seeking="timeUpdate"
-                        @loadedmetadata="resumeVideo"
-                        @error="
-                          movieError = '无法播放该版本，请在作品库中打开。'
-                        "
-                      ></video>
+                      <template v-if="movieUrl && reviewing">
+                        <video
+                          :src="movieUrl"
+                          ref="video"
+                          :key="movieUrl"
+                          playsinline
+                          controls
+                          preload="metadata"
+                          @timeupdate="timeUpdate"
+                          @ended="timeUpdate"
+                          @seeking="timeUpdate"
+                          @loadedmetadata="resumeVideo"
+                          @error="
+                            movieError = '无法播放该版本，请在作品库中打开。'
+                          "
+                        ></video>
+                        <ColabOneDramaSubtitleOverlay
+                          v-if="showLiveSubtitleOverlay || showSafeZone"
+                          :cues="activeSubtitleCues"
+                          :style-config="activeSubtitlesConfig.style"
+                          :format="p.format"
+                          :current-time-ms="subtitlePlayheadMs"
+                          :visible="showLiveSubtitleOverlay"
+                          :show-safe-zone="showSafeZone"
+                        />
+                      </template>
                       <template v-else>
                         <button
                           class="co-drama-monitor"
@@ -4777,6 +5305,7 @@ const currentShotReviewTime = computed(() => {
                           <span
                             v-if="frame.sh.kind === 'card'"
                             class="co-title-frame"
+                            :style="cardMonitorStyle"
                             >{{ frame.sh.desc }}</span
                           >
                           <video

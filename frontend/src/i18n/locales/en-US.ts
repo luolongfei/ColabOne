@@ -1731,6 +1731,7 @@ export const enUSMessages: ColabOneMessages = {
   "comfy.deleteOutputAria": "Delete output",
   "comfy.kindVideo": "Video",
   "comfy.kindAudio": "Audio",
+  "comfy.kindSubtitle": "Subtitle",
   "comfy.kindImage": "Image",
   "comfy.canvasSectionAria": "ComfyUI Native Canvas",
   "comfy.canvasHeading": "Secure Native Node Canvas",

@@ -351,10 +351,16 @@ export type ColabOneWorkflowOutputExtension =
   | "webm"
   | "wav"
   | "mp3"
-  | "flac";
+  | "flac"
+  | "srt"
+  | "ass";
 export interface ColabOneOutputRunConfig {
   score_mode?: "off" | "auto";
   reuse_draft_audio?: boolean;
+  artifact_role?: string;
+  subtitle_mode?: "auto" | "off";
+  subtitle_preset?: string;
+  subtitle_burned_in?: boolean;
   schema_version: number;
   workflow_id: string;
   workflow_name?: string;
@@ -517,7 +523,7 @@ export interface WorkflowOutput {
   id: string;
   workflow_id: string;
   workflow_name: string;
-  kind: "image" | "video" | "audio";
+  kind: "image" | "video" | "audio" | "subtitle";
   filename: string;
   extension: ColabOneWorkflowOutputExtension;
   mime: string;
