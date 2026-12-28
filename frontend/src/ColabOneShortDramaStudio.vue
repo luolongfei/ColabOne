@@ -139,6 +139,8 @@ import {
 import {
   colabOneKeepDramaCast,
   colabOneDramaLibrary,
+  colabOneSameDramaGallery,
+  type ColabOneDramaEntry,
 } from "./colabOneDramaLibrary";
 import ColabOneDramaLibrary from "./ColabOneDramaLibrary.vue";
 import ColabOneDramaGallery from "./ColabOneDramaGallery.vue";
@@ -211,6 +213,7 @@ const catalog = colabOneDramaLibrary(
   () => desk.value.library,
   photos,
   props.share,
+  () => desk.value.hiddenLibrary ?? [],
 );
 const p = computed(
   () => desk.value.projects.find((e) => e.id === desk.value.current) ?? fresh,
@@ -286,9 +289,10 @@ const panel = ref<Panel>(""),
   advanced = ref(false);
 type ColabOneDramaDeleteTarget =
   | { kind: "project"; project: ColabOneDramaProject }
-  | { kind: "role"; role: ColabOneDramaRole };
+  | { kind: "role"; entry: ColabOneDramaEntry };
 const deleteDialog = ref<HTMLDialogElement>();
 const deleteTarget = ref<ColabOneDramaDeleteTarget>();
+const deleteSource = ref(false);
 const deleting = ref(false);
 const deleteError = ref("");
 const currentTask = computed({
@@ -494,29 +498,39 @@ async function askDeleteProject(id: string) {
   const project = desk.value.projects.find((item) => item.id === id);
   if (!project) return;
   deleteTarget.value = { kind: "project", project };
+  deleteSource.value = false;
   deleteError.value = "";
   await nextTick();
   deleteDialog.value?.showModal();
 }
-async function askDeleteLibraryRole(role: ColabOneDramaRole) {
+async function askDeleteLibraryRole(entry: ColabOneDramaEntry) {
   if (busy.value || deleteDialog.value?.open) return;
-  const saved = desk.value.library.find((item) => item.id === role.id);
-  if (!saved) return;
-  deleteTarget.value = { kind: "role", role: saved };
+  const live =
+    libraryEntries.value.find((item) => item.role.id === entry.role.id) ??
+    entry;
+  deleteTarget.value = { kind: "role", entry: live };
+  deleteSource.value = false;
   deleteError.value = "";
   await nextTick();
   deleteDialog.value?.showModal();
+}
+function restoreHiddenLibraryRoles() {
+  const count = catalog.hiddenCount.value;
+  if (!desk.value.hiddenLibrary?.length) return;
+  delete desk.value.hiddenLibrary;
+  toast(count ? "已恢复 " + count + " 位角色" : "已恢复角色显示");
 }
 function cancelDelete() {
   if (deleting.value) return;
   deleteDialog.value?.close();
   deleteTarget.value = undefined;
+  deleteSource.value = false;
 }
 async function confirmDelete() {
   const target = deleteTarget.value;
   if (!target) return;
   if (target.kind === "project") return deleteProject(target.project);
-  return deleteLibraryRole(target.role);
+  return deleteLibraryRole(target.entry, deleteSource.value);
 }
 async function deleteProject(target: ColabOneDramaProject) {
   const previous = desk.value;
@@ -552,47 +566,107 @@ async function deleteProject(target: ColabOneDramaProject) {
   if (!home.value) projectHome();
   toast("已删除工程《" + (target.title.trim() || "未命名短剧") + "》");
 }
-async function deleteLibraryRole(target: ColabOneDramaRole) {
+async function deleteLibraryRole(
+  entry: ColabOneDramaEntry,
+  removeSource: boolean,
+) {
   const previous = desk.value;
-  if (busy.value || !previous.library.some((item) => item.id === target.id))
-    return;
+  if (busy.value) return;
+  const purgeLinked =
+    removeSource &&
+    entry.origin === "定妆库" &&
+    catalog.desktop &&
+    Boolean(entry.canDeleteSource);
+  const purgeAnime = removeSource && !props.share && Boolean(entry.animeCastId);
+  const nextLibrary = previous.library.filter(
+    (item) =>
+      item.id !== entry.role.id &&
+      !(
+        entry.origin === "定妆库" && colabOneSameDramaGallery(item, entry.role)
+      ),
+  );
+  const needsHide =
+    (entry.origin === "定妆库" && !purgeLinked) ||
+    (entry.origin === "漫剧工坊" && !purgeAnime) ||
+    (entry.origin === "本机" && Boolean(entry.animeCastId) && !purgeAnime);
+  const prevHidden = previous.hiddenLibrary ?? [];
+  const hiddenSet = new Set(prevHidden);
+  if (needsHide) hiddenSet.add(entry.role.id);
+  else hiddenSet.delete(entry.role.id);
+  const nextHidden = [...hiddenSet];
+  const libraryChanged = nextLibrary.length !== previous.library.length;
+  const hiddenChanged =
+    nextHidden.length !== prevHidden.length ||
+    nextHidden.some((id, i) => id !== prevHidden[i]);
+  const needsDeskSave = libraryChanged || hiddenChanged;
+  if (!purgeLinked && !purgeAnime && !needsDeskSave) return;
   const next: ColabOneDramaDesk = {
     ...previous,
     librarySeeded: true,
-    library: previous.library.filter((item) => item.id !== target.id),
+    library: nextLibrary,
   };
-  // Commit the updated library and reclaim unreferenced photos atomically.
+  if (nextHidden.length) next.hiddenLibrary = nextHidden;
+  else delete next.hiddenLibrary;
+  // Commit external source deletion and local storage updates without racing autosave.
   clearTimeout(saveTimer);
   deleting.value = true;
-  busy.value = "正在删除角色";
+  busy.value = purgeLinked || purgeAnime ? "正在彻底删除角色" : "正在删除角色";
   deleteError.value = "";
   try {
-    if (canSave) await db.save(next, photos);
-    desk.value = next;
-    dirty = false;
-    if (canSave) saveState.value = "已保存到本机";
-  } catch {
-    deleteError.value = "本机存储写入失败，角色已保留。请重试。";
-    return;
+    try {
+      if (purgeLinked) {
+        await catalog.deleteLinkedRole(entry.role.id);
+      } else if (purgeAnime && entry.animeCastId) {
+        await catalog.deleteAnimeRole(entry.animeCastId);
+      }
+    } catch (e) {
+      deleteError.value =
+        e instanceof Error && e.message
+          ? e.message
+          : "删除源角色失败，角色已保留。请重试。";
+      return;
+    }
+    if (needsDeskSave) {
+      try {
+        if (canSave) await db.save(next, photos);
+        desk.value = next;
+        dirty = false;
+        if (canSave) saveState.value = "已保存到本机";
+      } catch {
+        deleteError.value =
+          purgeLinked || purgeAnime
+            ? "源角色已删除，但本机存储写入失败。请重试。"
+            : "本机存储写入失败，角色已保留。请重试。";
+        return;
+      }
+    }
   } finally {
     deleting.value = false;
     busy.value = "";
     if (dirty) void save();
   }
   if (disposed) return;
-  protectLibraryEdits();
+  if (libraryChanged) protectLibraryEdits();
   cancelDelete();
   if (
     (panel.value === "library" &&
       libraryDetails.value &&
-      selectedLibraryRole.value?.id === target.id) ||
+      selectedLibraryRole.value?.id === entry.role.id) ||
     (panel.value === "actor" &&
       actorInLibrary.value &&
-      actor.value.id === target.id)
+      actor.value.id === entry.role.id)
   ) {
     library();
   }
-  toast("已从角色库删除「" + target.name + "」");
+  toast(
+    purgeLinked
+      ? "已彻底删除「" + entry.role.name + "」及定妆库文件夹"
+      : purgeAnime
+        ? "已从角色库与漫剧工坊彻底删除「" + entry.role.name + "」"
+        : entry.origin === "本机"
+          ? "已从角色库删除「" + entry.role.name + "」"
+          : "已从短剧片场角色库移除「" + entry.role.name + "」",
+  );
 }
 const projectInput = ref<HTMLInputElement>();
 async function importProject(file?: File) {
@@ -674,6 +748,16 @@ const editingLibraryRole = computed(() =>
     ? desk.value.library.find((r) => r.id === actor.value.id)
     : undefined,
 );
+const editingLibraryEntry = computed<ColabOneDramaEntry | undefined>(() => {
+  const saved = editingLibraryRole.value;
+  if (!saved) return undefined;
+  const animeId = catalog.animeCastId(saved.id);
+  return {
+    role: saved,
+    origin: "本机",
+    ...(animeId ? { animeCastId: animeId, canDeleteSource: !props.share } : {}),
+  };
+});
 const roleInput = ref<HTMLInputElement>(),
   folderInput = ref<HTMLInputElement>(),
   shotInput = ref<HTMLInputElement>(),
@@ -3331,6 +3415,7 @@ const clock = (time: number) =>
                   :desktop="catalog.desktop"
                   :linked="catalog.linked.value"
                   :loading="catalog.loading.value"
+                  :hidden-count="catalog.hiddenCount.value"
                   :warning="
                     [catalog.warning.value, catalog.animeWarning.value]
                       .filter(Boolean)
@@ -3340,6 +3425,7 @@ const clock = (time: number) =>
                   @link="catalog.scan('pick')"
                   @unlink="catalog.scan('unlink')"
                   @folders="folderInput?.click()"
+                  @restore-hidden="restoreHiddenLibraryRoles"
                   @choose="useLibraryRole"
                   @remove="removeRole($event, true)"
                   @delete-role="askDeleteLibraryRole"
@@ -3429,11 +3515,11 @@ const clock = (time: number) =>
                       <PhPlay />用这张试镜
                     </button>
                     <button
-                      v-if="selectedLibraryEntry?.origin === '本机'"
+                      v-if="selectedLibraryEntry"
                       type="button"
                       class="co-btn co-small co-quiet co-role-delete"
                       aria-haspopup="dialog"
-                      @click="askDeleteLibraryRole(selectedLibraryEntry.role)"
+                      @click="askDeleteLibraryRole(selectedLibraryEntry)"
                     >
                       <PhTrash />从角色库删除
                     </button>
@@ -3620,11 +3706,11 @@ const clock = (time: number) =>
                   }}</span>
                   <div class="co-row co-gap">
                     <button
-                      v-if="editingLibraryRole"
+                      v-if="editingLibraryEntry"
                       type="button"
                       class="co-btn co-quiet co-role-delete"
                       aria-haspopup="dialog"
-                      @click="askDeleteLibraryRole(editingLibraryRole)"
+                      @click="askDeleteLibraryRole(editingLibraryEntry)"
                     >
                       <PhTrash />删除角色
                     </button>
@@ -4272,6 +4358,7 @@ const clock = (time: number) =>
                           :native="nativeStage && !pendingCut"
                           :ai="!!textProvider"
                           @stage="stageCurrent($event, p.index)"
+                          @inspect="showStage"
                           @attach="attachMotion"
                           @checkpoint="checkpoint"
                         />
@@ -5571,16 +5658,81 @@ const clock = (time: number) =>
             </template>
             <template v-else>
               <h3 id="co-delete-dialog-title">
-                删除角色「{{ deleteTarget.role.name }}」？
+                删除角色「{{ deleteTarget.entry.role.name }}」？
               </h3>
               <p id="co-delete-dialog-scope">
-                将从本机角色库删除该角色及本机定妆照，无法撤销。已有工程中已选用的角色、分镜和成片都会保留。
+                <template v-if="deleteTarget.entry.origin === '定妆库'">
+                  {{
+                    deleteSource
+                      ? "将从短剧片场角色库移除该角色，并永久删除磁盘上关联定妆库中该角色的整个文件夹与原图，无法撤销。已有工程中已选用的角色、分镜和成片都会保留。"
+                      : "默认仅从短剧片场角色库移除该角色，不会删除磁盘上的定妆库原文件。已有工程中已选用的角色、分镜和成片都会保留。"
+                  }}
+                </template>
+                <template v-else-if="deleteTarget.entry.origin === '漫剧工坊'">
+                  {{
+                    deleteSource
+                      ? "将从短剧片场角色库移除该角色，并同时从漫剧工坊永久删除该角色资产，无法撤销。已有工程中已选用的角色、分镜和成片都会保留。"
+                      : "默认仅从短剧片场角色库移除该角色，漫剧工坊中的原角色会保留。已有工程中已选用的角色、分镜和成片都会保留。"
+                  }}
+                </template>
+                <template v-else-if="deleteTarget.entry.animeCastId">
+                  {{
+                    deleteSource
+                      ? "将从短剧片场本机角色库删除该角色副本，并同时从漫剧工坊永久删除该角色资产，无法撤销。已有工程中已选用的角色、分镜和成片都会保留。"
+                      : "将从短剧片场本机角色库删除该角色副本，漫剧工坊中的原角色会保留。已有工程中已选用的角色、分镜和成片都会保留。"
+                  }}
+                </template>
+                <template v-else>
+                  将从本机角色库删除该角色及本机定妆照，无法撤销。已有工程中已选用的角色、分镜和成片都会保留。
+                </template>
               </p>
+              <label
+                v-if="
+                  deleteTarget.entry.origin === '定妆库' &&
+                  catalog.desktop &&
+                  deleteTarget.entry.canDeleteSource
+                "
+                class="co-delete-option"
+              >
+                <input
+                  type="checkbox"
+                  v-model="deleteSource"
+                  :disabled="deleting"
+                />
+                <span>同时永久删除磁盘上该角色的定妆库文件夹</span>
+              </label>
               <p
-                v-if="catalog.hasAnimeRole(deleteTarget.role.id)"
+                v-else-if="
+                  deleteTarget.entry.origin === '定妆库' &&
+                  catalog.desktop &&
+                  !deleteTarget.entry.canDeleteSource
+                "
+                class="co-hint"
+              >
+                当前仅关联了单个角色根目录，只支持从角色库移除；如需删除磁盘文件请手动操作。
+              </p>
+              <label
+                v-else-if="!share && deleteTarget.entry.animeCastId"
+                class="co-delete-option"
+              >
+                <input
+                  type="checkbox"
+                  v-model="deleteSource"
+                  :disabled="deleting"
+                />
+                <span>同时从漫剧工坊永久删除该角色</span>
+              </label>
+              <p
+                v-if="deleteSource && deleteTarget.entry.origin === '定妆库'"
                 class="co-delete-warning"
               >
-                该角色同时存在于漫剧工坊。删除本机副本后，仍会显示漫剧工坊中的原角色。
+                注意：将直接永久删除定妆库原文件夹及其中全部照片，无法恢复。
+              </p>
+              <p
+                v-else-if="deleteSource && deleteTarget.entry.animeCastId"
+                class="co-delete-warning"
+              >
+                注意：漫剧工坊中的该角色定妆照与音色配置将一并永久删除，无法恢复。
               </p>
             </template>
             <p v-if="deleteError" role="alert" class="co-delete-warning">

@@ -25,19 +25,26 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-// Only native desktop bindings can choose a source and resolve its photo IDs.
+// Only native desktop bindings can choose a source, resolve its photo IDs,
+// and delete a user-confirmed character subdirectory within that source.
 // No path from a web client or from a portable project is ever opened.
 type colabOneDramaLibrary struct {
 	refresh   sync.Mutex
 	mu        sync.RWMutex
 	directory string
 	files     map[string]colabOneDramaFile
+	roles     map[string]colabOneDramaRoleSource
 	pick      func(context.Context) (string, error)
 }
 
 type colabOneDramaFile struct {
 	path string
 	hash string
+}
+
+type colabOneDramaRoleSource struct {
+	dir string
+	id  string
 }
 
 type ColabOneDramaCatalog struct {
@@ -55,6 +62,7 @@ type ColabOneDramaCatalogRole struct {
 	Notes       string                      `json:"notes"`
 	Personality string                      `json:"personality"`
 	Photos      []ColabOneDramaCatalogPhoto `json:"photos"`
+	CanDelete   bool                        `json:"canDelete,omitempty"`
 }
 
 type ColabOneDramaCatalogPhoto struct {
@@ -103,6 +111,17 @@ func colabOneDramaDigest(b []byte) string {
 	return hex.EncodeToString(digest[:])
 }
 
+func colabOneDramaRoleID(dir, name string) string {
+	return "cast_" + colabOneDramaDigest([]byte(dir+"\x00"+name))[:32]
+}
+
+func colabOneValidDramaRoleDir(dir string) bool {
+	return dir != "" && dir != "." && dir != ".." &&
+		!strings.HasPrefix(dir, ".") &&
+		fs.ValidPath(dir) && filepath.IsLocal(dir) &&
+		!strings.ContainsAny(dir, "/\\:\x00")
+}
+
 func colabOneReadDramaRole(root *os.Root, dir string, data []byte, files map[string]colabOneDramaFile) (ColabOneDramaCatalogRole, bool) {
 	var m colabOneCostumeManifest
 	var role ColabOneDramaCatalogRole
@@ -114,7 +133,7 @@ func colabOneReadDramaRole(root *os.Root, dir string, data []byte, files map[str
 		return role, false
 	}
 	role = ColabOneDramaCatalogRole{
-		ID:   "cast_" + colabOneDramaDigest([]byte(dir + "\x00" + name))[:32],
+		ID:   colabOneDramaRoleID(dir, name),
 		Name: name, Age: m.Age, Height: m.Height, Notes: m.Notes, Personality: m.Personality,
 	}
 	// Validate the complete manifest before admitting any of its photos.
@@ -161,15 +180,16 @@ func colabOneReadDramaRole(root *os.Root, dir string, data []byte, files map[str
 	return role, true
 }
 
-func colabOneScanDramaLibrary(ctx context.Context, directory string) (ColabOneDramaCatalog, map[string]colabOneDramaFile, error) {
+func colabOneScanDramaLibrary(ctx context.Context, directory string) (ColabOneDramaCatalog, map[string]colabOneDramaFile, map[string]colabOneDramaRoleSource, error) {
 	result := ColabOneDramaCatalog{Linked: directory != "", Roles: []ColabOneDramaCatalogRole{}}
 	files := make(map[string]colabOneDramaFile)
+	roles := make(map[string]colabOneDramaRoleSource)
 	if directory == "" {
-		return result, files, nil
+		return result, files, roles, nil
 	}
 	root, err := os.OpenRoot(directory)
 	if err != nil {
-		return result, nil, errors.New("无法连接定妆库，请检查文件夹是否可用。")
+		return result, nil, nil, errors.New("无法连接定妆库，请检查文件夹是否可用。")
 	}
 	defer root.Close()
 	var dirs []string
@@ -178,7 +198,7 @@ func colabOneScanDramaLibrary(ctx context.Context, directory string) (ColabOneDr
 	} else {
 		entries, err := fs.ReadDir(root.FS(), ".")
 		if err != nil {
-			return result, nil, errors.New("无法读取定妆库目录。")
+			return result, nil, nil, errors.New("无法读取定妆库目录。")
 		}
 		for _, e := range entries {
 			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
@@ -188,7 +208,7 @@ func colabOneScanDramaLibrary(ctx context.Context, directory string) (ColabOneDr
 	}
 	for _, dir := range dirs {
 		if err := ctx.Err(); err != nil {
-			return result, nil, err
+			return result, nil, nil, err
 		}
 		b, err := colabOneDramaRead(root, filepath.Join(dir, "profile.json"), 2<<20)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -203,9 +223,15 @@ func colabOneScanDramaLibrary(ctx context.Context, directory string) (ColabOneDr
 			result.Skipped++
 			continue
 		}
+		if colabOneValidDramaRoleDir(dir) {
+			if info, err := root.Lstat(dir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				role.CanDelete = true
+				roles[role.ID] = colabOneDramaRoleSource{dir: dir, id: role.ID}
+			}
+		}
 		result.Roles = append(result.Roles, role)
 	}
-	return result, files, nil
+	return result, files, roles, nil
 }
 
 // DramaLibrary refreshes a read-only catalog without importing a project or changing any cast.
@@ -255,7 +281,7 @@ func (d *ColabOneDesktop) DramaLibrary(ctx context.Context, action string) (Cola
 	if src.Directory != "" && !filepath.IsAbs(src.Directory) {
 		return empty, errors.New("请重新选择定妆库文件夹。")
 	}
-	catalog, files, err := colabOneScanDramaLibrary(ctx, src.Directory)
+	catalog, files, roles, err := colabOneScanDramaLibrary(ctx, src.Directory)
 	if err != nil {
 		return empty, err
 	}
@@ -271,8 +297,100 @@ func (d *ColabOneDesktop) DramaLibrary(ctx context.Context, action string) (Cola
 	l.mu.Lock()
 	l.directory = src.Directory
 	l.files = files
+	l.roles = roles
 	l.mu.Unlock()
 	return catalog, nil
+}
+
+func (d *ColabOneDesktop) canDeleteDramaLibraryRole(ctx context.Context) bool {
+	win := d.mainWindow()
+	return win != nil && win.Page() != nil && mygo.CallerWindow(ctx) == win && mygo.CallerPage(ctx) == win.Page()
+}
+
+// DeleteDramaLibraryRole permanently removes one character subdirectory from
+// the linked costume library after explicit user confirmation in the desktop UI.
+func (d *ColabOneDesktop) DeleteDramaLibraryRole(ctx context.Context, id string) (ColabOneDramaCatalog, error) {
+	if !d.canDeleteDramaLibraryRole(ctx) {
+		return ColabOneDramaCatalog{}, errors.New("仅限桌面主窗口删除定妆库角色文件夹。")
+	}
+	return d.deleteDramaLibraryRole(ctx, id)
+}
+
+func (d *ColabOneDesktop) deleteDramaLibraryRole(ctx context.Context, id string) (ColabOneDramaCatalog, error) {
+	l := &d.dramaLibrary
+	l.refresh.Lock()
+	defer l.refresh.Unlock()
+	var empty ColabOneDramaCatalog
+	l.mu.RLock()
+	dir := l.directory
+	target, ok := l.roles[id]
+	l.mu.RUnlock()
+	if !ok || dir == "" || !filepath.IsAbs(dir) || !colabOneValidDramaRoleDir(target.dir) {
+		return empty, errors.New("定妆库已变化或该角色目录不支持删除，请刷新后重试。")
+	}
+	if err := colabOneDeleteDramaRoleDir(dir, target); err != nil {
+		return empty, err
+	}
+	catalog, files, roles, err := colabOneScanDramaLibrary(ctx, dir)
+	if err != nil {
+		return empty, err
+	}
+	l.mu.Lock()
+	l.files = files
+	l.roles = roles
+	l.mu.Unlock()
+	return catalog, nil
+}
+
+func colabOneDeleteDramaRoleDir(directory string, target colabOneDramaRoleSource) error {
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return errors.New("无法连接定妆库，请检查文件夹是否可用。")
+	}
+	defer root.Close()
+	info, err := root.Lstat(target.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return errors.New("无法访问角色文件夹。")
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("角色文件夹类型不支持删除。")
+	}
+	// Verify the directory still belongs to the exact catalog role before removal.
+	if err := colabOneVerifyDramaRoleDir(root, info, target); err != nil {
+		return err
+	}
+	if err := root.RemoveAll(target.dir); err != nil {
+		return errors.New("无法删除角色文件夹，请确认文件未被其他程序占用。")
+	}
+	return nil
+}
+
+func colabOneVerifyDramaRoleDir(root *os.Root, info fs.FileInfo, target colabOneDramaRoleSource) error {
+	sub, err := root.OpenRoot(target.dir)
+	if err != nil {
+		return errors.New("无法打开角色文件夹。")
+	}
+	defer sub.Close()
+	opened, err := sub.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		return errors.New("定妆库已变化，请刷新角色库后重试。")
+	}
+	b, err := colabOneDramaRead(sub, "profile.json", 2<<20)
+	if err != nil {
+		return errors.New("定妆资料已变化，请刷新角色库后重试。")
+	}
+	var m colabOneCostumeManifest
+	if json.Unmarshal(b, &m) != nil {
+		return errors.New("定妆资料格式无效，请刷新角色库后重试。")
+	}
+	name := strings.TrimSpace(m.Name)
+	if name == "" || colabOneDramaRoleID(target.dir, name) != target.id {
+		return errors.New("定妆库已变化，请刷新角色库后重试。")
+	}
+	return nil
 }
 
 // DramaLibraryPhoto returns the same 2048-pixel working size as a folder import.

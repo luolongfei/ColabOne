@@ -172,6 +172,7 @@ export interface ColabOneDramaDesk {
   current: string;
   projects: ColabOneDramaProject[];
   library: ColabOneDramaRole[];
+  hiddenLibrary?: string[];
   librarySeeded?: boolean;
   text: "openai" | "volcengine" | "auto" | "manual";
   image: "openai" | "volcengine" | "auto" | "manual";

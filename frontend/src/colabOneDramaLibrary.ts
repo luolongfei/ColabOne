@@ -1,13 +1,16 @@
 import { computed, ref, shallowRef } from "vue";
 import {
   ColabOneDesktop,
+  type ColabOneDramaCatalog,
   type ColabOneDramaCatalogRole,
 } from "./colabOneBridge";
 import {
+  colabOneDeleteAnimeCast,
   colabOneListAnimeCast,
   colabOneGetAnimeCastAsset,
   isColabOneDesktopRuntime,
 } from "./api";
+import type { ColabOneAnimeCastRecord } from "./types";
 import {
   colabOneDramaId,
   type ColabOneDramaDesk,
@@ -20,6 +23,8 @@ export interface ColabOneDramaEntry {
   role: ColabOneDramaRole;
   origin: ColabOneDramaLibraryOrigin;
   preview?: string;
+  animeCastId?: string;
+  canDeleteSource?: boolean;
 }
 
 // Portable projects used to keep their actors exclusively in the project.
@@ -101,20 +106,37 @@ export function colabOneDramaEntries(
   linked: ColabOneDramaRole[],
   local: ColabOneDramaRole[],
   anime: ColabOneDramaEntry[],
+  hidden: readonly string[] = [],
+  linkedDeletable?: ReadonlySet<string>,
 ) {
-  const entries: ColabOneDramaEntry[] = linked.map((role) => ({
+  const removed = new Set(hidden);
+  const animeById = new Map(
+    anime.map((item) => [item.role.id, item.animeCastId]),
+  );
+  const activeLinked = linked.filter((role) => !removed.has(role.id));
+  const entries: ColabOneDramaEntry[] = activeLinked.map((role) => ({
     role,
     origin: "定妆库",
+    canDeleteSource: linkedDeletable?.has(role.id) ?? false,
   }));
   // Imported project files use fresh local IDs. Match equivalent labelled
   // galleries without losing actors who happen to share a display name.
   for (const role of local)
     if (
-      !linked.some((r) => r.id === role.id || colabOneSameDramaGallery(r, role))
-    )
-      entries.push({ role, origin: "本机" });
+      !activeLinked.some(
+        (r) => r.id === role.id || colabOneSameDramaGallery(r, role),
+      )
+    ) {
+      const animeCastId = animeById.get(role.id);
+      entries.push({
+        role,
+        origin: "本机",
+        ...(animeCastId ? { animeCastId, canDeleteSource: true } : {}),
+      });
+    }
   for (const item of anime)
-    if (!local.some((r) => r.id === item.role.id)) entries.push(item);
+    if (!removed.has(item.role.id) && !local.some((r) => r.id === item.role.id))
+      entries.push(item);
   return entries;
 }
 
@@ -122,6 +144,7 @@ export function colabOneDramaLibrary(
   library: () => ColabOneDramaRole[],
   photos: Record<string, string>,
   share: boolean,
+  hidden: () => readonly string[] = () => [],
 ) {
   const desktop = !share && isColabOneDesktopRuntime();
   const linked = ref(false),
@@ -129,10 +152,27 @@ export function colabOneDramaLibrary(
     warning = ref(""),
     animeWarning = ref("");
   const source = shallowRef<ColabOneDramaRole[]>([]);
+  const linkedDeletable = shallowRef<ReadonlySet<string>>(new Set());
   const anime = shallowRef<ColabOneDramaEntry[]>([]);
   const entries = computed(() =>
-    colabOneDramaEntries(source.value, library(), anime.value),
+    colabOneDramaEntries(
+      source.value,
+      library(),
+      anime.value,
+      hidden(),
+      linkedDeletable.value,
+    ),
   );
+  const hiddenCount = computed(() => {
+    const removed = new Set(hidden());
+    if (!removed.size) return 0;
+    const localIds = new Set(library().map((r) => r.id));
+    let count = 0;
+    for (const r of source.value) if (removed.has(r.id)) count++;
+    for (const item of anime.value)
+      if (removed.has(item.role.id) && !localIds.has(item.role.id)) count++;
+    return count;
+  });
   const pending = new Map<string, Promise<void>>();
   const animeImages = new Map<string, () => Promise<string>>();
   let generation = 0;
@@ -188,27 +228,17 @@ export function colabOneDramaLibrary(
     if (error) throw error.reason;
     return done === keys.length && !cancel() && !stopped;
   }
-  async function scan(action: "list" | "pick" | "unlink" = "list") {
-    if (!desktop || loading.value) return;
-    const epoch = ++generation;
-    loading.value = true;
+  function applyCatalog(catalog: ColabOneDramaCatalog, epoch: number) {
+    linked.value = catalog.linked;
+    source.value = catalog.roles.map(colabOneLinkedDramaRole);
+    linkedDeletable.value = new Set(
+      catalog.roles.filter((r) => r.canDelete).map((r) => r.id),
+    );
     warning.value = "";
-    try {
-      const catalog = await ColabOneDesktop.dramaLibrary(action);
-      if (stopped || catalog?.cancelled || !catalog) return;
-      linked.value = catalog.linked;
-      source.value = catalog.roles.map(colabOneLinkedDramaRole);
-      if (catalog.skipped)
-        warning.value = catalog.skipped + " 份角色资料无法读取，请检查定妆库。";
-      else if (catalog.linked && !catalog.roles.length)
-        warning.value = "关联的定妆库里还没有可用角色。";
-    } catch (e) {
-      if (action === "list") source.value = [];
-      warning.value =
-        e instanceof Error ? e.message : "定妆库不可用，请检查文件夹后重试。";
-    } finally {
-      loading.value = false;
-    }
+    if (catalog.skipped)
+      warning.value = catalog.skipped + " 份角色资料无法读取，请检查定妆库。";
+    else if (catalog.linked && !catalog.roles.length)
+      warning.value = "关联的定妆库里还没有可用角色。";
     // Covers first. Each unavailable photo fails independently.
     const queue = source.value.map((r) => r.photos[0]);
     const worker = async () => {
@@ -223,6 +253,71 @@ export function colabOneDramaLibrary(
     };
     void Promise.all(Array.from({ length: Math.min(queue.length, 4) }, worker));
   }
+  async function scan(action: "list" | "pick" | "unlink" = "list") {
+    if (!desktop || loading.value) return;
+    const epoch = ++generation;
+    loading.value = true;
+    warning.value = "";
+    let catalog: ColabOneDramaCatalog | undefined;
+    try {
+      catalog = await ColabOneDesktop.dramaLibrary(action);
+      if (stopped || catalog?.cancelled || !catalog) return;
+    } catch (e) {
+      if (action === "list") {
+        source.value = [];
+        linkedDeletable.value = new Set();
+      }
+      warning.value =
+        e instanceof Error ? e.message : "定妆库不可用，请检查文件夹后重试。";
+      return;
+    } finally {
+      loading.value = false;
+    }
+    applyCatalog(catalog, epoch);
+  }
+  function applyAnimeRecords(records: ColabOneAnimeCastRecord[]) {
+    animeImages.clear();
+    anime.value = records
+      .filter((r) => r.category === "character")
+      .map((r) => {
+        const ids = r.images.map((pic) => {
+          const key =
+            pic.sha256 && /^[a-f0-9]{64}$/.test(pic.sha256)
+              ? "anime_" + pic.sha256.slice(0, 48)
+              : colabOneDramaId();
+          animeImages.set(
+            key,
+            async () =>
+              pic.data_url ||
+              (await colabOneGetAnimeCastAsset(r.id, pic.filename)).data_url,
+          );
+          return key;
+        });
+        const role: ColabOneDramaRole = {
+          id: "anime_" + r.id.slice(-58),
+          name: r.name,
+          intro: r.appearance_prompt_zh || r.appearance_prompt_en || "",
+          personality: r.voice_prompt || "",
+          photos: ids,
+          photoLabels: Object.fromEntries(
+            ids.map((k, i) => [
+              k,
+              colabOneDramaPhotoLabel(
+                new File([], r.images[i].filename),
+                r.name,
+              ),
+            ]),
+          ),
+        };
+        return {
+          role,
+          origin: "漫剧工坊" as const,
+          preview: r.thumbnail_data_url,
+          animeCastId: r.id,
+          canDeleteSource: !share,
+        };
+      });
+  }
   async function listAnime() {
     if (share) return;
     const request = ++animeRequest;
@@ -230,52 +325,32 @@ export function colabOneDramaLibrary(
     try {
       const records = await colabOneListAnimeCast();
       if (stopped || request !== animeRequest) return;
-      animeImages.clear();
-      anime.value = records
-        .filter((r) => r.category === "character")
-        .map((r) => {
-          const ids = r.images.map((pic) => {
-            const key =
-              pic.sha256 && /^[a-f0-9]{64}$/.test(pic.sha256)
-                ? "anime_" + pic.sha256.slice(0, 48)
-                : colabOneDramaId();
-            animeImages.set(
-              key,
-              async () =>
-                pic.data_url ||
-                (await colabOneGetAnimeCastAsset(r.id, pic.filename)).data_url,
-            );
-            return key;
-          });
-          const role: ColabOneDramaRole = {
-            id: "anime_" + r.id.slice(-58),
-            name: r.name,
-            intro: r.appearance_prompt_zh || r.appearance_prompt_en || "",
-            personality: r.voice_prompt || "",
-            photos: ids,
-            photoLabels: Object.fromEntries(
-              ids.map((k, i) => [
-                k,
-                colabOneDramaPhotoLabel(
-                  new File([], r.images[i].filename),
-                  r.name,
-                ),
-              ]),
-            ),
-          };
-          return {
-            role,
-            origin: "漫剧工坊" as const,
-            preview: r.thumbnail_data_url,
-          };
-        });
+      applyAnimeRecords(records);
     } catch {
       if (request !== animeRequest) return;
       animeWarning.value = "暂时无法读取漫剧工坊，其他角色仍可使用。";
     }
   }
+  function animeCastId(roleId: string) {
+    return anime.value.find((item) => item.role.id === roleId)?.animeCastId;
+  }
   function hasAnimeRole(id: string) {
     return anime.value.some((item) => item.role.id === id);
+  }
+  async function deleteLinkedRole(id: string) {
+    if (!desktop) throw new Error("当前环境不支持删除定妆库原文件。");
+    const epoch = ++generation;
+    const catalog = await ColabOneDesktop.deleteDramaLibraryRole(id);
+    if (stopped || !catalog) return;
+    applyCatalog(catalog, epoch);
+  }
+  async function deleteAnimeRole(castId: string) {
+    if (share) throw new Error("当前环境不支持删除漫剧工坊角色。");
+    const res = await colabOneDeleteAnimeCast(castId);
+    if (stopped) return;
+    animeRequest++;
+    if (Array.isArray(res?.items)) applyAnimeRecords(res.items);
+    else await listAnime();
   }
   function refresh() {
     if (share) return;
@@ -289,7 +364,11 @@ export function colabOneDramaLibrary(
     warning,
     animeWarning,
     entries,
+    hiddenCount,
+    animeCastId,
     hasAnimeRole,
+    deleteLinkedRole,
+    deleteAnimeRole,
     refresh,
     scan,
     load,

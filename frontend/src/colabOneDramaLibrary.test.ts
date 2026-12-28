@@ -14,14 +14,21 @@ import {
 const calls = vi.hoisted(() => ({
   list: vi.fn(),
   read: vi.fn(),
+  deleteLinked: vi.fn(),
   anime: vi.fn(),
+  deleteAnime: vi.fn(),
 }));
 vi.mock("./colabOneBridge", () => ({
-  ColabOneDesktop: { dramaLibrary: calls.list, dramaLibraryPhoto: calls.read },
+  ColabOneDesktop: {
+    dramaLibrary: calls.list,
+    dramaLibraryPhoto: calls.read,
+    deleteDramaLibraryRole: calls.deleteLinked,
+  },
 }));
 vi.mock("./api", () => ({
   isColabOneDesktopRuntime: () => true,
   colabOneListAnimeCast: calls.anime,
+  colabOneDeleteAnimeCast: calls.deleteAnime,
   colabOneGetAnimeCastAsset: vi.fn(),
 }));
 
@@ -133,6 +140,70 @@ describe("Short drama library", () => {
     await vi.waitFor(() =>
       expect(lib.hasAnimeRole("anime_cast-001")).toBe(true),
     );
+    expect(lib.animeCastId("anime_cast-001")).toBe("cast-001");
     expect(lib.hasAnimeRole("local_only")).toBe(false);
+  });
+  it("hides external roles locally and deletes linked or anime sources on demand", async () => {
+    calls.list.mockResolvedValue({
+      linked: true,
+      roles: [{ ...profile, canDelete: true }],
+      skipped: 0,
+    });
+    calls.anime.mockResolvedValue([
+      {
+        id: "anime-01",
+        category: "character",
+        name: "苏晚樱",
+        images: [{ filename: "front.png", sha256: "b".repeat(64) }],
+      },
+    ]);
+    calls.deleteLinked.mockResolvedValue({
+      linked: true,
+      roles: [],
+      skipped: 0,
+    });
+    calls.deleteAnime.mockResolvedValue({ ok: true, items: [] });
+    let hidden: string[] = [];
+    const lib = colabOneDramaLibrary(
+      () => [],
+      {},
+      false,
+      () => hidden,
+    );
+    await lib.scan();
+    lib.refresh();
+    await vi.waitFor(() => expect(lib.entries.value).toHaveLength(2));
+    expect(lib.entries.value[0].canDeleteSource).toBe(true);
+    expect(lib.entries.value[1].animeCastId).toBe("anime-01");
+
+    hidden = ["cast_01", "anime_anime-01"];
+    expect(
+      colabOneDramaEntries(
+        [colabOneLinkedDramaRole(profile)],
+        [],
+        [
+          {
+            role: {
+              id: "anime_anime-01",
+              name: "苏晚樱",
+              intro: "",
+              personality: "",
+              photos: [],
+            },
+            origin: "漫剧工坊",
+            animeCastId: "anime-01",
+            canDeleteSource: true,
+          },
+        ],
+        hidden,
+      ),
+    ).toHaveLength(0);
+
+    hidden = [];
+    await lib.deleteLinkedRole("cast_01");
+    expect(calls.deleteLinked).toHaveBeenCalledWith("cast_01");
+    await lib.deleteAnimeRole("anime-01");
+    expect(calls.deleteAnime).toHaveBeenCalledWith("anime-01");
+    expect(lib.entries.value).toHaveLength(0);
   });
 });

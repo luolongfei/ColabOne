@@ -7,6 +7,7 @@ import {
   PhCheck,
   PhFolderOpen,
   PhDotsThree,
+  PhEye,
   PhPencilSimple,
   PhTrash,
 } from "@phosphor-icons/vue";
@@ -24,15 +25,17 @@ const props = defineProps<{
   linked: boolean;
   loading: boolean;
   warning: string;
+  hiddenCount?: number;
 }>();
 const emit = defineEmits<{
   refresh: [];
   link: [];
   unlink: [];
   folders: [];
+  restoreHidden: [];
   choose: [role: ColabOneDramaRole, action: "view" | "join" | "edit"];
   remove: [id: string];
-  deleteRole: [role: ColabOneDramaRole];
+  deleteRole: [entry: ColabOneDramaEntry];
 }>();
 const search = ref("");
 const options = ref(false);
@@ -117,6 +120,14 @@ const visible = computed(() =>
       >
         断开关联
       </button>
+      <button
+        v-if="hiddenCount"
+        type="button"
+        class="co-btn co-small co-quiet"
+        @click="emit('restoreHidden')"
+      >
+        恢复已移除角色（{{ hiddenCount }}）
+      </button>
       <p v-if="desktop" class="co-hint">
         关联后每次打开都会读取最新定妆。更换或断开关联不会改动原图和已有工程。
       </p>
@@ -129,77 +140,84 @@ const visible = computed(() =>
     >
       <article
         class="co-library-person"
-        v-for="{ role, origin, preview } in visible"
-        :key="role.id"
+        v-for="entry in visible"
+        :key="entry.role.id"
       >
         <button
           class="co-person-main"
-          :aria-label="'查看' + role.name + '的全部定妆照'"
-          @click="emit('choose', role, 'view')"
+          :aria-label="'查看' + entry.role.name + '的全部定妆照'"
+          @click="emit('choose', entry.role, 'view')"
         >
           <span class="co-photo">
             <img
-              v-if="photos[role.photos[0]] || preview"
-              :src="photos[role.photos[0]] || preview"
+              v-if="photos[entry.role.photos[0]] || entry.preview"
+              :src="photos[entry.role.photos[0]] || entry.preview"
               alt=""
               decoding="async"
               loading="lazy"
             />
             <PhUser v-else :size="40" />
-            <span v-if="selected(role)" class="co-chosen-label"
+            <span v-if="selected(entry.role)" class="co-chosen-label"
               ><PhCheck weight="bold" />本剧已选</span
             >
           </span>
           <span class="co-person-info">
-            <strong>{{ role.name }}</strong>
+            <strong>{{ entry.role.name }}</strong>
             <span class="co-meta"
-              >{{ origin }} · {{ role.photos.length }} 张照片</span
+              >{{ entry.origin }} · {{ entry.role.photos.length }} 张照片</span
             >
           </span>
         </button>
-        <div
-          class="co-row co-gap co-person-action"
-          v-if="cast || origin === '本机'"
-        >
+        <div class="co-row co-gap co-person-action">
           <template v-if="cast">
             <button
-              v-if="!selected(role)"
+              v-if="!selected(entry.role)"
+              type="button"
               class="co-btn co-small"
-              @click="emit('choose', role, 'join')"
+              @click="emit('choose', entry.role, 'join')"
             >
               <PhPlus />加入本剧
             </button>
             <button
-              v-else-if="changed(role)"
+              v-else-if="changed(entry.role)"
+              type="button"
               class="co-btn co-small"
-              @click="emit('choose', role, 'join')"
+              @click="emit('choose', entry.role, 'join')"
             >
               更新本剧定妆
             </button>
             <button
               v-else
+              type="button"
               class="co-btn co-quiet co-small"
-              @click="emit('remove', selected(role)!.id)"
+              @click="emit('remove', selected(entry.role)!.id)"
             >
               移出本剧
             </button>
           </template>
           <button
-            v-else
+            v-else-if="entry.origin === '本机'"
             type="button"
             class="co-btn co-quiet co-small"
-            @click="emit('choose', role, 'edit')"
+            @click="emit('choose', entry.role, 'edit')"
           >
             <PhPencilSimple />编辑库中角色
           </button>
           <button
-            v-if="origin === '本机'"
+            v-else
+            type="button"
+            class="co-btn co-quiet co-small"
+            @click="emit('choose', entry.role, 'view')"
+          >
+            <PhEye />查看定妆
+          </button>
+          <button
             type="button"
             class="co-btn co-tool co-role-delete"
-            :aria-label="'删除角色「' + role.name + '」'"
-            title="从角色库删除"
+            :aria-label="'删除角色「' + entry.role.name + '」'"
+            title="删除角色"
             aria-haspopup="dialog"
-            @click="emit('deleteRole', role)"
+            @click="emit('deleteRole', entry)"
           >
             <PhTrash :size="16" />
           </button>
@@ -310,7 +328,7 @@ const visible = computed(() =>
     padding-inline: 6px;
     background: var(--co-bg);
   }
-  & .co-person-action .co-role-delete {
+  & .co-person-action .co-tool.co-role-delete {
     flex: 0 0 auto;
     width: 34px;
     min-height: 34px;
@@ -319,10 +337,10 @@ const visible = computed(() =>
   }
   @media (pointer: coarse) {
     & .co-person-action .co-btn,
-    & .co-person-action .co-role-delete {
+    & .co-person-action .co-tool.co-role-delete {
       min-height: 40px;
     }
-    & .co-person-action .co-role-delete {
+    & .co-person-action .co-tool.co-role-delete {
       width: 40px;
     }
   }
@@ -356,7 +374,7 @@ const visible = computed(() =>
       padding: 0 8px 8px;
       gap: 6px;
     }
-    & .co-person-action .co-btn:not(.co-role-delete) {
+    & .co-person-action .co-btn:not(.co-tool) {
       padding-inline: 4px;
     }
   }

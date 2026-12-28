@@ -53,6 +53,7 @@ export interface ColabOneDramaCatalogRole {
   notes: string;
   personality: string;
   photos: ColabOneDramaCatalogPhoto[];
+  canDelete?: boolean;
 }
 
 export interface ColabOneDramaInbox {
@@ -688,6 +689,11 @@ export const ColabOneDesktop = {
    * and returns strictly redacted summaries to the WebView.
    */
   decryptMigrationPreview: bind<[string, string], ColabOneMigrationPreview>("ColabOneDesktop.DecryptMigrationPreview", (fileToken: string, password: string) => [fileToken, password]),
+  /**
+   * DeleteDramaLibraryRole permanently removes one character subdirectory from
+   * the linked costume library after explicit user confirmation in the desktop UI.
+   */
+  deleteDramaLibraryRole: bind<[string], ColabOneDramaCatalog>("ColabOneDesktop.DeleteDramaLibraryRole", (id: string) => [id]),
   /** DeleteOutputShare permanently removes an output gallery share link record and invalidates its active guests and password. */
   deleteOutputShare: bind<[string], ColabOneOutputShareListState>("ColabOneDesktop.DeleteOutputShare", (shareID: string) => [shareID]),
   /** DeleteWorkflowShare permanently removes a workflow share link record and invalidates its active guests. */

@@ -16,12 +16,42 @@
     color: light-dark(#b52828, #ff928e);
     background: light-dark(#ffeded, #47292c);
   }
-  & .co-person-action .co-role-delete:enabled:is(:hover, :focus-visible) {
+  &
+    .co-person-action
+    .co-tool.co-role-delete:enabled:is(:hover, :focus-visible) {
     border-color: color-mix(
       in srgb,
       light-dark(#b52828, #ff928e) 35%,
       transparent
     );
+  }
+  & .co-delete-dialog .co-delete-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 10px 12px;
+    border: 1px solid var(--co-line);
+    border-radius: 10px;
+    background: var(--co-surface);
+    font-size: 13px;
+    line-height: 1.5;
+    cursor: pointer;
+  }
+  & .co-delete-dialog .co-delete-option:has(input:checked) {
+    border-color: color-mix(
+      in srgb,
+      light-dark(#b52828, #ff928e) 45%,
+      var(--co-line)
+    );
+    background: light-dark(#fff5f5, #382326);
+    color: light-dark(#9a2222, #ffb4b0);
+  }
+  & .co-delete-dialog .co-delete-option input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    margin-top: 2px;
+    flex-shrink: 0;
+    accent-color: #c53232;
   }
   & :is(.co-delete-dialog, .co-drama-dialog) {
     width: min(420px, calc(100vw - 32px));

@@ -220,3 +220,113 @@ func TestColabOneDramaLibraryPhotoCannotFollowEscapingSymlink(t *testing.T) {
 		t.Fatal("photo link escaped the library")
 	}
 }
+
+func TestColabOneDramaLibraryDeleteRole(t *testing.T) {
+	d, root := colabOneDramaTestSource(t)
+	ctx := t.Context()
+	linDir := filepath.Join(root, "林知雨")
+	xuDir := filepath.Join(root, "许听澜")
+	colabOneDramaTestWrite(t, filepath.Join(linDir, "正面.png"), colabOneDramaTestPNG(t, 16))
+	colabOneDramaTestWrite(t, filepath.Join(linDir, "profile.json"), []byte(`{"name":"林知雨","photos":[{"path":"正面.png"}]}`))
+	colabOneDramaTestWrite(t, filepath.Join(xuDir, "正面.png"), colabOneDramaTestPNG(t, 16))
+	colabOneDramaTestWrite(t, filepath.Join(xuDir, "profile.json"), []byte(`{"name":"许听澜","photos":[{"path":"正面.png"}]}`))
+
+	c, err := d.DramaLibrary(ctx, "pick")
+	if err != nil || len(c.Roles) != 2 {
+		t.Fatalf("picked library = %+v, %v", c, err)
+	}
+	byName := make(map[string]ColabOneDramaCatalogRole)
+	for _, r := range c.Roles {
+		if !r.CanDelete {
+			t.Fatalf("expected subdirectory role %q to be deletable", r.Name)
+		}
+		byName[r.Name] = r
+	}
+	lin := byName["林知雨"]
+	xu := byName["许听澜"]
+
+	// Non-native caller must be rejected by the public binding.
+	if _, err := d.DeleteDramaLibraryRole(ctx, lin.ID); err == nil {
+		t.Fatal("non-native caller deleted a linked library role")
+	}
+	if _, err := os.Stat(linDir); err != nil {
+		t.Fatalf("rejected delete modified disk: %v", err)
+	}
+
+	// Reject arbitrary paths and unknown IDs.
+	for _, bad := range []string{"", ".", "..", "林知雨", "../林知雨", "unknown"} {
+		if _, err := d.deleteDramaLibraryRole(ctx, bad); err == nil {
+			t.Fatalf("accepted invalid delete target %q", bad)
+		}
+	}
+
+	// Authorized deletion removes only the confirmed role subdirectory and refreshes catalog.
+	updated, err := d.deleteDramaLibraryRole(ctx, lin.ID)
+	if err != nil || !updated.Linked || len(updated.Roles) != 1 || updated.Roles[0].ID != xu.ID {
+		t.Fatalf("after delete = %+v, %v", updated, err)
+	}
+	if _, err := os.Stat(linDir); !os.IsNotExist(err) {
+		t.Fatalf("deleted role dir still exists: %v", err)
+	}
+	if _, err := os.Stat(xuDir); err != nil {
+		t.Fatalf("sibling role dir disappeared: %v", err)
+	}
+	if _, err := d.DramaLibraryPhoto(lin.Photos[0].ID); err == nil {
+		t.Fatal("deleted role photo still resolved")
+	}
+	if _, err := d.DramaLibraryPhoto(xu.Photos[0].ID); err != nil {
+		t.Fatalf("sibling role photo failed: %v", err)
+	}
+}
+
+func TestColabOneDramaLibraryDeleteRejectsRootSymlinkAndChangedProfile(t *testing.T) {
+	// 1. Single-actor root folder cannot be deleted on disk.
+	d, root := colabOneDramaTestSource(t)
+	ctx := t.Context()
+	colabOneDramaTestWrite(t, filepath.Join(root, "actor.png"), colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(root, "profile.json"), []byte(`{"name":"Alex","photos":[{"path":"actor.png"}]}`))
+	c, err := d.DramaLibrary(ctx, "pick")
+	if err != nil || len(c.Roles) != 1 || c.Roles[0].CanDelete {
+		t.Fatalf("single-actor root should not be deletable: %+v, %v", c, err)
+	}
+	if _, err := d.deleteDramaLibraryRole(ctx, c.Roles[0].ID); err == nil {
+		t.Fatal("deleted single-actor library root")
+	}
+	if _, err := os.Stat(filepath.Join(root, "profile.json")); err != nil {
+		t.Fatalf("single-actor root was modified: %v", err)
+	}
+
+	// 2. Modified profile name (TOCTOU) must refuse deletion.
+	d2, root2 := colabOneDramaTestSource(t)
+	actorDir := filepath.Join(root2, "阿夏")
+	colabOneDramaTestWrite(t, filepath.Join(actorDir, "a.png"), colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(actorDir, "profile.json"), []byte(`{"name":"阿夏","photos":[{"path":"a.png"}]}`))
+	c2, err := d2.DramaLibrary(ctx, "pick")
+	if err != nil || len(c2.Roles) != 1 || !c2.Roles[0].CanDelete {
+		t.Fatalf("picked multi-actor library = %+v, %v", c2, err)
+	}
+	colabOneDramaTestWrite(t, filepath.Join(actorDir, "profile.json"), []byte(`{"name":"别人","photos":[{"path":"a.png"}]}`))
+	if _, err := d2.deleteDramaLibraryRole(ctx, c2.Roles[0].ID); err == nil {
+		t.Fatal("deleted directory whose profile changed after scan")
+	}
+	if _, err := os.Stat(actorDir); err != nil {
+		t.Fatalf("changed directory was removed: %v", err)
+	}
+
+	// 3. Swapping directory to a symlink after scan must refuse deletion and spare target.
+	outside := filepath.Join(t.TempDir(), "outside-actor")
+	colabOneDramaTestWrite(t, filepath.Join(outside, "a.png"), colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(outside, "profile.json"), []byte(`{"name":"阿夏","photos":[{"path":"a.png"}]}`))
+	if err := os.RemoveAll(actorDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, actorDir); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := d2.deleteDramaLibraryRole(ctx, c2.Roles[0].ID); err == nil {
+		t.Fatal("followed symlink during role deletion")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "profile.json")); err != nil {
+		t.Fatalf("outside symlink target was modified: %v", err)
+	}
+}

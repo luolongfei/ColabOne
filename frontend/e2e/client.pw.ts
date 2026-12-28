@@ -16491,26 +16491,79 @@ test("Short Drama Studio confirms character library deletions, preserves project
   await page.evaluate(() => {
     const w = window as any,
       prev = w.mygo.call;
+    const tiny =
+      "data:image/jpeg;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    w.__linkedRoles = [
+      {
+        id: "cast_linked",
+        name: "外部角色",
+        age: 24,
+        notes: "定妆库角色",
+        heightCm: 170,
+        personality: "沉稳",
+        canDelete: true,
+        photos: [{ id: "ref_linked", label: "01-头部环绕/01-正面.png" }],
+      },
+      {
+        id: "cast_root_only",
+        name: "单人根目录",
+        age: 25,
+        notes: "根目录角色",
+        heightCm: 168,
+        personality: "安静",
+        canDelete: false,
+        photos: [{ id: "ref_root", label: "01-头部环绕/01-正面.png" }],
+      },
+    ];
+    w.__animeItems = [
+      {
+        id: "anime-sakura",
+        kind: "character",
+        name: "苏晚樱",
+        thumbnail_data_url: tiny,
+        views: [
+          {
+            filename: "front.png",
+            sha256: "a".repeat(64),
+            data_url: tiny,
+          },
+        ],
+      },
+    ];
+    w.__deletedLinked = [];
+    w.__deletedAnime = [];
     w.mygo.call = async (method: string, ...args: any[]) => {
       if (method === "ColabOneDesktop.DramaLibrary") {
         return {
           linked: true,
           skipped: 0,
-          roles: [
-            {
-              id: "cast_linked",
-              name: "外部角色",
-              age: 24,
-              notes: "只读",
-              heightCm: 170,
-              personality: "沉稳",
-              photos: [{ id: "ref_linked", label: "01-头部环绕/01-正面.png" }],
-            },
-          ],
+          roles: w.__linkedRoles,
+        };
+      }
+      if (method === "ColabOneDesktop.DeleteDramaLibraryRole") {
+        w.__deletedLinked.push(args[0]);
+        w.__linkedRoles = w.__linkedRoles.filter((r: any) => r.id !== args[0]);
+        return {
+          linked: true,
+          skipped: 0,
+          roles: w.__linkedRoles,
         };
       }
       if (method === "ColabOneDesktop.DramaLibraryPhoto") {
-        return "data:image/jpeg;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        return tiny;
+      }
+      if (method === "ColabOneDesktop.Command") {
+        const req = args[0] || {};
+        if (req.action === "anime.cast.list") {
+          return JSON.stringify({ items: w.__animeItems });
+        }
+        if (req.action === "anime.cast.delete") {
+          w.__deletedAnime.push(req.payload?.id);
+          w.__animeItems = w.__animeItems.filter(
+            (r: any) => r.id !== req.payload?.id,
+          );
+          return JSON.stringify({ deleted: true, id: req.payload?.id });
+        }
       }
       return prev(method, ...args);
     };
@@ -16533,8 +16586,18 @@ test("Short Drama Studio confirms character library deletions, preserves project
     await studio.getByLabel("角色名", { exact: true }).fill(name);
     await click("保存到角色库");
   }
-  await expect(cards).toHaveCount(5);
-  await expect(cast("外部角色").locator(".co-role-delete")).toHaveCount(0);
+  await expect(cards).toHaveCount(7);
+  await expect(cast("外部角色").locator(".co-tool.co-role-delete")).toHaveCount(1);
+  await expect(
+    cast("外部角色").getByRole("button", { name: "查看定妆" }),
+  ).toBeVisible();
+  await expect(
+    cast("单人根目录").locator(".co-tool.co-role-delete"),
+  ).toHaveCount(1);
+  await expect(cast("苏晚樱").locator(".co-tool.co-role-delete")).toHaveCount(1);
+  await expect(
+    cast("苏晚樱").getByRole("button", { name: "查看定妆" }),
+  ).toBeVisible();
   const removeBtn = button("删除角色「林春」");
   await removeBtn.click();
   await expect(dialog).toHaveAccessibleName("删除角色「林春」？");
@@ -16544,23 +16607,84 @@ test("Short Drama Studio confirms character library deletions, preserves project
   await expect(removeBtn).toBeFocused();
   await removeBtn.click();
   await click("取消");
-  await expect(cards).toHaveCount(5);
+  await expect(cards).toHaveCount(7);
   await removeBtn.click();
   await click("确认删除");
-  await expect(cards).toHaveCount(4);
+  await expect(cards).toHaveCount(6);
   await expect(cast("林春")).toHaveCount(0);
   await studio.getByLabel("查看沈月的全部定妆照").click();
   await click("从角色库删除");
   await expect(dialog).toHaveAccessibleName("删除角色「沈月」？");
   await click("确认删除");
-  await expect(cards).toHaveCount(3);
+  await expect(cards).toHaveCount(5);
   await expect(cast("沈月")).toHaveCount(0);
   await cast("周舟").getByRole("button", { name: "编辑库中角色" }).click();
   await click("删除角色");
   await expect(dialog).toHaveAccessibleName("删除角色「周舟」？");
   await click("确认删除");
-  await expect(cards).toHaveCount(2);
+  await expect(cards).toHaveCount(4);
   await expect(cast("周舟")).toHaveCount(0);
+
+  // Default delete on linked & anime roles removes them from Short Drama Studio without deleting sources.
+  await click("删除角色「外部角色」");
+  await expect(dialog).toHaveAccessibleName("删除角色「外部角色」？");
+  const deleteDiskBox = dialog.getByRole("checkbox", {
+    name: "同时永久删除磁盘上该角色的定妆库文件夹",
+  });
+  await expect(deleteDiskBox).not.toBeChecked();
+  await click("确认删除");
+  await expect(cast("外部角色")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__deletedLinked)).toEqual([]);
+
+  await click("删除角色「苏晚樱」");
+  await expect(dialog).toHaveAccessibleName("删除角色「苏晚樱」？");
+  const deleteAnimeBox = dialog.getByRole("checkbox", {
+    name: "同时从漫剧工坊永久删除该角色",
+  });
+  await expect(deleteAnimeBox).not.toBeChecked();
+  await click("确认删除");
+  await expect(cast("苏晚樱")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__deletedAnime)).toEqual([]);
+
+  // Single-actor root role can still be removed from Short Drama Studio, without offering disk deletion.
+  await click("删除角色「单人根目录」");
+  await expect(dialog).toHaveAccessibleName("删除角色「单人根目录」？");
+  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+  await click("确认删除");
+  await expect(cast("单人根目录")).toHaveCount(0);
+
+  // Removed external roles remain hidden after reopen and can be restored from Manage Sources.
+  await click("关闭短剧片场");
+  await card.click();
+  await click("角色库");
+  await expect(cast("外部角色")).toHaveCount(0);
+  await expect(cast("苏晚樱")).toHaveCount(0);
+  await expect(cast("单人根目录")).toHaveCount(0);
+  await button("管理角色来源").click();
+  await click("恢复已移除角色（3）");
+  await expect(cast("外部角色")).toHaveCount(1);
+  await expect(cast("苏晚樱")).toHaveCount(1);
+  await expect(cast("单人根目录")).toHaveCount(1);
+
+  // Checking the permanent-delete checkbox removes the underlying source in 定妆库 / 漫剧工坊 too.
+  await click("删除角色「外部角色」");
+  await deleteDiskBox.check();
+  await expect(dialog).toContainText("无法恢复");
+  await click("确认删除");
+  await expect(cast("外部角色")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__deletedLinked)).toEqual([
+    "cast_linked",
+  ]);
+
+  await click("删除角色「苏晚樱」");
+  await deleteAnimeBox.check();
+  await expect(dialog).toContainText("无法恢复");
+  await click("确认删除");
+  await expect(cast("苏晚樱")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__deletedAnime)).toEqual([
+    "anime-sakura",
+  ]);
+
   await page.evaluate(() => {
     const put = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (...args) {
@@ -16609,7 +16733,9 @@ test("Short Drama Studio confirms character library deletions, preserves project
   await card.click();
   await click("角色库");
   await expect(cast("顾岚")).toHaveCount(0);
-  await expect(cast("外部角色")).toHaveCount(1);
+  await expect(cast("外部角色")).toHaveCount(0);
+  await expect(cast("苏晚樱")).toHaveCount(0);
+  await expect(cast("单人根目录")).toHaveCount(1);
   await click("返回我的工程");
   await studio.locator(".co-project-card.is-recent").click();
   await expect(studio.locator(".co-actor")).toContainText("顾岚");
