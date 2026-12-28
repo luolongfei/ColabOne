@@ -52,6 +52,18 @@ def test_script_rejects_unsupported_commands_and_invalid_frames(invalid):
         _run(scene + invalid)
 
 
+def test_cutaway_tracks_props_without_inventing_a_performer():
+    plan = {"count": 0, "seconds": 2, "start": 25, "end": 60,
+            "script": 'box("door",(t,1,1),(1,.1,2),(.4,.4,.4))\ncamera((0,-3+t,1),(0,0,1),42)'}
+    frames = timeline.colabone_timeline(plan)
+    assert all(not cast for cast, _, _ in frames)
+    assert frames[24][1]["door"][1][0] == (1, 1, 1)
+    assert frames[24][2][0] == (0, -2, 1)
+    plan["script"] += "\nactor(1,(0,0,0),0)"
+    with pytest.raises(timeline.ColabOneTimelineError):
+        timeline.colabone_timeline(plan)
+
+
 def test_script_needs_one_camera_and_all_actors():
     with pytest.raises(timeline.ColabOneTimelineError):
         _run("actor(1,(0,0,0),0)")

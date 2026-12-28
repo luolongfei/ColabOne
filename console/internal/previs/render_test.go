@@ -47,6 +47,21 @@ func TestColabOnePlanBounds(t *testing.T) {
 	}
 }
 
+func TestColabOneEmptySetRequiresScript(t *testing.T) {
+	p := ColabOnePrevisPlan{Seconds: 3, Start: 25, End: 65, Script: "camera((0,-3,1),(0,0,1),48)"}
+	if !p.Valid() || !strings.Contains(p.renderer(), "colabone_timeline(plan)") {
+		t.Fatal("empty set must use the scripted renderer")
+	}
+	p.Count = -1
+	if p.Valid() {
+		t.Fatal("negative cast size accepted")
+	}
+	p.Count, p.Script = 0, ""
+	if p.Valid() {
+		t.Fatal("a preset requires a performer")
+	}
+}
+
 func TestColabOneCustomTimelineIsData(t *testing.T) {
 	p := ColabOnePrevisPlan{Count: 2, Seconds: 5, Start: 47, End: 58, Script: "x = 11.0234812"}
 	if !p.Valid() || strings.Contains(p.renderer(), p.Script) || !strings.Contains(p.renderer(), "colabone_timeline(plan)") || strings.Contains(p.renderer(), "def object_center") {

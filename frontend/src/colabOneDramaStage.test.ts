@@ -16,7 +16,10 @@ import {
   colabOneStageRead,
 } from "./colabOneDramaStage";
 import { colabOneDramaFile, colabOneOpenDramaFile } from "./colabOneDramaFile";
-import { colabOneDramaMotionIssue } from "./colabOneDramaMotion";
+import {
+  colabOneDramaMotionIssue,
+  colabOneNextDramaRehearsal,
+} from "./colabOneDramaMotion";
 import {
   colabOneRunDramaDirector,
   colabOneDirectorObservation,
@@ -345,6 +348,73 @@ it("repairs only fresh invalid scripts once and never submits a failed clip", as
   ).rejects.toThrow("位置错误");
   expect(write).toHaveBeenCalledTimes(2);
 });
+it("rehearses empty sets with a camera and props only, never a dummy actor", async () => {
+  const { plan, host, media, payload } = setup();
+  const empty = colabOneDramaShot("cutaway");
+  Object.assign(empty, {
+    seconds: 3,
+    desc: "雨伞在空巷里翻滚",
+    camera: "跟随",
+  });
+  plan.shots = [empty];
+  expect((await colabOneStageShots(host)).skipped).toBe(1);
+  expect(host.render).not.toHaveBeenCalled();
+  const write = vi.fn(async (_request: unknown) => ({
+    ...written,
+    beat: "沿街滚动",
+    script: [
+      'ball("umbrella",(t,0,.3),(.6,.6,.6),(1,0,0))',
+      "camera((t,-4,1),(t,0,.5),45)",
+    ],
+  }));
+  const result = await colabOneStageShots({ ...host, write });
+  expect(result.pending).toEqual([0]);
+  expect(write.mock.calls[0][0]).toMatchObject({ actors: [] });
+  expect(empty.stage?.layout).toMatchObject({ count: 0, lead: 0, partner: 0 });
+  expect(payload).toThrow("预览并确认");
+  const { project } = await colabOneOpenDramaFile(
+    colabOneDramaFile(plan, media),
+    new Set(),
+    [],
+  );
+  expect(project.shots[0].stage?.layout.script).toEqual(
+    empty.stage?.layout.script,
+  );
+  empty.motion!.enabled = true;
+  expect(payload().shots[0]).toMatchObject({
+    motion_video: media.render1,
+    cast_images: [],
+  });
+  await colabOneStageShots(host, "render", 0);
+  expect(host.render).toHaveBeenCalledTimes(2);
+  expect(empty.motion!.enabled).toBe(false);
+  empty.excludeCast = true;
+  empty.kind = "shot";
+  empty.cast = ["r0"];
+  await colabOneStageShots({ ...host, write });
+  expect(write.mock.calls[1][0]).toMatchObject({ actors: [] });
+});
+
+it("visits only pending current clips and never approves the next one", async () => {
+  const { plan, host } = setup();
+  const shots = Array.from({ length: 7 }, (_, i) => ({
+    ...plan.shots[0],
+    id: "visit" + i,
+  }));
+  plan.shots = shots;
+  await colabOneStageShots(host);
+  shots[1].stage!.use = false;
+  shots[2].motion!.enabled = true;
+  shots[3].desc += "另一角度";
+  shots[4].locked = true;
+  delete shots[5].motion!.generated;
+  expect(colabOneNextDramaRehearsal(shots[0], plan)).toBe(6);
+  expect(shots[6].motion!.enabled).toBe(false);
+  expect(colabOneNextDramaRehearsal(shots[6], plan)).toBe(0);
+  shots[0].motion!.enabled = true;
+  expect(colabOneNextDramaRehearsal(shots[6], plan)).toBeUndefined();
+});
+
 it("respects the writer's skip and does not interpret a broken reply as a preset", async () => {
   const { host } = setup();
   const result = await colabOneStageShots({

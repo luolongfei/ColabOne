@@ -15,6 +15,7 @@ import {
 import {
   colabOneDramaMotionSource,
   colabOneDramaStageReady,
+  colabOneNextDramaRehearsal,
 } from "./colabOneDramaMotion";
 const props = defineProps<{
   shot: ColabOneDramaShot;
@@ -25,6 +26,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   checkpoint: [];
+  inspect: [index: number];
   stage: [mode: ColabOneStageMode];
 }>();
 const actors = computed(() => colabOneStageActors(props.shot, props.plan));
@@ -44,6 +46,15 @@ const approved = computed(
   () => rendered.value && stage.value?.use && props.shot.motion?.enabled,
 );
 const revision = ref("");
+const nextReview = computed(() =>
+  colabOneNextDramaRehearsal(props.shot, props.plan),
+);
+function approveAndContinue() {
+  const next = nextReview.value;
+  if (next === undefined || !props.loaded || !rendered.value) return;
+  use(true);
+  emit("inspect", next);
+}
 watch(
   () => [props.shot.id, props.shot.motion?.key],
   () => {
@@ -141,14 +152,16 @@ function use(on: boolean) {
     <div class="co-row co-gap">
       <strong>{{ ai ? "AI 导演" : "本地调度" }}</strong>
       <button
-        v-if="eligible"
+        v-if="eligible && (ai || actors.length)"
         class="co-btn co-small"
         @click="emit('stage', 'decide')"
       >
         {{ stage ? "重新判断本镜" : "判断并预演本镜" }}
       </button>
       <button
-        v-if="eligible && (!stage || !stage.use || stage.notes)"
+        v-if="
+          eligible && actors.length && (!stage || !stage.use || stage.notes)
+        "
         class="co-btn co-small co-quiet"
         @click="emit('stage', 'preset')"
       >
@@ -165,10 +178,17 @@ function use(on: boolean) {
       }}</span>
     </div>
     <p v-if="!eligible && native && !shot.locked" class="co-hint">
-      自动预演支持 1 至 4 名出镜角色、2 至 14 秒且有画面描述的人物镜头。
+      自动预演支持有画面描述的 2 至 14 秒空镜或 1 至 4 人的镜头。
     </p>
     <p v-if="stage" class="co-hint">
       {{ stage.method === "ai" ? "导演判断" : "本地判断" }} · {{ stage.reason }}
+    </p>
+    <p v-else-if="eligible && !actors.length" class="co-hint">
+      {{
+        ai
+          ? "导演可单独编排空镜的场景、道具和机位。"
+          : "配置文字服务后可编排空镜，也可直接导入白模视频。"
+      }}
     </p>
     <p v-else-if="eligible" class="co-hint">
       {{
@@ -351,6 +371,14 @@ function use(on: boolean) {
           @click="use(true)"
         >
           确认白模用于 H3
+        </button>
+        <button
+          v-if="rendered && !approved && stage.use && nextReview !== undefined"
+          class="co-btn co-small"
+          :disabled="!loaded"
+          @click="approveAndContinue"
+        >
+          确认本镜并查看第 {{ nextReview + 1 }} 镜
         </button>
         <button v-if="stage.use" class="co-btn co-small" @click="use(false)">
           跳过本镜白模

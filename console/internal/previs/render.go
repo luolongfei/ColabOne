@@ -57,7 +57,7 @@ type ColabOnePrevisPlan struct {
 }
 
 func (p ColabOnePrevisPlan) Valid() bool {
-	if p.Count < 1 || p.Count > 4 || p.Seconds < 2 || p.Seconds > 14 ||
+	if p.Count < 0 || p.Count > 4 || p.Seconds < 2 || p.Seconds > 14 ||
 		p.Start < 10 || p.Start > 86 || p.End > 90 || p.End < p.Start+4 {
 		return false
 	}
@@ -66,7 +66,7 @@ func (p ColabOnePrevisPlan) Valid() bool {
 			!strings.ContainsRune(p.Script, 0) && strings.TrimSpace(p.Script) != "" &&
 			strings.Count(p.Script, "\n") < 256
 	}
-	if p.Lead < 1 || p.Lead > p.Count || p.Gap < 85 || p.Gap > 220 ||
+	if p.Count == 0 || p.Lead < 1 || p.Lead > p.Count || p.Gap < 85 || p.Gap > 220 ||
 		p.Travel < 0 || p.Travel > 250 || p.Move < 0 || p.Move > 100 {
 		return false
 	}

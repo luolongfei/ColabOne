@@ -82,29 +82,28 @@ const record = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === "object" && !Array.isArray(v);
 
 export function colabOneStageActors(s: Shot, p: Plan) {
-  return colabOneDramaBeatCast(s, p.roles);
+  return s.excludeCast ? [] : colabOneDramaBeatCast(s, p.roles);
 }
 export function colabOneStageEligible(s: Shot, p: Plan) {
   if (
     s.locked ||
-    s.excludeCast ||
     s.kind === "card" ||
-    s.kind === "cutaway" ||
     s.seconds < 2 ||
     s.seconds > 14 ||
     !s.desc.trim()
   )
     return false;
   const count = colabOneStageActors(s, p).length;
+  if (s.excludeCast || s.kind === "cutaway") return count === 0;
   return count > 0 && count <= 4;
 }
 function valid(v: Record<string, unknown>) {
   if (
-    !within(v.count, 1, 4) ||
+    !within(v.count, 0, 4) ||
     typeof v.portrait !== "boolean" ||
     !within(v.seconds, 2, 14) ||
-    !within(v.lead, 1, v.count) ||
-    (v.count === 1
+    (v.count === 0 ? v.lead !== 0 : !within(v.lead, 1, v.count)) ||
+    (v.count < 2
       ? v.partner !== 0
       : !within(v.partner, 1, v.count) || v.lead === v.partner)
   )
@@ -180,10 +179,9 @@ export function colabOneStageRead(v: unknown): ColabOneDramaStage {
 export function colabOneStageDefault(s: Shot, p: Plan): ColabOneDramaStage {
   const roles = colabOneStageActors(s, p);
   const count = roles.length;
-  const lead = Math.max(
-    1,
-    roles.findIndex((r) => r.name === s.setup?.initiator) + 1,
-  );
+  const lead = count
+    ? Math.max(1, roles.findIndex((r) => r.name === s.setup?.initiator) + 1)
+    : 0;
   const other = roles.findIndex((r) => r.name === s.setup?.recipient) + 1;
   const partner =
     count < 2 ? 0 : other && other !== lead ? other : lead === 1 ? 2 : 1;
@@ -197,7 +195,7 @@ export function colabOneStageDefault(s: Shot, p: Plan): ColabOneDramaStage {
     .replace(/“[^”]*”|「[^」]*」|"[^"]*"/g, "");
   const beat = colabOneDramaBeatFor(s)?.name;
   let action: keyof typeof colabOneStageOptions.action = "hold";
-  if (!/不要|没有|并未|不许|未能|假装/.test(text)) {
+  if (count && !/不要|没有|并未|不许|未能|假装/.test(text)) {
     if (
       count > 1 &&
       (beat === "道具交接" ||
@@ -235,8 +233,9 @@ export function colabOneStageDefault(s: Shot, p: Plan): ColabOneDramaStage {
             ? "push"
             : "static";
   const use =
-    !["hold", "turn"].includes(action) ||
-    ["arc", "track", "pan"].includes(camera);
+    count > 0 &&
+    (!["hold", "turn"].includes(action) ||
+      ["arc", "track", "pan"].includes(camera));
   const [start, end] =
     s.beatRange ??
     colabOneDramaBeatRange(s) ??
@@ -282,9 +281,11 @@ export function colabOneStageDefault(s: Shot, p: Plan): ColabOneDramaStage {
   });
   return {
     use,
-    reason: use
-      ? "预演人物调度、动作节拍和镜头轨迹。"
-      : "当前镜头可直接拍摄，无需额外走位参考。",
+    reason: !count
+      ? "空镜可用导演脚本预演场景、道具和机位。"
+      : use
+        ? "预演人物调度、动作节拍和镜头轨迹。"
+        : "当前镜头可直接拍摄，无需额外走位参考。",
     method: "local",
     layout,
     source: colabOneDramaMotionSource(s, p),
@@ -499,6 +500,15 @@ export async function colabOneStageShots(
     const compose = !same || mode === "decide" || mode === "preset" || !!edit;
     const writing =
       compose && host.write && mode !== "preset" && mode !== "render";
+    // Empty sets have no performer to bind to a local pose preset.
+    if (
+      !colabOneStageActors(s, plan).length &&
+      !writing &&
+      (compose || !s.stage?.layout.script)
+    ) {
+      skipped++;
+      continue;
+    }
     if (edit && !host.write) throw new Error("请先配置片场的文字服务。");
     if (writing) await write();
     else if (compose) install(colabOneStageDefault(s, plan));
