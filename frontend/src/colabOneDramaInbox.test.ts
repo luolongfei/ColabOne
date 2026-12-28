@@ -182,3 +182,20 @@ it("rejects oversized, changed and truncated transfers independently", async () 
   expect(await run()).toMatchObject({ added: 1, failed: 4 });
   expect(db.save).toHaveBeenCalledOnce();
 });
+
+it("does not restore previously deleted library actors from older projects", async () => {
+  const { run, desk, previous } = await example();
+  previous.roles = [
+    {
+      id: "deleted-role",
+      name: "已删角色",
+      intro: "",
+      personality: "",
+      photos: [],
+    },
+  ];
+  desk.library = [];
+  desk.librarySeeded = true;
+  expect(await run()).toMatchObject({ added: 1, failed: 0 });
+  expect(desk.library.map((r) => r.name)).toEqual(["林夏"]);
+});

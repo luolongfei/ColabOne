@@ -202,6 +202,7 @@ const desk = ref<ColabOneDramaDesk>({
   current: "",
   projects: [],
   library: [],
+  librarySeeded: true,
   text: "auto",
   image: "auto",
 });
@@ -283,8 +284,11 @@ const panelTitles = {
 type Panel = keyof typeof panelTitles | "";
 const panel = ref<Panel>(""),
   advanced = ref(false);
+type ColabOneDramaDeleteTarget =
+  | { kind: "project"; project: ColabOneDramaProject }
+  | { kind: "role"; role: ColabOneDramaRole };
 const deleteDialog = ref<HTMLDialogElement>();
-const deleteTarget = ref<ColabOneDramaProject>();
+const deleteTarget = ref<ColabOneDramaDeleteTarget>();
 const deleting = ref(false);
 const deleteError = ref("");
 const currentTask = computed({
@@ -382,9 +386,19 @@ onMounted(async () => {
     }
   }
   if (disposed) return;
-  ready.value = true;
-  for (const project of desk.value.projects)
-    colabOneKeepDramaCast(desk.value, project.roles);
+  if (!desk.value.librarySeeded) {
+    const before = desk.value.library.length;
+    for (const project of desk.value.projects)
+      colabOneKeepDramaCast(desk.value, project.roles);
+    desk.value.librarySeeded = true;
+    ready.value = true;
+    if (desk.value.library.length !== before && canSave) {
+      dirty = true;
+      void save();
+    }
+  } else {
+    ready.value = true;
+  }
 });
 onBeforeUnmount(() => {
   disposed = true;
@@ -477,21 +491,36 @@ function switchProject(id?: string) {
 }
 async function askDeleteProject(id: string) {
   if (busy.value || deleteDialog.value?.open) return;
-  deleteTarget.value = desk.value.projects.find((item) => item.id === id);
-  if (!deleteTarget.value) return;
+  const project = desk.value.projects.find((item) => item.id === id);
+  if (!project) return;
+  deleteTarget.value = { kind: "project", project };
   deleteError.value = "";
   await nextTick();
   deleteDialog.value?.showModal();
 }
-function cancelDeleteProject() {
+async function askDeleteLibraryRole(role: ColabOneDramaRole) {
+  if (busy.value || deleteDialog.value?.open) return;
+  const saved = desk.value.library.find((item) => item.id === role.id);
+  if (!saved) return;
+  deleteTarget.value = { kind: "role", role: saved };
+  deleteError.value = "";
+  await nextTick();
+  deleteDialog.value?.showModal();
+}
+function cancelDelete() {
   if (deleting.value) return;
   deleteDialog.value?.close();
   deleteTarget.value = undefined;
 }
-async function deleteProject() {
+async function confirmDelete() {
   const target = deleteTarget.value;
+  if (!target) return;
+  if (target.kind === "project") return deleteProject(target.project);
+  return deleteLibraryRole(target.role);
+}
+async function deleteProject(target: ColabOneDramaProject) {
   const previous = desk.value;
-  if (!target || busy.value || !previous.projects.includes(target)) return;
+  if (busy.value || !previous.projects.includes(target)) return;
   const current = previous.current === target.id;
   const next = {
     ...previous,
@@ -500,6 +529,7 @@ async function deleteProject() {
   };
   // Commit the new list and its referenced photos together. A pending autosave
   // must not write the old list back while this transaction is in flight.
+  clearTimeout(saveTimer);
   deleting.value = true;
   busy.value = "正在删除工程";
   deleteError.value = "";
@@ -517,10 +547,52 @@ async function deleteProject() {
     if (dirty) void save();
   }
   if (disposed) return;
-  cancelDeleteProject();
+  cancelDelete();
   if (current) history.value = [];
   if (!home.value) projectHome();
   toast("已删除工程《" + (target.title.trim() || "未命名短剧") + "》");
+}
+async function deleteLibraryRole(target: ColabOneDramaRole) {
+  const previous = desk.value;
+  if (busy.value || !previous.library.some((item) => item.id === target.id))
+    return;
+  const next: ColabOneDramaDesk = {
+    ...previous,
+    librarySeeded: true,
+    library: previous.library.filter((item) => item.id !== target.id),
+  };
+  // Commit the updated library and reclaim unreferenced photos atomically.
+  clearTimeout(saveTimer);
+  deleting.value = true;
+  busy.value = "正在删除角色";
+  deleteError.value = "";
+  try {
+    if (canSave) await db.save(next, photos);
+    desk.value = next;
+    dirty = false;
+    if (canSave) saveState.value = "已保存到本机";
+  } catch {
+    deleteError.value = "本机存储写入失败，角色已保留。请重试。";
+    return;
+  } finally {
+    deleting.value = false;
+    busy.value = "";
+    if (dirty) void save();
+  }
+  if (disposed) return;
+  protectLibraryEdits();
+  cancelDelete();
+  if (
+    (panel.value === "library" &&
+      libraryDetails.value &&
+      selectedLibraryRole.value?.id === target.id) ||
+    (panel.value === "actor" &&
+      actorInLibrary.value &&
+      actor.value.id === target.id)
+  ) {
+    library();
+  }
+  toast("已从角色库删除「" + target.name + "」");
 }
 const projectInput = ref<HTMLInputElement>();
 async function importProject(file?: File) {
@@ -597,6 +669,11 @@ const actor = ref<ColabOneDramaRole>({
 });
 const selectedPic = ref(0);
 const actorInLibrary = ref(false);
+const editingLibraryRole = computed(() =>
+  actorInLibrary.value
+    ? desk.value.library.find((r) => r.id === actor.value.id)
+    : undefined,
+);
 const roleInput = ref<HTMLInputElement>(),
   folderInput = ref<HTMLInputElement>(),
   shotInput = ref<HTMLInputElement>(),
@@ -873,6 +950,13 @@ const currentActor = (a: ColabOneDramaRole) =>
 const libraryEntries = catalog.entries;
 const selectedLibraryRole = ref<ColabOneDramaRole>();
 const libraryDetails = ref(false);
+const selectedLibraryEntry = computed(() =>
+  libraryDetails.value && selectedLibraryRole.value
+    ? libraryEntries.value.find(
+        (item) => item.role.id === selectedLibraryRole.value!.id,
+      )
+    : undefined,
+);
 async function useLibraryRole(
   r: ColabOneDramaRole,
   action: "view" | "join" | "create" | "edit",
@@ -2639,9 +2723,13 @@ async function runDirector(
     cast: (plan, w) => directorCast(plan, w, signal),
     commit: (plan) => {
       current();
+      const existing = new Set(p.value.roles.map((r) => r.id));
       checkpoint();
       restore(plan);
-      colabOneKeepDramaCast(desk.value, plan.roles);
+      colabOneKeepDramaCast(
+        desk.value,
+        plan.roles.filter((r) => !existing.has(r.id)),
+      );
       go(1);
     },
     request: (mode, input, images) => {
@@ -3254,6 +3342,7 @@ const clock = (time: number) =>
                   @folders="folderInput?.click()"
                   @choose="useLibraryRole"
                   @remove="removeRole($event, true)"
+                  @delete-role="askDeleteLibraryRole"
                 />
                 <ColabOneDramaGallery
                   v-else
@@ -3338,6 +3427,15 @@ const clock = (time: number) =>
                       "
                     >
                       <PhPlay />用这张试镜
+                    </button>
+                    <button
+                      v-if="selectedLibraryEntry?.origin === '本机'"
+                      type="button"
+                      class="co-btn co-small co-quiet co-role-delete"
+                      aria-haspopup="dialog"
+                      @click="askDeleteLibraryRole(selectedLibraryEntry.role)"
+                    >
+                      <PhTrash />从角色库删除
                     </button>
                   </div>
                   <p v-if="r.intro" class="co-hint">{{ r.intro }}</p>
@@ -3520,15 +3618,26 @@ const clock = (time: number) =>
                         ? "只修改本剧的人设和妆造。"
                         : "保存后可以在其他工程复用。"
                   }}</span>
-                  <button class="co-btn co-primary" @click="saveActor">
-                    <PhCheck />{{
-                      actorInLibrary
-                        ? "保存到角色库"
-                        : p.roles.some((r) => r.id === actor.id)
-                          ? "保存本剧角色"
-                          : "保存并加入本剧"
-                    }}
-                  </button>
+                  <div class="co-row co-gap">
+                    <button
+                      v-if="editingLibraryRole"
+                      type="button"
+                      class="co-btn co-quiet co-role-delete"
+                      aria-haspopup="dialog"
+                      @click="askDeleteLibraryRole(editingLibraryRole)"
+                    >
+                      <PhTrash />删除角色
+                    </button>
+                    <button class="co-btn co-primary" @click="saveActor">
+                      <PhCheck />{{
+                        actorInLibrary
+                          ? "保存到角色库"
+                          : p.roles.some((r) => r.id === actor.id)
+                            ? "保存本剧角色"
+                            : "保存并加入本剧"
+                      }}
+                    </button>
+                  </div>
                 </div>
               </section>
               <section v-else-if="!panel && p.step === 0">
@@ -5438,40 +5547,60 @@ const clock = (time: number) =>
           class="co-delete-dialog"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="co-project-delete-title"
-          aria-describedby="co-project-delete-scope"
-          @cancel.stop.prevent="cancelDeleteProject"
-          @click.self="cancelDeleteProject"
+          aria-labelledby="co-delete-dialog-title"
+          aria-describedby="co-delete-dialog-scope"
+          @cancel.stop.prevent="cancelDelete"
+          @click.self="cancelDelete"
         >
           <div v-if="deleteTarget" class="co-stack">
-            <h3 id="co-project-delete-title">
-              删除工程《{{ deleteTarget.title.trim() || "未命名短剧" }}》？
-            </h3>
-            <p id="co-project-delete-scope">
-              本机的剧本、分镜和版本记录将一并删除，无法撤销。其他工程、角色库、作品库视频和已导出的文件都会保留。
-            </p>
-            <p
-              v-if="deleteTarget.versions.some(inProgress)"
-              class="co-delete-warning"
-            >
-              这个工程还有生成任务。删除后任务仍会继续，可在工作流队列中取消。
-            </p>
+            <template v-if="deleteTarget.kind === 'project'">
+              <h3 id="co-delete-dialog-title">
+                删除工程《{{
+                  deleteTarget.project.title.trim() || "未命名短剧"
+                }}》？
+              </h3>
+              <p id="co-delete-dialog-scope">
+                本机的剧本、分镜和版本记录将一并删除，无法撤销。其他工程、角色库、作品库视频和已导出的文件都会保留。
+              </p>
+              <p
+                v-if="deleteTarget.project.versions.some(inProgress)"
+                class="co-delete-warning"
+              >
+                这个工程还有生成任务。删除后任务仍会继续，可在工作流队列中取消。
+              </p>
+            </template>
+            <template v-else>
+              <h3 id="co-delete-dialog-title">
+                删除角色「{{ deleteTarget.role.name }}」？
+              </h3>
+              <p id="co-delete-dialog-scope">
+                将从本机角色库删除该角色及本机定妆照，无法撤销。已有工程中已选用的角色、分镜和成片都会保留。
+              </p>
+              <p
+                v-if="catalog.hasAnimeRole(deleteTarget.role.id)"
+                class="co-delete-warning"
+              >
+                该角色同时存在于漫剧工坊。删除本机副本后，仍会显示漫剧工坊中的原角色。
+              </p>
+            </template>
             <p v-if="deleteError" role="alert" class="co-delete-warning">
               {{ deleteError }}
             </p>
             <div class="co-row co-end">
               <button
+                type="button"
                 class="co-btn"
                 autofocus
                 :disabled="deleting"
-                @click="cancelDeleteProject"
+                @click="cancelDelete"
               >
                 取消
               </button>
               <button
+                type="button"
                 class="co-btn co-confirm-delete"
                 :disabled="deleting"
-                @click="deleteProject"
+                @click="confirmDelete"
               >
                 {{ deleting ? "正在删除…" : "确认删除" }}
               </button>

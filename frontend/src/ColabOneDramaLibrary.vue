@@ -8,6 +8,7 @@ import {
   PhFolderOpen,
   PhDotsThree,
   PhPencilSimple,
+  PhTrash,
 } from "@phosphor-icons/vue";
 import type { ColabOneDramaRole } from "./colabOneShortDrama";
 import {
@@ -31,6 +32,7 @@ const emit = defineEmits<{
   folders: [];
   choose: [role: ColabOneDramaRole, action: "view" | "join" | "edit"];
   remove: [id: string];
+  deleteRole: [role: ColabOneDramaRole];
 }>();
 const search = ref("");
 const options = ref(false);
@@ -184,10 +186,22 @@ const visible = computed(() =>
           </template>
           <button
             v-else
+            type="button"
             class="co-btn co-quiet co-small"
             @click="emit('choose', role, 'edit')"
           >
             <PhPencilSimple />编辑库中角色
+          </button>
+          <button
+            v-if="origin === '本机'"
+            type="button"
+            class="co-btn co-tool co-role-delete"
+            :aria-label="'删除角色「' + role.name + '」'"
+            title="从角色库删除"
+            aria-haspopup="dialog"
+            @click="emit('deleteRole', role)"
+          >
+            <PhTrash :size="16" />
           </button>
         </div>
       </article>
@@ -286,12 +300,31 @@ const visible = computed(() =>
     font-size: 16px;
   }
   & .co-person-action {
+    flex-wrap: nowrap;
     padding: 0 12px 12px;
   }
   & .co-person-action .co-btn {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     min-height: 34px;
+    padding-inline: 6px;
     background: var(--co-bg);
+  }
+  & .co-person-action .co-role-delete {
+    flex: 0 0 auto;
+    width: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-color: var(--co-line);
+  }
+  @media (pointer: coarse) {
+    & .co-person-action .co-btn,
+    & .co-person-action .co-role-delete {
+      min-height: 40px;
+    }
+    & .co-person-action .co-role-delete {
+      width: 40px;
+    }
   }
   & .co-library-person .co-chosen-label {
     display: inline-flex;
@@ -321,8 +354,9 @@ const visible = computed(() =>
     }
     & .co-person-action {
       padding: 0 8px 8px;
+      gap: 6px;
     }
-    & .co-person-action .co-btn {
+    & .co-person-action .co-btn:not(.co-role-delete) {
       padding-inline: 4px;
     }
   }

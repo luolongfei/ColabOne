@@ -1947,7 +1947,7 @@ test("multi-instance cards display separate specs, switch workspace, start new G
         shape: "STANDARD",
         location: {
           country: "TW",
-          country_name: "中国台湾",
+          country_name: "台湾",
           region: "彰化",
           zone: "asia-east1-c",
         },
@@ -1967,7 +1967,7 @@ test("multi-instance cards display separate specs, switch workspace, start new G
   await expect(list).toContainText("已装载 Gemma-4-31B");
   await expect(list).toContainText("其他来源");
   await expect(list).toContainText("新加坡");
-  await expect(list).toContainText("中国台湾 · 彰化");
+  await expect(list).toContainText("台湾 · 彰化");
   await expect(list.locator("svg.co-flag-icon")).toHaveCount(3);
   await expect(antSelect(page, "当前工作实例")).toBeVisible();
 
@@ -1982,7 +1982,7 @@ test("multi-instance cards display separate specs, switch workspace, start new G
   const extCard = list.locator(".co-instance-card", { hasText: "m-s-external" });
   await extCard.getByRole("button", { name: "单独停止", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await expect(dialog).toContainText("中国台湾");
+  await expect(dialog).toContainText("台湾");
   await expect(dialog.locator("svg.co-flag-icon")).toHaveCount(3);
   await expect(
     dialog.getByRole("button", { name: "确认停止所选（1）" }),
@@ -16472,6 +16472,148 @@ test("Short Drama Studio keeps the project on disk when a confirmed delete fails
   await click("删除工程《未命名短剧》");
   await click("确认删除");
   await expect(studio.getByText("开始第一部短剧")).toBeVisible();
+});
+
+test("Short Drama Studio confirms character library deletions, preserves project casts and recovers from failed saves", async ({
+  page,
+}) => {
+  const { studio, card } = await openShortDramaStudio(page);
+  const button = (name: string) =>
+    studio.getByRole("button", { name, exact: true });
+  const click = (name: string) => button(name).click();
+  const cards = studio.locator(".co-library-person");
+  const cast = (name: string) => cards.filter({ hasText: name });
+  const dialog = studio.getByRole("dialog");
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await page.evaluate(() => {
+    const w = window as any,
+      prev = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.DramaLibrary") {
+        return {
+          linked: true,
+          skipped: 0,
+          roles: [
+            {
+              id: "cast_linked",
+              name: "外部角色",
+              age: 24,
+              notes: "只读",
+              heightCm: 170,
+              personality: "沉稳",
+              photos: [{ id: "ref_linked", label: "01-头部环绕/01-正面.png" }],
+            },
+          ],
+        };
+      }
+      if (method === "ColabOneDesktop.DramaLibraryPhoto") {
+        return "data:image/jpeg;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      }
+      return prev(method, ...args);
+    };
+  });
+  await click("添加角色");
+  await studio.getByLabel("角色名", { exact: true }).fill("顾岚");
+  const choose = page.waitForEvent("filechooser");
+  await studio.getByText("上传角色照片").click();
+  await (await choose).setFiles({
+    name: "portrait.png",
+    mimeType: "image/png",
+    buffer: png,
+  });
+  await expect(studio.getByText("参考图 · 1 张")).toBeVisible();
+  await studio.getByText("保存并加入本剧").click();
+  await click("返回工程列表");
+  await click("角色库");
+  for (const name of ["林春", "沈月", "周舟"]) {
+    await click("添加角色");
+    await studio.getByLabel("角色名", { exact: true }).fill(name);
+    await click("保存到角色库");
+  }
+  await expect(cards).toHaveCount(5);
+  await expect(cast("外部角色").locator(".co-role-delete")).toHaveCount(0);
+  const removeBtn = button("删除角色「林春」");
+  await removeBtn.click();
+  await expect(dialog).toHaveAccessibleName("删除角色「林春」？");
+  await expect(button("取消")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(removeBtn).toBeFocused();
+  await removeBtn.click();
+  await click("取消");
+  await expect(cards).toHaveCount(5);
+  await removeBtn.click();
+  await click("确认删除");
+  await expect(cards).toHaveCount(4);
+  await expect(cast("林春")).toHaveCount(0);
+  await studio.getByLabel("查看沈月的全部定妆照").click();
+  await click("从角色库删除");
+  await expect(dialog).toHaveAccessibleName("删除角色「沈月」？");
+  await click("确认删除");
+  await expect(cards).toHaveCount(3);
+  await expect(cast("沈月")).toHaveCount(0);
+  await cast("周舟").getByRole("button", { name: "编辑库中角色" }).click();
+  await click("删除角色");
+  await expect(dialog).toHaveAccessibleName("删除角色「周舟」？");
+  await click("确认删除");
+  await expect(cards).toHaveCount(2);
+  await expect(cast("周舟")).toHaveCount(0);
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args);
+      if (this.name === "desk" && args[0]?.library?.length === 0) {
+        IDBObjectStore.prototype.put = put;
+        this.transaction.abort();
+      }
+      return request;
+    };
+  });
+  await click("删除角色「顾岚」");
+  await click("确认删除");
+  await expect(dialog.getByRole("alert")).toContainText("角色已保留");
+  await click("取消");
+  await expect(cast("顾岚")).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() => studio.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await expect
+    .poll(() =>
+      cast("顾岚").evaluate((el) => {
+        const del = el.querySelector(".co-role-delete")!;
+        const photo = el.querySelector(".co-photo")!;
+        return (
+          del.getBoundingClientRect().top >= photo.getBoundingClientRect().bottom
+        );
+      }),
+    )
+    .toBe(true);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await click("返回我的工程");
+  await studio.locator(".co-project-card.is-recent").click();
+  await click("角色库");
+  await expect(cast("顾岚").getByText("本剧已选")).toBeVisible();
+  await expect(cast("顾岚").getByRole("button", { name: "移出本剧" })).toBeVisible();
+  await click("删除角色「顾岚」");
+  await expect(dialog).toHaveAccessibleName("删除角色「顾岚」？");
+  await click("确认删除");
+  await expect(cast("顾岚")).toHaveCount(0);
+  await click("完成选择");
+  await expect(studio.locator(".co-actor")).toContainText("顾岚");
+  await expect(studio.locator(".co-actor .co-cover img")).toBeVisible();
+  await click("关闭短剧片场");
+  await card.click();
+  await click("角色库");
+  await expect(cast("顾岚")).toHaveCount(0);
+  await expect(cast("外部角色")).toHaveCount(1);
+  await click("返回我的工程");
+  await studio.locator(".co-project-card.is-recent").click();
+  await expect(studio.locator(".co-actor")).toContainText("顾岚");
+  await expect(studio.locator(".co-actor .co-cover img")).toBeVisible();
 });
 
 test("Short Drama Studio starts with a project, arranges a pasted story, adds a line in one click and submits only approved shots", async ({

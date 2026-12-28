@@ -154,18 +154,27 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
   it("handles downloaded and loaded combinations accurately", () => {
     const snap = readySnapshot();
 
-    expect(canColabOneLoadModel(makeModel({ downloaded: true, loaded: false }), snap)).toBe(
-      true,
-    );
-    expect(canColabOneLoadModel(makeModel({ downloaded: false, loaded: false }), snap)).toBe(
-      false,
-    );
-    expect(canColabOneLoadModel(makeModel({ downloaded: true, loaded: true }), snap)).toBe(
-      true,
-    );
-    expect(canColabOneLoadModel(makeModel({ downloaded: false, loaded: true }), snap)).toBe(
-      false,
-    );
+    expect(
+      canColabOneLoadModel(
+        makeModel({ downloaded: true, loaded: false }),
+        snap,
+      ),
+    ).toBe(true);
+    expect(
+      canColabOneLoadModel(
+        makeModel({ downloaded: false, loaded: false }),
+        snap,
+      ),
+    ).toBe(false);
+    expect(
+      canColabOneLoadModel(makeModel({ downloaded: true, loaded: true }), snap),
+    ).toBe(true);
+    expect(
+      canColabOneLoadModel(
+        makeModel({ downloaded: false, loaded: true }),
+        snap,
+      ),
+    ).toBe(false);
   });
 
   it("evaluates common and custom library models using identical download/load rules", () => {
@@ -274,7 +283,12 @@ describe("ColabOneSnapshot & ModelSpec defaults and library gating", () => {
       }),
     ];
     expect(canColabOneLoadModel(model, activeTask)).toBe(false);
-    for (const kind of ["public_chat", "public_responses", "public_messages", "public_compact"]) {
+    for (const kind of [
+      "public_chat",
+      "public_responses",
+      "public_messages",
+      "public_compact",
+    ]) {
       activeTask.runtime.tasks = [makeTask({ kind, state: "running" })];
       expect(canColabOneLoadModel(model, activeTask)).toBe(true);
     }
@@ -298,7 +312,7 @@ describe("GCP instance location formatting", () => {
     },
     {
       code: "TW",
-      expectedCountry: "中国台湾",
+      expectedCountry: "台湾",
       region: "彰化",
       zone: "asia-east1-b",
     },
@@ -402,12 +416,18 @@ describe("GCP instance location formatting", () => {
       region: "  彰化  ",
       zone: "asia-east1-a",
     };
-    expect(countryLabel(loc)).toBe("中国台湾");
-    expect(locationShort(loc)).toBe("中国台湾");
-    expect(locationFull(loc)).toBe("中国台湾 · 彰化");
-    expect(locationTooltip(loc)).toBe(
-      "实例位置：中国台湾 · 彰化 (asia-east1-a)",
-    );
+    expect(countryLabel(loc)).toBe("台湾");
+    expect(locationShort(loc)).toBe("台湾");
+    expect(locationFull(loc)).toBe("台湾 · 彰化");
+    expect(locationTooltip(loc)).toBe("实例位置：台湾 · 彰化 (asia-east1-a)");
+    expect(
+      locationFull({
+        country: "TW",
+        country_name: "中国台湾",
+        region: "彰化",
+        zone: "asia-east1-a",
+      }),
+    ).toBe("台湾 · 彰化");
   });
 
   it("deduplicates locationFull when region matches country label or is empty", () => {

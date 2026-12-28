@@ -37,7 +37,7 @@ export const COUNTRY_OVERRIDES_BY_LOCALE: Record<
     RU: "俄罗斯",
     TR: "土耳其",
     CN: "中国",
-    TW: "中国台湾",
+    TW: "台湾",
     HK: "中国香港",
     MO: "中国澳门",
     JP: "日本",
@@ -826,7 +826,9 @@ export const SUBREGION_TRANSLATIONS: Record<
   },
 };
 
-const ZH_COUNTRY_TO_CODE: Record<string, string> = {};
+const ZH_COUNTRY_TO_CODE: Record<string, string> = {
+  中国台湾: "TW",
+};
 for (const [code, zhName] of Object.entries(
   COUNTRY_OVERRIDES_BY_LOCALE["zh-CN"],
 )) {
@@ -892,7 +894,10 @@ export function translateColabOnePlaceName(
   locale: ColabOneLocale,
 ): string {
   const name = rawPlace.trim();
-  if (!name || locale === "zh-CN") return name;
+  if (!name) return name;
+  if (locale === "zh-CN") {
+    return name === "中国台湾" ? "台湾" : name;
+  }
   const sub = SUBREGION_TRANSLATIONS[name]?.[locale];
   if (sub) return sub;
   const countryCode = ZH_COUNTRY_TO_CODE[name];

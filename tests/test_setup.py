@@ -121,7 +121,7 @@ def test_location_resolution_from_endpoint_metadata_ipinfo_and_trace(runtime):
     }
     assert infer_location_from_endpoint("m-s-kkb-ase1c1-999") == {
         "country": "TW",
-        "country_name": "中国台湾",
+        "country_name": "台湾",
         "region": "彰化",
         "zone": "asia-east1-c",
     }

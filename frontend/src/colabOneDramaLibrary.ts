@@ -274,6 +274,9 @@ export function colabOneDramaLibrary(
       animeWarning.value = "暂时无法读取漫剧工坊，其他角色仍可使用。";
     }
   }
+  function hasAnimeRole(id: string) {
+    return anime.value.some((item) => item.role.id === id);
+  }
   function refresh() {
     if (share) return;
     void scan();
@@ -286,6 +289,7 @@ export function colabOneDramaLibrary(
     warning,
     animeWarning,
     entries,
+    hasAnimeRole,
     refresh,
     scan,
     load,

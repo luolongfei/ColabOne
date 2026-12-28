@@ -102,14 +102,17 @@ export async function colabOneImportDramaInbox(
         await db.save(desk, photos, file.sha256);
         continue;
       }
-      const merged = {
+      const merged: ColabOneDramaDesk = {
         ...desk,
         current: project.id,
         projects: [project, ...desk.projects],
         library: [...desk.library],
+        librarySeeded: true,
       };
-      for (const previous of desk.projects)
-        colabOneKeepDramaCast(merged, previous.roles);
+      if (!desk.librarySeeded) {
+        for (const previous of desk.projects)
+          colabOneKeepDramaCast(merged, previous.roles);
+      }
       colabOneKeepDramaCast(merged, project.roles);
       progress("正在保存本机工程");
       await db.save(merged, { ...photos, ...next.photos }, file.sha256);

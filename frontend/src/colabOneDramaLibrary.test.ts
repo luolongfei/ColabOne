@@ -119,4 +119,20 @@ describe("Short drama library", () => {
     expect(calls.anime).not.toHaveBeenCalled();
     expect(calls.read).not.toHaveBeenCalled();
   });
+  it("reports whether an entry id still exists in the anime catalog", async () => {
+    calls.anime.mockResolvedValue([
+      {
+        id: "cast-001",
+        category: "character",
+        name: "小漫",
+        images: [{ filename: "front.png", sha256: "a".repeat(64) }],
+      },
+    ]);
+    const lib = colabOneDramaLibrary(() => [], {}, false);
+    lib.refresh();
+    await vi.waitFor(() =>
+      expect(lib.hasAnimeRole("anime_cast-001")).toBe(true),
+    );
+    expect(lib.hasAnimeRole("local_only")).toBe(false);
+  });
 });

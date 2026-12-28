@@ -178,7 +178,7 @@ func TestLocationFromZoneEdgeCases(t *testing.T) {
 		{
 			name: "uppercase input",
 			raw:  "ASIA-EAST1-C",
-			want: &ColabOneLocation{Country: "TW", CountryName: "中国台湾", Region: "彰化", Zone: "asia-east1-c"},
+			want: &ColabOneLocation{Country: "TW", CountryName: "台湾", Region: "彰化", Zone: "asia-east1-c"},
 		},
 		{
 			name: "singapore empty region",
@@ -258,7 +258,7 @@ func TestInferLocationFromEndpointEdgeCases(t *testing.T) {
 		{
 			name:     "python test_provider ase1c1",
 			endpoint: "m-s-kkb-ase1c1-999",
-			want:     &ColabOneLocation{Country: "TW", CountryName: "中国台湾", Region: "彰化", Zone: "asia-east1-c"},
+			want:     &ColabOneLocation{Country: "TW", CountryName: "台湾", Region: "彰化", Zone: "asia-east1-c"},
 		},
 		{
 			name:     "python test_provider asse1a1",
@@ -518,7 +518,7 @@ func TestNormalizeGeoPayloadEdgeCases(t *testing.T) {
 			country: "TW",
 			region:  "Taiwan",
 			city:    "Taipei",
-			want:    &ColabOneLocation{Country: "TW", CountryName: "中国台湾", Region: "台北", Zone: ""},
+			want:    &ColabOneLocation{Country: "TW", CountryName: "台湾", Region: "台北", Zone: ""},
 		},
 		{
 			name:    "deduplicate hong kong",

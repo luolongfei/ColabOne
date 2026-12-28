@@ -4,12 +4,24 @@
     text-overflow: ellipsis;
   }
   & .co-foot .co-project-delete,
+  & .co-foot .co-role-delete,
   & .co-delete-dialog .co-delete-warning {
     color: light-dark(#b52828, #ff928e);
   }
-  & .co-project-delete:enabled:is(:hover, :focus-visible) {
+  &
+    :is(.co-project-delete, .co-role-delete):enabled:is(
+      :hover,
+      :focus-visible
+    ) {
     color: light-dark(#b52828, #ff928e);
     background: light-dark(#ffeded, #47292c);
+  }
+  & .co-person-action .co-role-delete:enabled:is(:hover, :focus-visible) {
+    border-color: color-mix(
+      in srgb,
+      light-dark(#b52828, #ff928e) 35%,
+      transparent
+    );
   }
   & :is(.co-delete-dialog, .co-drama-dialog) {
     width: min(420px, calc(100vw - 32px));
