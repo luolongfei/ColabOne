@@ -1,3 +1,36 @@
+# Dependency refresh, 2026-12-28
+
+Versions were checked against the official Go downloads feed, Go module proxy, npm/PyPI registries, and upstream GitHub releases and default branches. MyGo and its runtime were upgraded from `v0.11.1` to the latest release `v1.0.0-beta.17` (tagged `latest` on npm and GitHub), with the native splash screen (`console/splash.go`) migrated to MyGo 1.0's retained `ui` and `style` API and verified with `go tool mygo vet`. Go was upgraded to `1.28rc1` (supported natively by `actions/setup-go@v7` via `go-version-file: console/go.mod`). TypeScript remains `~6.0.3` because `vue-tsc` `3.4.5` depends on `@volar/typescript` `2.5.0-alpha.3` whose peer range is still `<7`.
+
+## Updated components (2026-12-28)
+
+| Component | Previous | Selected |
+| --- | --- | --- |
+| Go | 1.27.5 | 1.28rc1 |
+| MyGo (`github.com/egoist/mygo` / `mygo-runtime`) | v0.11.1 / 0.11.1 | v1.0.0-beta.17 / 1.0.0-beta.17 |
+| coder/websocket | v1.8.16 | v1.8.17 |
+| Node.js local toolchain (26 LTS line) | v26.14.0 | v26.15.1 |
+| Vue | 3.5.47 | 3.5.48 |
+| Vite | 8.4.4 | 8.4.6 |
+| Vite Vue plugin (`@vitejs/plugin-vue`) | 6.1.1 | 6.1.2 |
+| vue-tsc | 3.4.2 | 3.4.5 |
+| Playwright (`@playwright/test`) | 1.66.0 | 1.66.1 |
+| Shiki (`@shikijs/*`) | 4.6.1 | 4.8.2 |
+| Three.js (`three` / `@types/three`) | 0.187.0 | 0.188.0 |
+| flag-icons | 7.9.0 | 7.10.0 |
+| FastAPI | 0.168.1 | 0.169.1 |
+| Starlette / annotated-types / opentelemetry-api | 1.10.0 / 0.8.0 / 1.46.1 | 1.11.2 / 0.9.0 / 1.46.2 |
+| llama.cpp, Ubuntu CUDA 12.8 | b13409 | b13747 |
+| Seppia, Linux CUDA 12.8 | v0.7.0 | v0.8.6 |
+| Strata (control + q4_lite + qwen38 + inkling2) | v0.2.33 (0.1.83) | v0.2.44 (control 0.1.96; q4_lite & qwen38 v0.2.42/0.1.94; inkling2 v0.2.33/0.1.83) |
+| SGLang | 1.0.0 | 1.0.1 |
+| cloudflared | 2026.12.1 | 2026.12.2 |
+| ComfyUI | v0.49.0 | v0.50.0 |
+
+Remote source commits were reviewed and advanced for `GVCLab/PersonaLive` (`e82e4eeb1160`), `facebookresearch/sam3` (`8a0d491a3db5`), and `nomadkaraoke/python-audio-separator` (`f5aa3fd4bcc4`, v0.49.2). `niehen6174/sglang` stays pinned to `5a39075c97b65fb645a51940eac631ed64fe328c` (`niehen/vidu-s3-day0`), and all other pinned repositories already match their upstream default branch heads. Strata's shape engine URLs follow Strata `v0.2.44`'s official `strata-feed.json`, since unchanged shape engines are served from the latest release that rebuilt them. All remote binary SHA-256 digests were verified against upstream release assets and `SHA256SUMS.txt`, and `server/requirements.txt` was regenerated with `uv pip compile --generate-hashes --upgrade`.
+
+---
+
 # Dependency refresh, 2026-12-16
 
 Versions were checked against the official npm/PyPI registries, Go module proxy, and upstream GitHub releases. Stable releases are used where available (llama.cpp uses official `b13409`, newer than `v1.2.0`; MyGo remains on stable `v0.11.1` rather than `v1.0.0-beta.13`; TypeScript remains `~6.0.3` because `vue-tsc` 3.4.2 depends on `@volar/typescript` 2.4.33 whose peer range is `<7`).

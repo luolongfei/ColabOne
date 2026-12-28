@@ -36,6 +36,7 @@ def _create_signed_target_artifacts(
         "url": f"https://github.com/luolongfei/ColabOne/releases/download/v{version}/{archive_name}",
         "size": len(archive_bytes),
         "signature": "ed25519-base64-manifest-sig==",
+        "signature2": "ed25519-base64-manifest-sig2==",
     }
 
     if deltas is not None:
@@ -49,6 +50,7 @@ def _create_signed_target_artifacts(
                     "url": f"https://github.com/luolongfei/ColabOne/releases/download/v{version}/{delta_name}",
                     "size": len(delta_bytes),
                     "signature": f"ed25519-delta-{from_ver}-sig==",
+                    "signature2": f"ed25519-delta-{from_ver}-sig2==",
                 }
             )
         manifest["deltas"] = delta_entries
@@ -105,6 +107,22 @@ def test_missing_ed25519_signature_on_manifest_rejected(tmp_path: Path, bad_sig)
         )
 
 
+@pytest.mark.parametrize("bad_sig2", [None, "", "   ", 12345])
+def test_missing_ed25519_signature2_on_manifest_rejected(tmp_path: Path, bad_sig2):
+    dist = tmp_path / "dist"
+    manifest_path, manifest = _create_signed_target_artifacts(dist, target="windows-amd64")
+    if bad_sig2 is None:
+        manifest.pop("signature2")
+    else:
+        manifest["signature2"] = bad_sig2
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ColabOneUpdateManifestError, match="missing Ed25519 signature2"):
+        colabone_prepare_update_manifests(
+            dist, version="0.1.7", notes="notes", targets=("windows-amd64",)
+        )
+
+
 @pytest.mark.parametrize("bad_delta_sig", [None, "", "   ", 42])
 def test_missing_ed25519_signature_on_delta_rejected(tmp_path: Path, bad_delta_sig):
     dist = tmp_path / "dist"
@@ -120,6 +138,26 @@ def test_missing_ed25519_signature_on_delta_rejected(tmp_path: Path, bad_delta_s
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     with pytest.raises(ColabOneUpdateManifestError, match=r"deltas\[0\] is missing signature"):
+        colabone_prepare_update_manifests(
+            dist, version="0.1.7", notes="notes", targets=("darwin-arm64",)
+        )
+
+
+@pytest.mark.parametrize("bad_delta_sig2", [None, "", "   ", 42])
+def test_missing_ed25519_signature2_on_delta_rejected(tmp_path: Path, bad_delta_sig2):
+    dist = tmp_path / "dist"
+    manifest_path, manifest = _create_signed_target_artifacts(
+        dist,
+        target="darwin-arm64",
+        deltas=[("0.1.6", b"delta-bytes")],
+    )
+    if bad_delta_sig2 is None:
+        manifest["deltas"][0].pop("signature2")
+    else:
+        manifest["deltas"][0]["signature2"] = bad_delta_sig2
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ColabOneUpdateManifestError, match=r"deltas\[0\] is missing signature2"):
         colabone_prepare_update_manifests(
             dist, version="0.1.7", notes="notes", targets=("darwin-arm64",)
         )
@@ -278,6 +316,7 @@ def test_crlf_normalization_and_existing_manifest_fields_preserved(tmp_path: Pat
     assert updated["previous"] == previous_history
     assert updated["deltas"] == original["deltas"]
     assert updated["signature"] == original["signature"]
+    assert updated["signature2"] == original["signature2"]
     assert updated["url"] == original["url"]
     assert updated["size"] == original["size"]
     assert updated["date"] == original["date"]
@@ -458,6 +497,23 @@ def test_stage_mygo_updater_artifacts_rejects_version_mismatch_or_missing_signat
     with pytest.raises(RuntimeError, match="missing signature"):
         stage_mygo_updater_artifacts(
             platform_dir=unsigned_dir,
+            out=out,
+            version="0.1.7",
+            goos="darwin",
+            goarch="arm64",
+        )
+    assert list(out.iterdir()) == []
+
+    # Missing signature2 -> RuntimeError.
+    unsigned2_dir = tmp_path / "unsigned2"
+    manifest2_path, manifest2 = _create_signed_target_artifacts(
+        unsigned2_dir, target="darwin-arm64", version="0.1.7"
+    )
+    manifest2["signature2"] = ""
+    manifest2_path.write_text(json.dumps(manifest2, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="missing signature2"):
+        stage_mygo_updater_artifacts(
+            platform_dir=unsigned2_dir,
             out=out,
             version="0.1.7",
             goos="darwin",

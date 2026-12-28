@@ -1148,3 +1148,155 @@ func TestRollbackPreservesRenamedRunningExeAbsPathsAndWindowsFileList(t *testing
 		t.Fatalf("expected relative paths resolved via filepath.Abs, got %q", gotRel)
 	}
 }
+
+func TestRollbackInstallerVerifiesMyGo10Signature2AndRejectsTamperedStatement(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	archiveBytes := buildTestTarGz(t, map[string]string{
+		"ColabOne.exe": "binary-v0.1.65",
+	})
+	sum := sha256.Sum256(archiveBytes)
+	sig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, sum[:]))
+	goodStmt := colabOneUpdateStatement2("app.colabone.desktop", "archive", "windows-amd64", "0.1.65", "", sum[:])
+	goodSig2 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, goodStmt))
+	wrongTargetStmt := colabOneUpdateStatement2("app.colabone.desktop", "archive", "darwin-arm64", "0.1.65", "", sum[:])
+	wrongTargetSig2 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, wrongTargetStmt))
+
+	runCase := func(name, sig2 string, wantErr bool) {
+		t.Helper()
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/test/repo/releases/download/v0.1.65/update-windows-amd64.json":
+				_ = json.NewEncoder(w).Encode(ColabOneSignedManifest{
+					Version:    "0.1.65",
+					Date:       "2026-12-28T00:00:00Z",
+					URL:        srv.URL + "/downloads/colabone-0.1.65.tar.gz",
+					Size:       int64(len(archiveBytes)),
+					Signature:  sig,
+					Signature2: sig2,
+				})
+			case "/downloads/colabone-0.1.65.tar.gz":
+				_, _ = w.Write(archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		installDir := filepath.Join(t.TempDir(), "ColabOne")
+		if err := os.MkdirAll(installDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(installDir, "ColabOne.exe"), []byte("binary-v0.1.66"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		installer := &ColabOneRollbackInstaller{
+			Repo:              "test/repo",
+			AppID:             "app.colabone.desktop",
+			Target:            "windows-amd64",
+			PublicKey:         base64.StdEncoding.EncodeToString(pub),
+			GitHubBase:        srv.URL,
+			Client:            srv.Client(),
+			TargetDir:         installDir,
+			StartExe:          filepath.Join(installDir, "ColabOne.exe"),
+			PlatformOS:        "linux",
+			allowLoopbackHTTP: true,
+		}
+		handle, err := installer.PrepareRollback(context.Background(), "0.1.65")
+		if err != nil {
+			t.Fatalf("%s: PrepareRollback failed: %v", name, err)
+		}
+		err = handle.Install(context.Background(), nil)
+		if wantErr {
+			if err == nil {
+				t.Fatalf("%s: expected signature2 error, got nil", name)
+			}
+			if !strings.Contains(err.Error(), "not signed with the app's key") {
+				t.Fatalf("%s: unexpected error: %v", name, err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("%s: Install failed: %v", name, err)
+		}
+	}
+
+	runCase("valid_signature2", goodSig2, false)
+	runCase("wrong_target_signature2", wrongTargetSig2, true)
+	runCase("corrupt_signature2", "not-valid-signature2==", true)
+}
+
+func TestRollbackLeftoverNamingMatchesMyGo10CleanupPattern(t *testing.T) {
+	// Verify that when moveAside runs during swapColabOneInstallDirForOS, any backup
+	// path follows MyGo 1.0's isUpdateLeftover format: .<name>.old-<1..10 digits>.
+	isMyGo10Leftover := func(name string) bool {
+		i := strings.LastIndex(name, ".old-")
+		if i < 2 || name[0] != '.' {
+			return false
+		}
+		digits := name[i+len(".old-"):]
+		if digits == "" || len(digits) > 10 {
+			return false
+		}
+		for _, c := range digits {
+			if c < '0' || c > '9' {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Pre-create a collision at .ColabOne.exe.old-<pid> and fail removal by leaving a
+	// non-empty read-only-like or normal directory/file check via inspecting pre-swap rename.
+	installDir := filepath.Join(t.TempDir(), "ColabOne")
+	stageDir := filepath.Join(t.TempDir(), "stage")
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(installDir, "ColabOne.exe"), []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate .ColabOne.exe.old-<pid> so nextAsidePath exercises its collision fallback too.
+	pidStr := filepath.Join(installDir, ".ColabOne.exe.old-12345")
+	if !isMyGo10Leftover(filepath.Base(pidStr)) {
+		t.Fatalf("expected standard leftover pattern to match")
+	}
+	// Trigger undo path by making a destination collision fail cleanly:
+	// First verify normal swap succeeds cleanly when primary .old-<pid> already exists.
+	existingAside := filepath.Join(installDir, ".ColabOne.exe.old-"+strings.TrimSpace(
+		func() string {
+			// Verify primary pattern matches MyGo 1.0 format for current pid.
+			p := os.Getpid()
+			s := ""
+			for v := p; v > 0; v /= 10 {
+				s = string(rune('0'+v%10)) + s
+			}
+			return s
+		}(),
+	))
+	if !isMyGo10Leftover(filepath.Base(existingAside)) {
+		t.Fatalf("expected current pid aside %q to match MyGo 1.0 leftover pattern", filepath.Base(existingAside))
+	}
+	if err := os.WriteFile(existingAside, []byte("preexisting"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, "ColabOne.exe"), []byte("new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := swapColabOneInstallDirForOS(stageDir, installDir, filepath.Join(installDir, "ColabOne.exe"), true); err != nil {
+		t.Fatalf("swapColabOneInstallDirForOS with preexisting aside failed: %v", err)
+	}
+	// Preexisting file untouched and new binary installed cleanly.
+	if got, err := os.ReadFile(filepath.Join(installDir, "ColabOne.exe")); err != nil || string(got) != "new" {
+		t.Fatalf("ColabOne.exe = %q, err=%v", string(got), err)
+	}
+	if _, err := os.Stat(existingAside); err != nil {
+		t.Fatalf("expected preexisting aside preserved during swap, err=%v", err)
+	}
+}

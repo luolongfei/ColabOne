@@ -534,7 +534,7 @@ def test_package_stages_native_installer_updater_artifacts_and_optional_portable
     (dist_dir / "colabone-0.1.7-windows-amd64.tar.gz").write_bytes(b"tar-stub")
     (dist_dir / "colabone-0.1.6-to-0.1.7-windows-amd64.delta").write_bytes(b"delta-stub")
     (dist_dir / "update-windows-amd64.json").write_text(
-        json.dumps({"version": "0.1.7", "url": "https://example.invalid/a.tar.gz", "size": 8, "signature": "sig"}),
+        json.dumps({"version": "0.1.7", "url": "https://example.invalid/a.tar.gz", "size": 8, "signature": "sig", "signature2": "sig2"}),
         encoding="utf-8",
     )
 

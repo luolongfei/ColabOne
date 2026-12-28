@@ -81,8 +81,9 @@ type mygoUpdateBackend struct {
 }
 
 type colabOneMyGoManifestMeta struct {
-	Version string `json:"version"`
-	Updates struct {
+	Identifier string `json:"identifier"`
+	Version    string `json:"version"`
+	Updates    struct {
 		PublicKey string `json:"publicKey"`
 		GitHub    string `json:"github"`
 	} `json:"updates"`
@@ -91,6 +92,7 @@ type colabOneMyGoManifestMeta struct {
 func readEmbeddedMyGoManifestMeta() colabOneMyGoManifestMeta {
 	var meta colabOneMyGoManifestMeta
 	_ = json.Unmarshal(colabOneEmbeddedMyGoManifest, &meta)
+	meta.Identifier = strings.TrimSpace(meta.Identifier)
 	meta.Version = updater.NormalizeVersion(meta.Version)
 	meta.Updates.PublicKey = strings.TrimSpace(meta.Updates.PublicKey)
 	meta.Updates.GitHub = strings.Trim(strings.TrimSpace(meta.Updates.GitHub), "/")
@@ -136,6 +138,7 @@ func newMyGoUpdateBackendWithOutboundLog(outboundLog *outboundlog.ColabOneOutbou
 	}
 	b.rollback = &updater.ColabOneRollbackInstaller{
 		Repo:      repo,
+		AppID:     meta.Identifier,
 		Target:    updater.TargetPlatform(),
 		PublicKey: meta.Updates.PublicKey,
 		Client:    downloadClient,

@@ -15,25 +15,25 @@
   },
   "dependencies": {
     "@phosphor-icons/vue": "^2.2.1",
-    "@shikijs/core": "^4.6.1",
-    "@shikijs/engine-javascript": "^4.6.1",
-    "@shikijs/langs": "^4.6.1",
-    "@shikijs/themes": "^4.6.1",
+    "@shikijs/core": "^4.8.2",
+    "@shikijs/engine-javascript": "^4.8.2",
+    "@shikijs/langs": "^4.8.2",
+    "@shikijs/themes": "^4.8.2",
     "ant-design-vue": "^4.2.6",
-    "flag-icons": "^7.9.0",
-    "mygo-runtime": "0.11.1",
-    "three": "^0.187.0",
-    "vue": "^3.5.47"
+    "flag-icons": "^7.10.0",
+    "mygo-runtime": "1.0.0-beta.17",
+    "three": "^0.188.0",
+    "vue": "^3.5.48"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.0",
+    "@playwright/test": "^1.66.1",
     "@resvg/resvg-js": "^2.6.2",
-    "@types/three": "^0.187.0",
-    "@vitejs/plugin-vue": "^6.1.1",
+    "@types/three": "^0.188.0",
+    "@vitejs/plugin-vue": "^6.1.2",
     "prettier": "^3.10.3",
     "typescript": "~6.0.3",
-    "vite": "^8.4.4",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2",
-    "vue-tsc": "^3.4.2"
+    "vue-tsc": "^3.4.5"
   }
 }

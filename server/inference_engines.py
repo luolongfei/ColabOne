@@ -158,7 +158,7 @@ def load_colabone_engine_catalog(catalog_dir: Path) -> dict[str, Any]:
         engines["llama_cpp"] = {
             "id": "llama_cpp",
             "name": "llama.cpp",
-            "tag": str(raw.get("tag") or "b13132"),
+            "tag": str(raw.get("tag") or "b13747"),
             "license": "MIT",
             "commercial_ok": True,
             "supported_formats": ["gguf"],
@@ -474,7 +474,7 @@ class ColabOneSeppiaAdapter:
         spec = catalog["engines"].get("seppia")
         if not isinstance(spec, dict) or not spec.get("assets"):
             raise RuntimeError("catalog/engine.json 缺少 Seppia 引擎配置")
-        tag = str(spec.get("tag") or "v0.7.0")
+        tag = str(spec.get("tag") or "v0.8.6")
         root = runtime.root / "engine" / f"seppia-{tag}"
         binaries = (
             [p for p in root.rglob("seppia") if p.is_file() and not p.is_symlink()]
@@ -863,7 +863,7 @@ class ColabOneStrataAdapter:
         spec = catalog["engines"].get("strata")
         if not isinstance(spec, dict) or not spec.get("assets"):
             raise RuntimeError("catalog/engine.json 缺少 Strata 引擎配置")
-        tag = str(spec.get("tag") or "v0.2.33")
+        tag = str(spec.get("tag") or "v0.2.44")
         shape = cls.shape_for_family(arch_family)
         shape_assets_map = spec.get("shape_assets") or {}
         shape_assets = list(shape_assets_map.get(shape) or [])
@@ -1889,7 +1889,7 @@ class ColabOneSGLangAdapter:
     def prepare(cls, runtime: Any, task: Any) -> tuple[Path, str]:
         catalog = load_colabone_engine_catalog(runtime.catalog)
         spec = catalog["engines"].get("sglang") or {}
-        tag = str(spec.get("tag") or "1.0.0")
+        tag = str(spec.get("tag") or "1.0.1")
         pip_packages = list(spec.get("pip_packages") or [f"sglang=={tag}"])
         env_dir = runtime.root / "engine" / f"sglang-{tag}"
         py_bin = env_dir / "bin" / "python"
@@ -2224,7 +2224,7 @@ class ColabOneLlamaCppAdapter:
     @classmethod
     def prepare(cls, runtime: Any, task: Any) -> tuple[Path, str]:
         catalog = load_colabone_engine_catalog(runtime.catalog)
-        tag = str(catalog["engines"]["llama_cpp"].get("tag") or catalog["tag"] or "b13132")
+        tag = str(catalog["engines"]["llama_cpp"].get("tag") or catalog["tag"] or "b13747")
         binary = runtime.prepare_engine(task)
         return binary, tag
 

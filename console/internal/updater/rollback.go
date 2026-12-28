@@ -34,6 +34,7 @@ const (
 	colabOneMaxArchiveBytes        int64 = 1 << 30 // 1 GiB
 	colabOneMaxExtractedBytes      int64 = 2 << 30 // 2 GiB guard against decompression bombs
 	colabOneMyGoFileList                 = ".mygo-files"
+	colabOneDefaultAppIdentifier         = "app.colabone.desktop"
 	colabOneDefaultStallTimeout          = time.Minute
 	colabOneMaxRetryAfterWait            = 30 * time.Second
 )
@@ -51,21 +52,23 @@ func IsValidSemVer(raw string) bool {
 
 // ColabOneSignedManifest mirrors MyGo's signed update-<target>.json manifest.
 type ColabOneSignedManifest struct {
-	Version   string                  `json:"version"`
-	Notes     string                  `json:"notes,omitempty"`
-	Date      string                  `json:"date,omitempty"`
-	URL       string                  `json:"url"`
-	Size      int64                   `json:"size"`
-	Signature string                  `json:"signature"`
-	Previous  []ColabOneSignedArchive `json:"previous,omitempty"`
+	Version    string                  `json:"version"`
+	Notes      string                  `json:"notes,omitempty"`
+	Date       string                  `json:"date,omitempty"`
+	URL        string                  `json:"url"`
+	Size       int64                   `json:"size"`
+	Signature  string                  `json:"signature"`
+	Signature2 string                  `json:"signature2,omitempty"`
+	Previous   []ColabOneSignedArchive `json:"previous,omitempty"`
 }
 
 // ColabOneSignedArchive describes an earlier release archive recorded in a manifest.
 type ColabOneSignedArchive struct {
-	Version   string `json:"version"`
-	URL       string `json:"url"`
-	Size      int64  `json:"size"`
-	Signature string `json:"signature"`
+	Version    string `json:"version"`
+	URL        string `json:"url"`
+	Size       int64  `json:"size"`
+	Signature  string `json:"signature"`
+	Signature2 string `json:"signature2,omitempty"`
 }
 
 // ListRollbackReleases fetches up to maxCount published releases strictly older
@@ -256,6 +259,7 @@ type colabOneStagedMacOSBundle struct {
 // signed historical MyGo release archives to perform safe version rollbacks.
 type ColabOneRollbackInstaller struct {
 	Repo         string
+	AppID        string
 	Target       string
 	PublicKey    string
 	GitHubBase   string
@@ -468,7 +472,7 @@ func (r *ColabOneRollbackInstaller) installSignedArchive(
 	}()
 
 	archivePath := filepath.Join(work, "rollback.tar.gz")
-	if err := r.downloadAndVerify(ctx, client, m.URL, m.Size, m.Signature, pub, archivePath, progress); err != nil {
+	if err := r.downloadAndVerify(ctx, client, m, pub, archivePath, progress); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -502,14 +506,12 @@ func (r *ColabOneRollbackInstaller) installSignedArchive(
 func (r *ColabOneRollbackInstaller) downloadAndVerify(
 	ctx context.Context,
 	client *http.Client,
-	rawURL string,
-	expectedSize int64,
-	signature string,
+	m ColabOneSignedManifest,
 	pub ed25519.PublicKey,
 	dstPath string,
 	progress func(downloaded, total int64),
 ) error {
-	body, err := r.httpGet(ctx, client, rawURL)
+	body, err := r.httpGet(ctx, client, m.URL)
 	if err != nil {
 		return err
 	}
@@ -521,8 +523,8 @@ func (r *ColabOneRollbackInstaller) downloadAndVerify(
 	}
 	sum := sha256.New()
 	pr := &colabOneProgressReader{
-		r:     io.LimitReader(body, expectedSize+1),
-		total: expectedSize,
+		r:     io.LimitReader(body, m.Size+1),
+		total: m.Size,
 		fn:    progress,
 	}
 	n, err := io.Copy(io.MultiWriter(f, sum), pr)
@@ -532,10 +534,24 @@ func (r *ColabOneRollbackInstaller) downloadAndVerify(
 	if err != nil {
 		return fmt.Errorf("downloading rollback archive: %w", err)
 	}
-	if n != expectedSize {
-		return fmt.Errorf("downloaded %d bytes, want %d", n, expectedSize)
+	if n != m.Size {
+		return fmt.Errorf("downloaded %d bytes, want %d", n, m.Size)
 	}
-	return verifyColabOneUpdateSignature(pub, sum.Sum(nil), signature)
+	digest := sum.Sum(nil)
+	if err := verifyColabOneUpdateSignature(pub, digest, m.Signature); err != nil {
+		return err
+	}
+	if sig2 := strings.TrimSpace(m.Signature2); sig2 != "" {
+		appID := strings.TrimSpace(r.AppID)
+		if appID == "" {
+			appID = colabOneDefaultAppIdentifier
+		}
+		_, target, _, _, _ := r.resolvedConfig()
+		if err := verifyColabOneUpdateSignature2(pub, appID, "archive", target, strings.TrimSpace(m.Version), "", digest, sig2); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *ColabOneRollbackInstaller) httpGet(ctx context.Context, client *http.Client, rawURL string) (io.ReadCloser, error) {
@@ -752,6 +768,24 @@ func verifyColabOneUpdateSignature(pub ed25519.PublicKey, digest []byte, signatu
 	sig, err := base64.StdEncoding.DecodeString(strings.TrimSpace(signature))
 	if err != nil || !ed25519.Verify(pub, digest, sig) {
 		return errors.New("the update is not signed with the app's key")
+	}
+	return nil
+}
+
+// colabOneUpdateStatement2 matches MyGo 1.0's update.File.Statement format so
+// signature2 binds app identifier, file kind, target platform, version, and SHA-256.
+func colabOneUpdateStatement2(appID, kind, target, version, from string, digest []byte) []byte {
+	return fmt.Appendf(
+		nil,
+		"mygo-update-file-2\napp %s\nkind %s\ntarget %s\nversion %s\nfrom %s\nsha256 %x\n",
+		appID, kind, target, version, from, digest,
+	)
+}
+
+func verifyColabOneUpdateSignature2(pub ed25519.PublicKey, appID, kind, target, version, from string, digest []byte, signature2 string) error {
+	stmt := colabOneUpdateStatement2(appID, kind, target, version, from, digest)
+	if verifyColabOneUpdateSignature(pub, stmt, signature2) != nil {
+		return fmt.Errorf("the update is not signed with the app's key as the %s of %s %s for %s", kind, appID, version, target)
 	}
 	return nil
 }
@@ -1135,9 +1169,28 @@ func swapColabOneInstallDirForOS(dir, target, startExe string, isWindows bool) e
 		return errors.New("rollback archive is empty")
 	}
 
-	// Keep the .<name>.old-* pattern MyGo uses so cleanUpdateLeftovers
-	// deletes any locked Windows executable backup on the next startup.
-	suffix := fmt.Sprintf(".old-%d-%d", os.Getpid(), time.Now().UnixNano())
+	// Keep the .<name>.old-<1..10 digits> pattern MyGo 1.0's cleanUpdateLeftovers
+	// (isUpdateLeftover) deletes on the next startup.
+	pid := os.Getpid()
+	nextAsidePath := func(dst string) string {
+		base := filepath.Base(dst)
+		primary := filepath.Join(target, "."+base+".old-"+strconv.Itoa(pid))
+		if _, err := os.Lstat(primary); errors.Is(err, fs.ErrNotExist) {
+			return primary
+		}
+		baseTag := uint64(pid%100000)*10000 + uint64(time.Now().UnixNano())%10000
+		for i := uint64(0); i < 10000; i++ {
+			tag := strconv.FormatUint((baseTag+i)%900000000+100000000, 10)
+			if tag == strconv.Itoa(pid) {
+				continue
+			}
+			cand := filepath.Join(target, "."+base+".old-"+tag)
+			if _, err := os.Lstat(cand); errors.Is(err, fs.ErrNotExist) {
+				return cand
+			}
+		}
+		return primary
+	}
 	var moved, placed [][2]string
 	undo := func() {
 		for i := len(placed) - 1; i >= 0; i-- {
@@ -1150,7 +1203,7 @@ func swapColabOneInstallDirForOS(dir, target, startExe string, isWindows bool) e
 		}
 	}
 	moveAside := func(dst string) error {
-		aside := filepath.Join(target, "."+filepath.Base(dst)+suffix)
+		aside := nextAsidePath(dst)
 		if err := colabOneRenameFile(dst, aside); err != nil {
 			return err
 		}

@@ -155,16 +155,17 @@ func (d *ColabOneDesktop) invalidateSplash() {
 	}
 	d.splashMu.Lock()
 	win := d.splashWin
+	state := d.splashState
 	d.splashMu.Unlock()
 	if win == nil || win.IsDestroyed() {
 		return
 	}
-	mygo.RunOnMain(func() {
-		if d.appQuitting.Load() || !d.isAppReady() {
+	win.Update(func() {
+		if d.appQuitting.Load() || !d.isAppReady() || win.IsDestroyed() {
 			return
 		}
-		if !win.IsDestroyed() {
-			win.Invalidate()
+		if state != nil {
+			state.notifyChanged()
 		}
 	})
 }
@@ -231,11 +232,18 @@ func (d *ColabOneDesktop) beginSplashFadeOutOnMain(focusMain func()) {
 	if splash == nil || splash.IsDestroyed() {
 		return
 	}
+	splash.SetIgnoreMouseEvents(true)
 	if state != nil {
 		state.markClosing(time.Now())
+		splash.Update(func() {
+			if d.appQuitting.Load() || !d.isAppReady() || splash.IsDestroyed() {
+				return
+			}
+			state.notifyChanged()
+		})
+	} else {
+		splash.Invalidate()
 	}
-	splash.SetIgnoreMouseEvents(true)
-	splash.Invalidate()
 	timer := time.AfterFunc(colabOneSplashDestroyDelay, func() {
 		if d.appQuitting.Load() {
 			d.splashMu.Lock()

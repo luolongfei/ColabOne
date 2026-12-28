@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -282,86 +283,86 @@ func colabOneSplashCopy(locale string) colabOneSplashStrings {
 }
 
 type colabOneSplashPalette struct {
-	cardTop          ui.Color
-	cardBottom       ui.Color
-	borderTop        ui.Color
-	borderBottom     ui.Color
-	shadowAmbient    ui.Color
-	shadowKey        ui.Color
-	auraPrimary      ui.Color
-	auraSecondary    ui.Color
-	ringStroke       ui.Color
-	topSheen         ui.Color
-	avatarHaloFill   ui.Color
-	avatarHaloBorder ui.Color
-	avatarHaloGlow   ui.Color
-	logoShadow       ui.Color
-	logoRing         ui.Color
-	titleText        ui.Color
-	taglineText      ui.Color
-	statusText       ui.Color
-	spinnerArc       ui.Color
-	divider          ui.Color
-	footerText       ui.Color
-	versionBg        ui.Color
-	versionBorder    ui.Color
-	versionText      ui.Color
+	cardTop          s.Color
+	cardBottom       s.Color
+	borderTop        s.Color
+	borderBottom     s.Color
+	shadowAmbient    s.Color
+	shadowKey        s.Color
+	auraPrimary      s.Color
+	auraSecondary    s.Color
+	ringStroke       s.Color
+	topSheen         s.Color
+	avatarHaloFill   s.Color
+	avatarHaloBorder s.Color
+	avatarHaloGlow   s.Color
+	logoShadow       s.Color
+	logoRing         s.Color
+	titleText        s.Color
+	taglineText      s.Color
+	statusText       s.Color
+	spinnerArc       s.Color
+	divider          s.Color
+	footerText       s.Color
+	versionBg        s.Color
+	versionBorder    s.Color
+	versionText      s.Color
 }
 
 func resolveColabOneSplashPalette(dark bool) colabOneSplashPalette {
 	if dark {
 		return colabOneSplashPalette{
-			cardTop:          ui.Hex("#181b24"),
-			cardBottom:       ui.Hex("#101218"),
-			borderTop:        ui.RGBA(255, 255, 255, 0.16),
-			borderBottom:     ui.RGBA(255, 255, 255, 0.05),
-			shadowAmbient:    ui.RGBA(0, 0, 0, 0.56),
-			shadowKey:        ui.RGBA(0, 0, 0, 0.36),
-			auraPrimary:      ui.RGBA(59, 130, 246, 0.22),
-			auraSecondary:    ui.RGBA(99, 102, 241, 0.08),
-			ringStroke:       ui.RGBA(255, 255, 255, 0.055),
-			topSheen:         ui.RGBA(96, 165, 250, 0.48),
-			avatarHaloFill:   ui.RGBA(255, 255, 255, 0.04),
-			avatarHaloBorder: ui.RGBA(96, 165, 250, 0.26),
-			avatarHaloGlow:   ui.RGBA(59, 130, 246, 0.24),
-			logoShadow:       ui.RGBA(0, 0, 0, 0.48),
-			logoRing:         ui.RGBA(255, 255, 255, 0.14),
-			titleText:        ui.Hex("#f4f4f5"),
-			taglineText:      ui.Hex("#9499a6"),
-			statusText:       ui.Hex("#d4d4d8"),
-			spinnerArc:       ui.Hex("#60a5fa"),
-			divider:          ui.RGBA(255, 255, 255, 0.07),
-			footerText:       ui.Hex("#787e8f"),
-			versionBg:        ui.RGBA(255, 255, 255, 0.055),
-			versionBorder:    ui.RGBA(255, 255, 255, 0.095),
-			versionText:      ui.Hex("#9ca3b5"),
+			cardTop:          s.Hex("#181b24"),
+			cardBottom:       s.Hex("#101218"),
+			borderTop:        s.RGBA(255, 255, 255, 0.16),
+			borderBottom:     s.RGBA(255, 255, 255, 0.05),
+			shadowAmbient:    s.RGBA(0, 0, 0, 0.56),
+			shadowKey:        s.RGBA(0, 0, 0, 0.36),
+			auraPrimary:      s.RGBA(59, 130, 246, 0.22),
+			auraSecondary:    s.RGBA(99, 102, 241, 0.08),
+			ringStroke:       s.RGBA(255, 255, 255, 0.055),
+			topSheen:         s.RGBA(96, 165, 250, 0.48),
+			avatarHaloFill:   s.RGBA(255, 255, 255, 0.04),
+			avatarHaloBorder: s.RGBA(96, 165, 250, 0.26),
+			avatarHaloGlow:   s.RGBA(59, 130, 246, 0.24),
+			logoShadow:       s.RGBA(0, 0, 0, 0.48),
+			logoRing:         s.RGBA(255, 255, 255, 0.14),
+			titleText:        s.Hex("#f4f4f5"),
+			taglineText:      s.Hex("#9499a6"),
+			statusText:       s.Hex("#d4d4d8"),
+			spinnerArc:       s.Hex("#60a5fa"),
+			divider:          s.RGBA(255, 255, 255, 0.07),
+			footerText:       s.Hex("#787e8f"),
+			versionBg:        s.RGBA(255, 255, 255, 0.055),
+			versionBorder:    s.RGBA(255, 255, 255, 0.095),
+			versionText:      s.Hex("#9ca3b5"),
 		}
 	}
 	return colabOneSplashPalette{
-		cardTop:          ui.Hex("#ffffff"),
-		cardBottom:       ui.Hex("#f7f9fc"),
-		borderTop:        ui.RGBA(15, 23, 42, 0.09),
-		borderBottom:     ui.RGBA(15, 23, 42, 0.12),
-		shadowAmbient:    ui.RGBA(15, 23, 42, 0.14),
-		shadowKey:        ui.RGBA(15, 23, 42, 0.07),
-		auraPrimary:      ui.RGBA(59, 130, 246, 0.12),
-		auraSecondary:    ui.RGBA(99, 102, 241, 0.045),
-		ringStroke:       ui.RGBA(15, 23, 42, 0.045),
-		topSheen:         ui.RGBA(59, 130, 246, 0.38),
-		avatarHaloFill:   ui.RGBA(59, 130, 246, 0.04),
-		avatarHaloBorder: ui.RGBA(59, 130, 246, 0.22),
-		avatarHaloGlow:   ui.RGBA(59, 130, 246, 0.14),
-		logoShadow:       ui.RGBA(15, 23, 42, 0.14),
-		logoRing:         ui.RGBA(15, 23, 42, 0.08),
-		titleText:        ui.Hex("#111827"),
-		taglineText:      ui.Hex("#6b7280"),
-		statusText:       ui.Hex("#4b5563"),
-		spinnerArc:       ui.Hex("#3b82f6"),
-		divider:          ui.RGBA(15, 23, 42, 0.065),
-		footerText:       ui.Hex("#8891a2"),
-		versionBg:        ui.RGBA(15, 23, 42, 0.045),
-		versionBorder:    ui.RGBA(15, 23, 42, 0.08),
-		versionText:      ui.Hex("#64748b"),
+		cardTop:          s.Hex("#ffffff"),
+		cardBottom:       s.Hex("#f7f9fc"),
+		borderTop:        s.RGBA(15, 23, 42, 0.09),
+		borderBottom:     s.RGBA(15, 23, 42, 0.12),
+		shadowAmbient:    s.RGBA(15, 23, 42, 0.14),
+		shadowKey:        s.RGBA(15, 23, 42, 0.07),
+		auraPrimary:      s.RGBA(59, 130, 246, 0.12),
+		auraSecondary:    s.RGBA(99, 102, 241, 0.045),
+		ringStroke:       s.RGBA(15, 23, 42, 0.045),
+		topSheen:         s.RGBA(59, 130, 246, 0.38),
+		avatarHaloFill:   s.RGBA(59, 130, 246, 0.04),
+		avatarHaloBorder: s.RGBA(59, 130, 246, 0.22),
+		avatarHaloGlow:   s.RGBA(59, 130, 246, 0.14),
+		logoShadow:       s.RGBA(15, 23, 42, 0.14),
+		logoRing:         s.RGBA(15, 23, 42, 0.08),
+		titleText:        s.Hex("#111827"),
+		taglineText:      s.Hex("#6b7280"),
+		statusText:       s.Hex("#4b5563"),
+		spinnerArc:       s.Hex("#3b82f6"),
+		divider:          s.RGBA(15, 23, 42, 0.065),
+		footerText:       s.Hex("#8891a2"),
+		versionBg:        s.RGBA(15, 23, 42, 0.045),
+		versionBorder:    s.RGBA(15, 23, 42, 0.08),
+		versionText:      s.Hex("#64748b"),
 	}
 }
 
@@ -375,229 +376,378 @@ type colabOneSplashViewState struct {
 	staticFrame     bool       // true in deterministic snapshot renders
 	staticSpinPhase float64    // optional fixed phase [0,1) when staticFrame is true
 	forceNow        *time.Time // non-nil only in animation tests
+	revSig          *ui.Signal[uint64]
+	frameLoop       *ui.FrameLoop
 }
 
-func (s *colabOneSplashViewState) markClosing(now time.Time) {
-	s.mu.Lock()
-	if !s.closing {
-		s.closing = true
-		s.closingAt = now
+func (st *colabOneSplashViewState) markClosing(now time.Time) {
+	st.mu.Lock()
+	if !st.closing {
+		st.closing = true
+		st.closingAt = now
 	}
-	s.mu.Unlock()
+	st.mu.Unlock()
 }
 
-func (s *colabOneSplashViewState) render(c *ui.Context) {
-	s.mu.Lock()
-	shownAt := s.shownAt
-	closing := s.closing
-	closingAt := s.closingAt
-	forceDark := s.forceDark
-	forceLocale := s.forceLocale
-	staticFrame := s.staticFrame
-	staticSpinPhase := s.staticSpinPhase
-	forceNow := s.forceNow
-	s.mu.Unlock()
-
-	dark := false
-	if forceDark != nil {
-		dark = *forceDark
-	} else if t := c.Theme(); t != nil {
-		dark = t.Dark
+// notifyChanged must run inside a Window.Update callback on the main thread.
+func (st *colabOneSplashViewState) notifyChanged() {
+	st.mu.Lock()
+	revSig := st.revSig
+	loop := st.frameLoop
+	st.mu.Unlock()
+	if revSig != nil {
+		revSig.Update(func(v uint64) uint64 { return v + 1 })
 	}
-	locale := colabOneGetLocale()
-	if forceLocale != "" {
-		locale = forceLocale
+	if loop != nil {
+		loop.Start()
 	}
+}
 
-	pal := resolveColabOneSplashPalette(dark)
-	copyText := colabOneSplashCopy(locale)
+func colabOneSplashMotionAt(
+	now, shownAt time.Time,
+	closing bool,
+	closingAt time.Time,
+	reduceMotion bool,
+) (cardOpacity, cardScale, cardOffsetY, auraPulse float32, animating bool) {
+	cardOpacity = 1
+	cardScale = 1
+	cardOffsetY = 0
+	auraPulse = 0.55
+
+	if !shownAt.IsZero() {
+		t := float32(now.Sub(shownAt).Seconds() / colabOneSplashEnterDuration.Seconds())
+		if t < 0 {
+			t = 0
+		}
+		if t < 1 {
+			animating = true
+			eased := 1 - (1-t)*(1-t)*(1-t)
+			cardOpacity = eased
+			if !reduceMotion {
+				cardScale = 0.955 + 0.045*eased
+				cardOffsetY = (1 - eased) * 8
+			}
+		}
+	}
+	if closing && !closingAt.IsZero() {
+		t := float32(now.Sub(closingAt).Seconds() / colabOneSplashExitDuration.Seconds())
+		if t < 0 {
+			t = 0
+		}
+		if t < 1 {
+			animating = true
+		} else {
+			t = 1
+		}
+		eased := t * t
+		cardOpacity *= (1 - eased)
+		if !reduceMotion {
+			cardScale = 1 + 0.025*eased
+		}
+	}
+	if !reduceMotion {
+		auraPhase := colabOneSplashSpinPhase(now, shownAt, 3400*time.Millisecond)
+		auraPulse = ui.Bounce(ui.EaseInOut)(float32(auraPhase))
+	}
+	return cardOpacity, cardScale, cardOffsetY, auraPulse, animating
+}
+
+func (st *colabOneSplashViewState) render() {
+	c := ui.Current()
+
+	st.mu.Lock()
+	shownAt := st.shownAt
+	closing := st.closing
+	closingAt := st.closingAt
+	forceDark := st.forceDark
+	forceLocale := st.forceLocale
+	staticFrame := st.staticFrame
+	staticSpinPhase := st.staticSpinPhase
+	forceNow := st.forceNow
+	st.mu.Unlock()
+
+	revSig := ui.NewSignal[uint64](0)
+	st.mu.Lock()
+	st.revSig = revSig
+	st.mu.Unlock()
+	ui.OnCleanup(func() {
+		st.mu.Lock()
+		if st.revSig == revSig {
+			st.revSig = nil
+			st.frameLoop = nil
+		}
+		st.mu.Unlock()
+	})
+
+	darkMemo := ui.NewMemo(func() bool {
+		if forceDark != nil {
+			return *forceDark
+		}
+		if t := c.Theme(); t != nil {
+			return t.Dark
+		}
+		return false
+	})
+	palMemo := ui.NewMemo(func() colabOneSplashPalette {
+		return resolveColabOneSplashPalette(darkMemo.Get())
+	})
+	copyMemo := ui.NewMemo(func() colabOneSplashStrings {
+		_ = revSig.Get()
+		locale := colabOneGetLocale()
+		if forceLocale != "" {
+			locale = forceLocale
+		}
+		return colabOneSplashCopy(locale)
+	})
+	reduceMotionMemo := ui.NewMemo(func() bool {
+		return c.Preferences().ReduceMotion
+	})
+
 	logo := colabOneSplashLogo()
-	reduceMotion := c.Preferences().ReduceMotion
 
 	// Transparent outer canvas gives the floating card generous shadow headroom.
-	root := c.Root()
-	root.Background(ui.Transparent).Fill().Center()
-
-	var (
-		cardOpacity float32 = 1
-		cardScale   float32 = 1
-		cardOffsetY float32 = 0
-		auraPulse   float32 = 0.55
-		animating   bool
+	c.Root().Style(
+		s.Background(s.Transparent),
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Align(s.Center),
+		s.Justify(s.Center),
 	)
 
+	var (
+		initOpacity float32 = 1
+		initScale   float32 = 1
+		initOffsetY float32 = 0
+		initAura    float32 = 0.55
+	)
 	if !staticFrame {
-		now := time.Now()
+		now := c.Now()
 		if forceNow != nil {
 			now = *forceNow
 		}
-		if !shownAt.IsZero() {
-			t := float32(now.Sub(shownAt).Seconds() / colabOneSplashEnterDuration.Seconds())
-			if t < 0 {
-				t = 0
-			}
-			if t < 1 {
-				animating = true
-				eased := 1 - (1-t)*(1-t)*(1-t)
-				cardOpacity = eased
-				if !reduceMotion {
-					cardScale = 0.955 + 0.045*eased
-					cardOffsetY = (1 - eased) * 8
-				}
-			}
-		}
-		if closing && !closingAt.IsZero() {
-			t := float32(now.Sub(closingAt).Seconds() / colabOneSplashExitDuration.Seconds())
-			if t < 0 {
-				t = 0
-			}
-			if t < 1 {
-				animating = true
-			} else {
-				t = 1
-			}
-			eased := t * t
-			cardOpacity *= (1 - eased)
-			if !reduceMotion {
-				cardScale = 1 + 0.025*eased
-			}
-		}
-		if animating {
-			c.AnimationFrame()
-		}
-		if !reduceMotion {
-			auraPulse = root.Loop("splash-aura", 3400*time.Millisecond, ui.Bounce(ui.EaseInOut))
+		initReduceMotion := ui.Untrack(func() bool { return reduceMotionMemo.Get() })
+		initOpacity, initScale, initOffsetY, initAura, _ = colabOneSplashMotionAt(
+			now, shownAt, closing, closingAt, initReduceMotion,
+		)
+		if forceNow != nil {
+			// Deterministic single-frame animation tests advance spinner phase via forceNow
+			// while keeping ambient aura steady at its initial mount phase.
+			initAura = 0
 		}
 	}
 
-	card := ui.Column(c).
-		Size(colabOneSplashCardWidth, colabOneSplashCardHeight).
-		Radius(24).
-		LinearGradient(ui.LinearGradient{
-			From:  pal.cardTop,
-			To:    pal.cardBottom,
-			Angle: 180,
-		}).
-		Border(1, ui.Color{}).
-		BorderLinearGradient(ui.LinearGradient{
-			From:  pal.borderTop,
-			To:    pal.borderBottom,
-			Angle: 180,
-		}).
-		Shadow(0, 20, 42, -4, pal.shadowAmbient).
-		Shadow(0, 6, 16, -2, pal.shadowKey).
-		Opacity(cardOpacity).
-		Scale(cardScale, cardScale).
-		Translate(0, cardOffsetY).
+	opacitySig := ui.NewSignal(initOpacity)
+	scaleSig := ui.NewSignal(initScale)
+	offsetYSig := ui.NewSignal(initOffsetY)
+	auraPulseSig := ui.NewSignal(initAura)
+
+	if !staticFrame && forceNow == nil {
+		loop := ui.OnFrame(func(f ui.Frame) bool {
+			st.mu.Lock()
+			curShownAt := st.shownAt
+			curClosing := st.closing
+			curClosingAt := st.closingAt
+			st.mu.Unlock()
+			rm := reduceMotionMemo.Peek()
+			op, sc, dy, aura, animating := colabOneSplashMotionAt(f.Now, curShownAt, curClosing, curClosingAt, rm)
+			opacitySig.Set(op)
+			scaleSig.Set(sc)
+			offsetYSig.Set(dy)
+			auraPulseSig.Set(aura)
+			return animating || !rm
+		})
+		st.mu.Lock()
+		st.frameLoop = loop
+		st.mu.Unlock()
+		ui.Watch(reduceMotionMemo.Get, func(rm, _ bool) {
+			if !rm {
+				loop.Start()
+			} else {
+				auraPulseSig.Set(0.55)
+			}
+		})
+	}
+
+	card := ui.Column().
 		DragWindow().
-		Label(copyText.A11yBusy)
+		Label(func() string { return copyMemo.Get().A11yBusy }).
+		Style(
+			s.Size(colabOneSplashCardWidth, colabOneSplashCardHeight),
+			s.Radius(24),
+			s.BorderWidth(1),
+			s.Dynamic(func() s.Attr {
+				pal := palMemo.Get()
+				return s.Of(
+					ui.GradientFill(ui.LinearGradient{
+						From:  pal.cardTop,
+						To:    pal.cardBottom,
+						Angle: 180,
+					}),
+					ui.BorderGradient(ui.LinearGradient{
+						From:  pal.borderTop,
+						To:    pal.borderBottom,
+						Angle: 180,
+					}),
+					s.Shadow(
+						s.BoxShadow{X: 0, Y: 20, Blur: 42, Spread: -4, Color: pal.shadowAmbient},
+						s.BoxShadow{X: 0, Y: 6, Blur: 16, Spread: -2, Color: pal.shadowKey},
+					),
+				)
+			}),
+			s.Opacity(opacitySig),
+			s.Scale(scaleSig),
+			s.Y(offsetYSig),
+		)
 
 	card.Children(func() {
 		// Clipped interior stage so ambient aura & orbital rings never bleed past rounded corners.
-		ui.Column(c).Fill().Radius(24).Clip().Draw(func(p *ui.Painter, r ui.Rect) {
-			if !staticFrame && animating {
-				p.AnimationFrame()
-			}
-			// 1. Soft breathing Cobalt/Indigo studio aura centered behind the hero avatar.
-			auraBoost := float32(0.86 + 0.28*auraPulse)
-			p.FillRadialGradient(r, ui.RadialGradient{
-				Center: ui.Point{X: 0.5, Y: 0.28},
-				Radius: 210,
-				Stops: []ui.GradientStop{
-					{Color: pal.auraPrimary.Alpha(float32(pal.auraPrimary.A) / 255 * auraBoost), At: 0},
-					{Color: pal.auraSecondary.Alpha(float32(pal.auraSecondary.A) / 255 * auraBoost), At: 0.48},
-					{Color: ui.Transparent, At: 1},
-				},
-			}, 24)
+		var stageEl ui.Element
+		stage := ui.Column().
+			Ref(&stageEl).
+			Style(
+				s.Width(s.Fill),
+				s.Height(s.Fill),
+				s.Radius(24),
+				s.Overflow(s.Clip),
+			).
+			Draw(func(p *ui.Painter, r ui.Rect) {
+				pal := palMemo.Peek()
+				auraPulse := auraPulseSig.Peek()
 
-			// 2. Crisp top-center specular accent sheen.
-			sheenW := float32(136)
-			sheenRect := ui.Rect{
-				X: r.X + (r.W-sheenW)/2,
-				Y: r.Y + 0.5,
-				W: sheenW,
-				H: 1.5,
-			}
-			p.FillGradient(sheenRect, ui.LinearGradient{
-				Angle: 90,
-				Stops: []ui.GradientStop{
-					{Color: ui.Transparent, At: 0},
-					{Color: pal.topSheen, At: 0.5},
-					{Color: ui.Transparent, At: 1},
-				},
-			}, 1)
+				// 1. Soft breathing Cobalt/Indigo studio aura centered behind the hero avatar.
+				auraBoost := float32(0.86 + 0.28*auraPulse)
+				p.FillRadialGradient(r, ui.RadialGradient{
+					Center: ui.Point{X: 0.5, Y: 0.28},
+					Radius: 210,
+					Stops: []ui.GradientStop{
+						{Color: pal.auraPrimary.Alpha(float32(pal.auraPrimary.A) / 255 * auraBoost), At: 0},
+						{Color: pal.auraSecondary.Alpha(float32(pal.auraSecondary.A) / 255 * auraBoost), At: 0.48},
+						{Color: s.Transparent, At: 1},
+					},
+				}, 24)
 
-			// 3. Subtle concentric studio hairlines centered behind the hero avatar.
-			cx := r.X + r.W/2
-			cy := r.Y + 88
-			radii := []float32{82, 120, 160}
-			for i, rad := range radii {
-				fade := float32(1.0 - float64(i)*0.26)
-				var ring ui.Path
-				ring.Circle(cx, cy, rad)
-				p.StrokePath(&ring, 1, pal.ringStroke.Alpha(float32(pal.ringStroke.A)/255*fade))
-			}
-		}).Children(func() {
+				// 2. Crisp top-center specular accent sheen.
+				sheenW := float32(136)
+				sheenRect := ui.Rect{
+					X: r.X + (r.W-sheenW)/2,
+					Y: r.Y + 0.5,
+					W: sheenW,
+					H: 1.5,
+				}
+				p.FillGradient(sheenRect, ui.LinearGradient{
+					Angle: 90,
+					Stops: []ui.GradientStop{
+						{Color: s.Transparent, At: 0},
+						{Color: pal.topSheen, At: 0.5},
+						{Color: s.Transparent, At: 1},
+					},
+				}, 1)
+
+				// 3. Subtle concentric studio hairlines centered behind the hero avatar.
+				cx := r.X + r.W/2
+				cy := r.Y + 88
+				radii := []float32{82, 120, 160}
+				for i, rad := range radii {
+					fade := float32(1.0 - float64(i)*0.26)
+					var ring ui.Path
+					ring.Circle(cx, cy, rad)
+					p.StrokePath(&ring, 1, pal.ringStroke.Alpha(float32(pal.ringStroke.A)/255*fade))
+				}
+			})
+
+		ui.Effect(func() {
+			_ = palMemo.Get()
+			_ = auraPulseSig.Get()
+			stageEl.Repaint()
+		})
+
+		stage.Children(func() {
 			// Main vertical brand & loading body:
 			// Visual hierarchy: #1 Hero Avatar (largest) -> #2 3/4 Open-Gap Arc Spinner (second largest).
-			ui.Column(c).
-				Grow(1).
-				FillWidth().
-				Padding(30, 28, 22, 28).
-				AlignItems(ui.Center).
+			ui.Column().
+				Style(
+					s.Grow(1),
+					s.Width(s.Fill),
+					s.Padding(30, 28, 22, 28),
+					s.Align(s.Center),
+				).
 				Children(func() {
 					// #1 Largest focal element: ColabOne avatar pedestal.
-					ui.Box(c).
-						Size(colabOneSplashAvatarPedestalSize, colabOneSplashAvatarPedestalSize).
-						Radius(28).
-						Center().
-						Background(pal.avatarHaloFill).
-						Border(1.5, pal.avatarHaloBorder).
-						Shadow(0, 8, 28, -6, pal.avatarHaloGlow).
+					ui.Box().
+						Style(
+							s.Size(colabOneSplashAvatarPedestalSize, s.Px(colabOneSplashAvatarPedestalSize)),
+							s.Radius(28),
+							s.Align(s.Center),
+							s.Justify(s.Center),
+							s.BorderWidth(1.5),
+							s.Background(func() s.Color { return palMemo.Get().avatarHaloFill }),
+							s.BorderColor(func() s.Color { return palMemo.Get().avatarHaloBorder }),
+							s.Shadow(func() []s.BoxShadow {
+								return []s.BoxShadow{
+									{X: 0, Y: 8, Blur: 28, Spread: -6, Color: palMemo.Get().avatarHaloGlow},
+								}
+							}),
+						).
 						Children(func() {
-							tile := ui.Box(c).
-								Size(colabOneSplashAvatarTileSize, colabOneSplashAvatarTileSize).
-								Radius(22).
-								Center().
-								Background(ui.Hex("#ffffff")).
-								Border(1, pal.logoRing).
-								Shadow(0, 8, 22, -2, pal.logoShadow)
+							tile := ui.Box().
+								Style(
+									s.Size(colabOneSplashAvatarTileSize, s.Px(colabOneSplashAvatarTileSize)),
+									s.Radius(22),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Background(s.Hex("#ffffff")),
+									s.BorderWidth(1),
+									s.BorderColor(func() s.Color { return palMemo.Get().logoRing }),
+									s.Shadow(func() []s.BoxShadow {
+										return []s.BoxShadow{
+											{X: 0, Y: 8, Blur: 22, Spread: -2, Color: palMemo.Get().logoShadow},
+										}
+									}),
+								)
 							if logo != nil {
 								tile.Children(func() {
 									imgSize := colabOneSplashAvatarTileSize - 4
-									ui.Image(c, logo).
-										Size(imgSize, imgSize).
+									ui.Image(logo).
 										Fit(ui.Contain).
-										Radius(20).
-										Clip()
+										Style(
+											s.Size(imgSize, s.Px(imgSize)),
+											s.Radius(20),
+											s.Overflow(s.Clip),
+										)
 								})
 							}
 						})
 
 					// Brand wordmark directly beneath the hero avatar.
-					ui.Text(c, copyText.Brand).
-						Margin(16, 0, 0, 0).
-						FontSize(24).
-						FontWeight(700).
-						LetterSpacing(-0.5).
-						TextColor(pal.titleText).
-						SingleLine()
+					ui.Text(func() string { return copyMemo.Get().Brand }).
+						Style(
+							s.Margin(16, 0, 0, 0),
+							s.FontSize(24),
+							s.FontWeight(s.Bold),
+							s.LetterSpacing(-0.5),
+							s.TextColor(func() s.Color { return palMemo.Get().titleText }),
+							s.SingleLine(true),
+						)
 
 					// Workspace subtitle beneath the brand name.
-					ui.Text(c, copyText.Tagline).
-						Margin(4, 0, 0, 0).
-						FontSize(12.5).
-						FontWeight(500).
-						LetterSpacing(0.2).
-						TextColor(pal.taglineText).
-						SingleLine()
+					ui.Text(func() string { return copyMemo.Get().Tagline }).
+						Style(
+							s.Margin(4, 0, 0, 0),
+							s.FontSize(12.5),
+							s.FontWeight(s.Medium),
+							s.LetterSpacing(0.2),
+							s.TextColor(func() s.Color { return palMemo.Get().taglineText }),
+							s.SingleLine(true),
+						)
 
-					ui.Spacer(c)
+					ui.Spacer()
 
 					// #2 Second-largest focal element: continuously rotating 3/4 open-gap circular arc
 					// (270° arc, 90° open gap, 3 seconds per full revolution).
-					ui.Box(c).
-						Size(colabOneSplashSpinnerSize, colabOneSplashSpinnerSize).
+					var spinnerEl ui.Element
+					ui.Box().
+						Ref(&spinnerEl).
+						Style(s.Size(colabOneSplashSpinnerSize, s.Px(colabOneSplashSpinnerSize))).
 						Draw(func(p *ui.Painter, r ui.Rect) {
 							var phase float64
 							if staticFrame {
@@ -610,7 +760,10 @@ func (s *colabOneSplashViewState) render(c *ui.Context) {
 								if forceNow != nil {
 									now = *forceNow
 								}
-								phase = colabOneSplashSpinPhase(now, shownAt, colabOneSplashSpinnerDuration)
+								st.mu.Lock()
+								curShownAt := st.shownAt
+								st.mu.Unlock()
+								phase = colabOneSplashSpinPhase(now, curShownAt, colabOneSplashSpinnerDuration)
 							}
 							cx := float64(r.X + r.W/2)
 							cy := float64(r.Y + r.H/2)
@@ -621,57 +774,77 @@ func (s *colabOneSplashViewState) render(c *ui.Context) {
 								phase*2*math.Pi,
 								float64(colabOneSplashSpinnerArcSpan)*2*math.Pi,
 							)
-							p.StrokePath(&arc, colabOneSplashSpinnerStroke, pal.spinnerArc)
+							p.StrokePath(&arc, colabOneSplashSpinnerStroke, palMemo.Peek().spinnerArc)
 						})
 
-					ui.Text(c, copyText.Status).
-						Margin(12, 0, 0, 0).
-						FontSize(13).
-						FontWeight(500).
-						LetterSpacing(0.2).
-						TextColor(pal.statusText).
-						SingleLine()
+					ui.Effect(func() {
+						_ = palMemo.Get()
+						spinnerEl.Repaint()
+					})
 
-					ui.Spacer(c)
+					ui.Text(func() string { return copyMemo.Get().Status }).
+						Style(
+							s.Margin(12, 0, 0, 0),
+							s.FontSize(13),
+							s.FontWeight(s.Medium),
+							s.LetterSpacing(0.2),
+							s.TextColor(func() s.Color { return palMemo.Get().statusText }),
+							s.SingleLine(true),
+						)
+
+					ui.Spacer()
 				})
 
 			// Hairline divider separating main stage and studio footer signature.
-			ui.Box(c).
-				FillWidth().
-				Padding(0, 24).
+			ui.Box().
+				Style(
+					s.Width(s.Fill),
+					s.Padding(0, 24),
+				).
 				Children(func() {
-					ui.Box(c).
-						FillWidth().
-						Height(1).
-						Background(pal.divider)
+					ui.Box().
+						Style(
+							s.Width(s.Fill),
+							s.Height(1),
+							s.Background(func() s.Color { return palMemo.Get().divider }),
+						)
 				})
 
 			// Bottom studio signature row: workspace pillars + version badge.
-			ui.Row(c).
-				FillWidth().
-				Height(44).
-				Padding(0, 24).
-				AlignItems(ui.Center).
+			ui.Row().
+				Style(
+					s.Width(s.Fill),
+					s.Height(44),
+					s.Padding(0, 24),
+					s.Align(s.Center),
+				).
 				Children(func() {
-					ui.Text(c, copyText.Pillars).
-						FontSize(11).
-						FontWeight(500).
-						TextColor(pal.footerText).
-						SingleLine()
+					ui.Text(func() string { return copyMemo.Get().Pillars }).
+						Style(
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(func() s.Color { return palMemo.Get().footerText }),
+							s.SingleLine(true),
+						)
 
-					ui.Spacer(c)
+					ui.Spacer()
 
-					ui.Box(c).
-						Padding(2, 8).
-						Radius(999).
-						Background(pal.versionBg).
-						Border(1, pal.versionBorder).
+					ui.Box().
+						Style(
+							s.Padding(2, 8),
+							s.Radius(999),
+							s.BorderWidth(1),
+							s.Background(func() s.Color { return palMemo.Get().versionBg }),
+							s.BorderColor(func() s.Color { return palMemo.Get().versionBorder }),
+						).
 						Children(func() {
-							ui.Text(c, copyText.Version).
-								FontSize(10.5).
-								FontWeight(600).
-								TextColor(pal.versionText).
-								SingleLine()
+							ui.Text(func() string { return copyMemo.Get().Version }).
+								Style(
+									s.FontSize(10.5),
+									s.FontWeight(s.Semibold),
+									s.TextColor(func() s.Color { return palMemo.Get().versionText }),
+									s.SingleLine(true),
+								)
 						})
 				})
 		})

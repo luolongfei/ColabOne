@@ -235,6 +235,11 @@ def colabone_prepare_update_manifests(
             raise ColabOneUpdateManifestError(
                 f"{manifest_path.name} is missing Ed25519 signature"
             )
+        sig2 = manifest.get("signature2")
+        if not isinstance(sig2, str) or not sig2.strip():
+            raise ColabOneUpdateManifestError(
+                f"{manifest_path.name} is missing Ed25519 signature2"
+            )
 
         archive_name = _asset_name_from_url(manifest.get("url", ""), f"{manifest_path.name}.url")
         archive_path = dist_dir / archive_name
@@ -267,6 +272,10 @@ def colabone_prepare_update_manifests(
                 if not isinstance(delta.get("signature"), str) or not delta["signature"].strip():
                     raise ColabOneUpdateManifestError(
                         f"{manifest_path.name}.deltas[{idx}] is missing signature"
+                    )
+                if not isinstance(delta.get("signature2"), str) or not delta["signature2"].strip():
+                    raise ColabOneUpdateManifestError(
+                        f"{manifest_path.name}.deltas[{idx}] is missing signature2"
                     )
                 delta_name = _asset_name_from_url(
                     delta.get("url", ""), f"{manifest_path.name}.deltas[{idx}].url"

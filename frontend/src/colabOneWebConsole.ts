@@ -85,11 +85,15 @@ let webSnapshotEpoch = 0;
 let webAuthEpoch = 0;
 
 export function isColabOneDesktopRuntime(): boolean {
-  return (
-    typeof globalThis === "object" &&
-    typeof (globalThis as { mygo?: { callWith?: unknown } }).mygo?.callWith ===
-      "function"
-  );
+  if (typeof globalThis !== "object") {
+    return false;
+  }
+  const page = globalThis as {
+    __mygo?: { runtime?: { callWith?: unknown } };
+    mygo?: { callWith?: unknown };
+  };
+  const runtime = page.__mygo?.runtime ?? page.mygo;
+  return typeof runtime?.callWith === "function";
 }
 
 export function isColabOneWebRuntime(): boolean {

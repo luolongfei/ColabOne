@@ -1,20 +1,20 @@
 {
-  "tag": "b13409",
+  "tag": "b13747",
   "assets": [
     {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13409/cudart-llama-b13409-bin-ubuntu-cuda-12.8-x64.tar.gz",
-      "sha256": "e3879fc63ecda8d42cbae7fe4bdb3915fb91d5f5437caa0950c5fa52ef3e1072"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13747/cudart-llama-b13747-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "sha256": "c0f67d997ca7fbccdd3cfc3c632e9b80eab93e977298dbfb400b67c8403bf76d"
     },
     {
-      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13409/llama-b13409-bin-ubuntu-cuda-12.8-x64.tar.gz",
-      "sha256": "64b66c8c98905bc79aa76d6be5383f1e3baf617b98816b34c93ed9ad2f0c52be"
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13747/llama-b13747-bin-ubuntu-cuda-12.8-x64.tar.gz",
+      "sha256": "d34fed968cd261cc224afcc4e69a77c7e4201edc6442debca5a248e3767c0050"
     }
   ],
   "engines": {
     "llama_cpp": {
       "id": "llama_cpp",
       "name": "llama.cpp",
-      "tag": "b13409",
+      "tag": "b13747",
       "license": "MIT",
       "commercial_ok": true,
       "supported_formats": ["gguf"],
@@ -24,19 +24,19 @@
       "supports_moe_cache": true,
       "assets": [
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13409/cudart-llama-b13409-bin-ubuntu-cuda-12.8-x64.tar.gz",
-          "sha256": "e3879fc63ecda8d42cbae7fe4bdb3915fb91d5f5437caa0950c5fa52ef3e1072"
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13747/cudart-llama-b13747-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "sha256": "c0f67d997ca7fbccdd3cfc3c632e9b80eab93e977298dbfb400b67c8403bf76d"
         },
         {
-          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13409/llama-b13409-bin-ubuntu-cuda-12.8-x64.tar.gz",
-          "sha256": "64b66c8c98905bc79aa76d6be5383f1e3baf617b98816b34c93ed9ad2f0c52be"
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13747/llama-b13747-bin-ubuntu-cuda-12.8-x64.tar.gz",
+          "sha256": "d34fed968cd261cc224afcc4e69a77c7e4201edc6442debca5a248e3767c0050"
         }
       ]
     },
     "seppia": {
       "id": "seppia",
       "name": "Seppia",
-      "tag": "v0.7.0",
+      "tag": "v0.8.6",
       "license": "BUSL-1.1",
       "commercial_ok": false,
       "license_notice": "Seppia 采用 BUSL-1.1 协议：个人、学术研究、非商用及年营收/融资低于 100 万美元可免费使用。",
@@ -50,15 +50,15 @@
       "max_context": 1048576,
       "assets": [
         {
-          "url": "https://github.com/sfumato-ai/seppia/releases/download/v0.7.0/seppia-linux-x86_64-cu128.tar.gz",
-          "sha256": "70ab1b45176ce6b61e02d7320a2f3b30e3bfddb51d2cc0251b8f5c7a4c57b26c"
+          "url": "https://github.com/sfumato-ai/seppia/releases/download/v0.8.6/seppia-linux-x86_64-cu128.tar.gz",
+          "sha256": "da35309738685104ddc9c238dfc2e5e4e1aa4bd45e1ba1a22d52056092334df5"
         }
       ]
     },
     "strata": {
       "id": "strata",
       "name": "Strata",
-      "tag": "v0.2.33",
+      "tag": "v0.2.44",
       "license": "MIT",
       "commercial_ok": true,
       "supported_formats": ["gguf"],
@@ -71,21 +71,21 @@
       "max_context": 1048576,
       "assets": [
         {
-          "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-control-0.1.83-linux-x86_64.tar.gz",
-          "sha256": "128fef84f3cf8ea335133f93b7aaf44882514ae5e1cd0e4db8dc14459ba8c2dd"
+          "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.44/strata-control-0.1.96-linux-x86_64.tar.gz",
+          "sha256": "44ed657d2937d18c30d934616429eb80455b0022ce7f9cb01dc7719a65bfdc88"
         }
       ],
       "shape_assets": {
         "q4_lite": [
           {
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
-            "sha256": "ae23cd19ba3e550e0daa826ae3eae43acf8d881a02f58c109a79f0e97b6c2d98"
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-q4-lite-0.1.94-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "bf430e08521539a40b9082cd9432ad9f4e1277b79650181aafb4f3437c6ba4ef"
           }
         ],
         "qwen38": [
           {
-            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-engine-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
-            "sha256": "fec233116cc1e6bffcd3de520accd5fb09a29bdba86ce06ed779d0b6c2df30e1"
+            "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.42/strata-engine-0.1.94-linux-x86_64-cuda-cuda12.tar.gz",
+            "sha256": "d0e042c84f7033902ebb42336cf31bd5330564ad9edef7791a0fafae67aa1260"
           }
         ],
         "inkling2": [
@@ -99,7 +99,7 @@
     "sglang": {
       "id": "sglang",
       "name": "SGLang",
-      "tag": "1.0.0",
+      "tag": "1.0.1",
       "license": "Apache-2.0",
       "commercial_ok": true,
       "supported_formats": ["safetensors"],
@@ -108,7 +108,7 @@
       "supports_dflash2": true,
       "supports_radix_cache": true,
       "supports_continuous_batching": true,
-      "pip_packages": ["sglang==1.0.0"]
+      "pip_packages": ["sglang==1.0.1"]
     }
   },
   "drafters": [

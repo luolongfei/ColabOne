@@ -136,8 +136,10 @@ def stage_mygo_updater_artifacts(
         raise RuntimeError(
             f"MyGo updater manifest {manifest_src.name} version {manifest.get('version')!r} != {version!r}"
         )
-    if not manifest.get("signature"):
+    if not isinstance(manifest.get("signature"), str) or not manifest["signature"].strip():
         raise RuntimeError(f"MyGo updater manifest {manifest_src.name} is missing signature")
+    if not isinstance(manifest.get("signature2"), str) or not manifest["signature2"].strip():
+        raise RuntimeError(f"MyGo updater manifest {manifest_src.name} is missing signature2")
 
     archive_src = platform_dir / f"{slug}-{version}-{target}.tar.gz"
     if not archive_src.is_file() or archive_src.stat().st_size <= 0:

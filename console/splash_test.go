@@ -369,3 +369,79 @@ func TestColabOneSplashSpinnerDuration(t *testing.T) {
 		t.Fatal("expected splash 3/4 loading arc to return to exact starting angle after 3000ms (1 full revolution)")
 	}
 }
+
+func TestColabOneSplashReactiveLifecycleWithTester(t *testing.T) {
+	origLocale := colabOneGetLocale()
+	t.Cleanup(func() { colabOneSetLocaleState(origLocale) })
+	colabOneSetLocaleState(colabOneLocaleEnUS)
+
+	startAt := time.Unix(1_700_000_000, 0)
+
+	for _, reduceMotion := range []bool{false, true} {
+		state := &colabOneSplashViewState{shownAt: startAt}
+		tt := ui.NewTesterWith(state.render, colabOneSplashWindowWidth, colabOneSplashWindowHeight, ui.TesterOptions{
+			Now:          startAt,
+			Dark:         false,
+			ReduceMotion: reduceMotion,
+			Preferences:  ui.Preferences{ReduceMotion: reduceMotion},
+		})
+		t.Cleanup(tt.Close)
+
+		if !tt.HasText("ColabOne") || !tt.HasText("Starting workspace") {
+			t.Fatalf("reduceMotion=%v: missing expected English splash texts: %v", reduceMotion, tt.Texts())
+		}
+
+		// Complete enter animation (280ms) and verify card interior is opaque and bright in light theme.
+		tt.Advance(350 * time.Millisecond)
+		imgLight := tt.Image()
+		b := imgLight.Bounds()
+		lightSample := imgLight.RGBAAt(b.Dx()/4, b.Dy()*3/4)
+		if lightSample.A < 250 {
+			t.Fatalf("reduceMotion=%v: expected opaque light card after enter, alpha=%d", reduceMotion, lightSample.A)
+		}
+		lightLum := 0.2126*float64(lightSample.R) + 0.7152*float64(lightSample.G) + 0.0722*float64(lightSample.B)
+
+		// Live theme switch to dark updates rendered palette reactively.
+		tt.SetDark(true)
+		imgDark := tt.Image()
+		darkSample := imgDark.RGBAAt(b.Dx()/4, b.Dy()*3/4)
+		darkLum := 0.2126*float64(darkSample.R) + 0.7152*float64(darkSample.G) + 0.0722*float64(darkSample.B)
+		if lightLum <= darkLum+120 {
+			t.Fatalf("reduceMotion=%v: expected live dark theme switch luminance drop (light=%.1f dark=%.1f)", reduceMotion, lightLum, darkLum)
+		}
+
+		// Live locale update refreshes copy reactively through notifyChanged.
+		colabOneSetLocaleState(colabOneLocaleZhCN)
+		state.notifyChanged()
+		tt.Frame()
+		if !tt.HasText("正在启动工作空间") {
+			t.Fatalf("reduceMotion=%v: expected Chinese splash text after locale update, got %v", reduceMotion, tt.Texts())
+		}
+		colabOneSetLocaleState(colabOneLocaleEnUS)
+		state.notifyChanged()
+		tt.Frame()
+
+		// Exit fade-out works cleanly even when ReduceMotion had stopped the idle aura loop.
+		state.markClosing(tt.Now())
+		state.notifyChanged()
+		tt.Advance(colabOneSplashExitDuration + 50*time.Millisecond)
+		imgClosed := tt.Image()
+		closedSample := imgClosed.RGBAAt(b.Dx()/4, b.Dy()*3/4)
+		if closedSample.A > 5 {
+			t.Fatalf("reduceMotion=%v: expected splash card faded out to alpha ~0, got alpha=%d", reduceMotion, closedSample.A)
+		}
+
+		if got := tt.Untracked(); len(got) > 0 {
+			t.Fatalf("reduceMotion=%v: unexpected untracked reactive reads: %v", reduceMotion, got)
+		}
+		if got := tt.OwnedWrites(); len(got) > 0 {
+			t.Fatalf("reduceMotion=%v: unexpected owned signal writes: %v", reduceMotion, got)
+		}
+		if got := tt.StaticEffects(); len(got) > 0 {
+			t.Fatalf("reduceMotion=%v: unexpected static effects: %v", reduceMotion, got)
+		}
+		if got := tt.StoreWrites(); len(got) > 0 {
+			t.Fatalf("reduceMotion=%v: unexpected store writes: %v", reduceMotion, got)
+		}
+	}
+}

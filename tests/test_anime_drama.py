@@ -102,8 +102,8 @@ def test_comfy_catalog_and_anime_template_valid():
     cat_path = Path(__file__).resolve().parents[1] / "catalog" / "comfyui.json"
     data = json.loads(cat_path.read_text(encoding="utf-8"))
     catalog = ComfyCatalog.model_validate(data)
-    assert catalog.tag == "v0.49.0"
-    assert catalog.commit == "81ede5430d11d1b4020e8bf0d84fbf990896696e"
+    assert catalog.tag == "v0.50.0"
+    assert catalog.commit == "908b255d84823bcd8449ce149bdd1ef3706a6490"
 
     tmpl = next((t for t in catalog.templates if t.id == "anime-drama-2d"), None)
     assert tmpl is not None

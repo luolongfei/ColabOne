@@ -33,6 +33,7 @@ import {
 } from "./colabOneWebConsole";
 
 const globalWithMyGo = globalThis as typeof globalThis & {
+  __mygo?: { runtime?: { callWith?: (...args: unknown[]) => unknown } };
   mygo?: { callWith?: (...args: unknown[]) => unknown };
 };
 
@@ -56,10 +57,12 @@ function makeResponse(
 }
 
 describe("colabOneWebConsole runtime detection and normalization", () => {
+  const originalInternalMyGo = globalWithMyGo.__mygo;
   const originalMyGo = globalWithMyGo.mygo;
   const originalWindow = globalThis.window;
 
   afterEach(() => {
+    globalWithMyGo.__mygo = originalInternalMyGo;
     globalWithMyGo.mygo = originalMyGo;
     Object.defineProperty(globalThis, "window", {
       value: originalWindow,
@@ -73,6 +76,7 @@ describe("colabOneWebConsole runtime detection and normalization", () => {
   });
 
   it("distinguishes desktop runtime from browser web runtime", () => {
+    delete globalWithMyGo.__mygo;
     delete globalWithMyGo.mygo;
     Object.defineProperty(globalThis, "window", {
       value: { location: { protocol: "https:" } },
@@ -95,6 +99,12 @@ describe("colabOneWebConsole runtime detection and normalization", () => {
       configurable: true,
       writable: true,
     });
+    expect(isColabOneDesktopRuntime()).toBe(true);
+    expect(isColabOneWebRuntime()).toBe(false);
+
+    // MyGo 1.0 custom RuntimeName bridge via globalThis.__mygo.runtime
+    delete globalWithMyGo.mygo;
+    globalWithMyGo.__mygo = { runtime: { callWith: vi.fn() } };
     expect(isColabOneDesktopRuntime()).toBe(true);
     expect(isColabOneWebRuntime()).toBe(false);
   });

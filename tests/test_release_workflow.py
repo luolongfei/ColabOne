@@ -139,12 +139,14 @@ def test_release_update_manifest_validates_and_injects_bilingual_notes(tmp_path:
             "url": f"https://github.com/luolongfei/ColabOne/releases/download/v0.1.7/{archive.name}",
             "size": archive.stat().st_size,
             "signature": "c2lnbmF0dXJl",
+            "signature2": "c2lnbmF0dXJlMg==",
             "deltas": [
                 {
                     "from": "0.1.6",
                     "url": f"https://github.com/luolongfei/ColabOne/releases/download/v0.1.7/{delta.name}",
                     "size": delta.stat().st_size,
                     "signature": "ZGVsdGFzaWc=",
+                    "signature2": "ZGVsdGFzaWcy",
                 }
             ],
         }
@@ -169,6 +171,7 @@ def test_release_update_manifest_validates_and_injects_bilingual_notes(tmp_path:
     for target in ("windows-amd64", "darwin-arm64"):
         updated = json.loads((dist / f"update-{target}.json").read_text(encoding="utf-8"))
         assert updated["signature"] == "c2lnbmF0dXJl"
+        assert updated["signature2"] == "c2lnbmF0dXJlMg=="
         assert "## 新增功能" in updated["notes"]
         assert "## New Features" in updated["notes"]
 

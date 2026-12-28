@@ -43,7 +43,7 @@ from server.avatar_engines import (
 COLABONE_AUDIO_EXTRACT_REPOS: dict[str, dict[str, Any]] = {
     "python_audio_separator": {
         "repo": "https://github.com/nomadkaraoke/python-audio-separator.git",
-        "commit": "3d0d109de0cf0905af37df89f2ad4414ad94ff9a",
+        "commit": "f5aa3fd4bcc49a0ce6fa4e4f13e3d5fc469d1859",
         "license": "MIT",
         "commercial_ok": True,
     },
@@ -85,7 +85,7 @@ COLABONE_AUDIO_EXTRACT_REPOS: dict[str, dict[str, Any]] = {
     },
     "sam3": {
         "repo": "https://github.com/facebookresearch/sam3.git",
-        "commit": "a922b94a49a24e442a452361d1cc661bd969d2f4",
+        "commit": "8a0d491a3db545df8ef4a72893a01dbb5de8a33d",
         "license": "SAM License",
         "commercial_ok": False,
     },

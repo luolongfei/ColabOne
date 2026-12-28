@@ -9,7 +9,7 @@ flowchart LR
   API --> Llama["llama.cpp / CUDA (:8081)"]
   API --> PublicAPI["Public OpenAI gateway (:7861)"]
   PublicAPI --> CF1[Cloudflared tunnel]
-  API --> Comfy["ComfyUI v0.49.0 (:8188)"]
+  API --> Comfy["ComfyUI v0.50.0 (:8188)"]
   API --> TTS["Isolated Remote TTS Workers (server/tts_engines.py & server/tts_worker_*.py, 8 engines)"]
   ComfyProxy["Authenticated Canvas Proxy (:8189)"] --> Comfy
   ComfyProxy --> CF2[Cloudflared tunnel]
@@ -26,7 +26,7 @@ The bootstrap uploads the remote Python control service (`server/`, `common/`, `
 - `127.0.0.1:7860`: private control API (`/api/v1/*`), reached only through authenticated Colab kernel RPC;
 - `127.0.0.1:8081`: `llama-server` (`llama.cpp` CUDA engine for GGUF LLMs);
 - `127.0.0.1:7861`: separate public OpenAI-compatible text gateway fronted by Cloudflared;
-- `127.0.0.1:8188`: `ComfyUI` workflow engine (`v0.49.0`, mutually exclusive in GPU VRAM with `llama-server`, with DynamicVRAM + `--async-offload` hybrid VRAM/Host RAM offloading on <= 48 GB GPUs);
+- `127.0.0.1:8188`: `ComfyUI` workflow engine (`v0.50.0`, mutually exclusive in GPU VRAM with `llama-server`, with DynamicVRAM + `--async-offload` hybrid VRAM/Host RAM offloading on <= 48 GB GPUs);
 - `127.0.0.1:8189`: authenticated HTTP + WebSocket reverse proxy for the ComfyUI Native Canvas fronted by Cloudflared.
 
 Authenticated Colab kernel executions proxy control requests to port `7860`; POST bodies are uploaded as short-lived files so credentials, workflows, and parameters are not embedded in notebook source. One lock serializes kernel requests over a reused pure Go WebSocket (`coder/websocket`); proxy-token changes reconnect without replaying mutations.
@@ -57,9 +57,9 @@ On the remote VM, `server/telemetry.py` (`ColabOneResourceSampler`) samples live
 
 ## Packaging
 
-ColabOne is distributed under **GNU GPL-3.0** (matching ComfyUI) while preserving all upstream Apache-2.0, MIT, ISC, and SIL OFL 1.1 attribution notices (`NOTICE`, `third_party/SOURCES.md`). The desktop client ships as a **pure Go single-binary application** (`ColabOne.app` on macOS, `ColabOne.exe` on Windows) built with **MyGo `v0.11.1`**, embedding both the compiled Vue 3 frontend assets and the remote Python control service bundle (`server/`, `common/`, `catalog/` synced into `console/internal/servicebundle/embedded/`) via `go:embed`. Zero local Python runtime, virtualenv, or sibling `runtime/`/`site-packages/` folders are required or shipped on the desktop; the remote Colab VM continues to run the embedded Python FastAPI control service (`server/`), `llama.cpp`, and `ComfyUI`. Neither model weights nor ComfyUI binaries or source are bundled in the desktop client; local MCP tools are not shipped. Go, remote-service Python, and frontend checks run on both supported platforms; native manual checks and live GPU validation are reported separately.
+ColabOne is distributed under **GNU GPL-3.0** (matching ComfyUI) while preserving all upstream Apache-2.0, MIT, ISC, and SIL OFL 1.1 attribution notices (`NOTICE`, `third_party/SOURCES.md`). The desktop client ships as a **pure Go single-binary application** (`ColabOne.app` on macOS, `ColabOne.exe` on Windows) built with **MyGo `v1.0.0-beta.17`**, embedding both the compiled Vue 3 frontend assets and the remote Python control service bundle (`server/`, `common/`, `catalog/` synced into `console/internal/servicebundle/embedded/`) via `go:embed`. Zero local Python runtime, virtualenv, or sibling `runtime/`/`site-packages/` folders are required or shipped on the desktop; the remote Colab VM continues to run the embedded Python FastAPI control service (`server/`), `llama.cpp`, and `ComfyUI`. Neither model weights nor ComfyUI binaries or source are bundled in the desktop client; local MCP tools are not shipped. Go, remote-service Python, and frontend checks run on both supported platforms; native manual checks and live GPU validation are reported separately.
 
-Built-in desktop auto-updates are powered by **MyGo `v0.11.1`** `mygo.Updater` against GitHub Releases (`update-<target>.json` manifests paired with full `.tar.gz` archives and `.delta` patches). Every update archive and delta patch is signed in GitHub Actions with `MYGO_UPDATER_PRIVATE_KEY` and verified locally via Ed25519 against `updates.publicKey` in `console/mygo.json`. Release workflows inject the annotated tag's bilingual release notes into `update-<target>.json` and upload archives and patches ahead of manifests to a draft release before atomically publishing, preventing clients from observing incomplete releases. Updates prefer bsdiff binary deltas with automatic full-archive fallback, support an optional prerelease channel, gracefully fall back to manual GitHub Release downloads when the install directory is read-only, and restart the desktop client non-disruptively—active remote Colab GPUs stay running and reconnect automatically after relaunch.
+Built-in desktop auto-updates are powered by **MyGo `v1.0.0-beta.17`** `mygo.Updater` against GitHub Releases (`update-<target>.json` manifests paired with full `.tar.gz` archives and `.delta` patches). Every update archive and delta patch is signed in GitHub Actions with `MYGO_UPDATER_PRIVATE_KEY` and verified locally via Ed25519 against `updates.publicKey` in `console/mygo.json`. Release workflows inject the annotated tag's bilingual release notes into `update-<target>.json` and upload archives and patches ahead of manifests to a draft release before atomically publishing, preventing clients from observing incomplete releases. Updates prefer bsdiff binary deltas with automatic full-archive fallback, support an optional prerelease channel, gracefully fall back to manual GitHub Release downloads when the install directory is read-only, and restart the desktop client non-disruptively—active remote Colab GPUs stay running and reconnect automatically after relaunch.
 
 ## Desktop activity and saved login
 
@@ -83,7 +83,7 @@ Protocol `7` advertises `capabilities: ["public_api", "comfyui", "comfyui_hf_tok
 
 ## ComfyUI workflow studio and native canvas (Protocol 7)
 
-Protocol `7` integrates **ComfyUI** by Comfy-Org (GPL-3.0), pinned to tag `v0.49.0` (commit `81ede5430d11d1b4020e8bf0d84fbf990896696e`), fetched and executed exclusively on the remote Colab GPU runtime (`127.0.0.1:8188`). The standalone **ComfyUI** sidebar workspace provides a dual-layer experience:
+Protocol `7` integrates **ComfyUI** by Comfy-Org (GPL-3.0), pinned to tag `v0.50.0` (commit `908b255d84823bcd8449ce149bdd1ef3706a6490`), fetched and executed exclusively on the remote Colab GPU runtime (`127.0.0.1:8188`). The standalone **ComfyUI** sidebar workspace provides a dual-layer experience:
 
 1. **Workflow Studio** (Phase 1 universal foundation):
    - **Workflow import & persistence**: Imports ComfyUI API-format JSON graphs (node-ID keyed objects with `class_type` and `inputs`; canvas-format graphs containing a top-level `nodes` array are rejected with instructions to export via ComfyUI **Save (API Format)**). Saved workflows live under `/content/colabone-data/workflows/**` and sync automatically to `ColabOne_Drive/workspace/workflows/**`.
