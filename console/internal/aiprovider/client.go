@@ -240,7 +240,7 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 	if err != nil {
 		return nil, err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, valid.BaseURL+"/chat/completions", bytes.NewReader(rawBody))
@@ -416,7 +416,7 @@ func (c *ColabOneAIProviderClient) chatCompleteJSON(ctx context.Context, profile
 	if err != nil {
 		return "", "", err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, valid.BaseURL+"/chat/completions", bytes.NewReader(rawBody))

@@ -1,7 +1,7 @@
 #co-short-drama .co-app {
   & .co-drama-sheet,
   & .co-take-review {
-    --co-sheet-green: light-dark(#197052, #75d2a4);
+    --co-sheet-green: var(--co-success-text);
   }
   & .co-take-review {
     display: grid;
@@ -14,13 +14,9 @@
       font-size: 13px;
     }
     & .co-btn.is-retain.is-chosen {
-      color: var(--co-sheet-green);
-      border-color: color-mix(
-        in srgb,
-        var(--co-sheet-green) 32%,
-        var(--co-line)
-      );
-      background: color-mix(in srgb, var(--co-sheet-green) 8%, var(--co-bg));
+      color: var(--co-success-text);
+      border-color: var(--co-success-border);
+      background: var(--co-success-bg);
     }
     & .co-take-memo {
       white-space: pre-wrap;
@@ -41,8 +37,9 @@
     }
     & .co-sheet-check {
       background: var(--co-surface);
-      border: 1px solid var(--co-line);
+      border: 1px solid var(--co-border);
       border-radius: var(--co-round);
+      box-shadow: var(--co-card-shadow);
       padding: 14px 16px;
     }
     & .co-sheet-check div {
@@ -66,13 +63,16 @@
       width: 135px;
     }
     & .co-sheet-scene {
-      margin-bottom: 18px;
-      border: 1px solid var(--co-line);
+      margin-bottom: 16px;
+      background: var(--co-surface);
+      border: 1px solid var(--co-border);
       border-radius: var(--co-round);
+      box-shadow: var(--co-card-shadow);
+      overflow: hidden;
       & > header {
-        padding: 12px 17px;
-        background: var(--co-fill);
-        border-radius: var(--co-round) var(--co-round) 0 0;
+        padding: 11px 16px;
+        background: var(--co-subtle);
+        border-radius: 0;
         gap: 6px 14px;
       }
       & > header h3 {

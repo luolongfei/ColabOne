@@ -12911,7 +12911,7 @@ test("AI provider modal supports model dropdowns, custom input, and closes with 
             prompt_ready: true,
             image_ready: true,
             base_url: req.payload?.base_url || "https://api.openai.com/v1",
-            text_model: req.payload?.text_model || "gpt-6-luna",
+            text_model: req.payload?.text_model || "gpt-6.3-astra",
             image_model: req.payload?.image_model || "gpt-image-2",
             has_api_key: true,
             masked_api_key: "sk-***test",
@@ -12967,14 +12967,17 @@ test("AI provider modal supports model dropdowns, custom input, and closes with 
     });
 
   const textSelect = modal.getByTestId("ai-provider-openai-text-model-select");
-  await expect(textSelect).toContainText("gpt-6-luna");
+  await expect(textSelect).toContainText("gpt-6.3-astra");
   await textSelect.click();
   const visibleDropdown = page.locator(
     ".ant-select-dropdown:not(.ant-select-dropdown-hidden)",
   );
   for (const id of [
-    "gpt-6-sol",
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
     "gpt-6.1-sol",
+    "gpt-6-sol",
     "gpt-6-luna",
     "gpt-6.1-terra",
   ]) {
@@ -17602,4 +17605,101 @@ test("Short Drama Studio pauses a directed Blender shot and cancels without uplo
       ),
     ),
   ).toEqual([]);
+});
+
+test("Short Drama Studio handles layered Escape navigation and full-bleed mobile layout cleanly", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(msg.text());
+  });
+  page.on("pageerror", (err) => errors.push(err.message));
+
+  const { studio } = await openShortDramaStudio(page, false);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+
+  // Empty project shelf renders the onboarding block cleanly below the header.
+  const emptyLayout = await studio.evaluate((el) => {
+    const hero = el.querySelector(".co-project-shelf .co-hero")?.getBoundingClientRect();
+    const start = el.querySelector(".co-project-start")?.getBoundingClientRect();
+    return {
+      heroBottom: hero ? Math.round(hero.bottom) : -1,
+      startTop: start ? Math.round(start.top) : -1,
+    };
+  });
+  expect(emptyLayout.startTop).toBeGreaterThanOrEqual(emptyLayout.heroBottom);
+
+  // Add a local character with a photo so gallery lightbox & mobile cards can be exercised.
+  await click("角色库");
+  await click("添加角色");
+  await studio.getByLabel("角色名", { exact: true }).fill("陈远");
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const chooser = page.waitForEvent("filechooser");
+  await studio.getByRole("button", { name: /上传照片|添加照片/ }).first().click();
+  await (await chooser).setFiles({
+    name: "portrait.png",
+    mimeType: "image/png",
+    buffer: png,
+  });
+  await click("保存到角色库");
+
+  // Library search input leaves room for the leading search icon.
+  const searchPadding = await studio
+    .locator(".co-cast-search > input")
+    .evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft || "0"));
+  expect(searchPadding).toBeGreaterThanOrEqual(28);
+
+  // Escape inside the gallery lightbox closes ONLY the lightbox, keeping gallery and studio open.
+  await studio.getByLabel("查看陈远的全部定妆照").click();
+  await studio.locator(".co-gallery-hero").click();
+  await expect(studio.locator(".co-gallery-dialog[open]")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(studio.locator(".co-gallery-dialog[open]")).toHaveCount(0);
+  await expect(studio.getByRole("button", { name: "全部角色", exact: true })).toBeVisible();
+
+  // Next Escape returns from role gallery to the character library list, then to project shelf.
+  await page.keyboard.press("Escape");
+  await expect(studio.locator(".co-library-person")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(studio.getByRole("heading", { name: "开始第一部短剧" })).toBeVisible();
+
+  // Mobile 390x844 layout: full-bleed drawer body (padding 0), single-row shelf header, no overflow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileDrawer = await page.evaluate(() => {
+    const body = document.querySelector(".co-drama-drawer .ant-drawer-body");
+    const top = document.querySelector("#co-short-drama .co-top");
+    return {
+      bodyPadTop: body ? parseFloat(getComputedStyle(body).paddingTop || "0") : -1,
+      bodyPadLeft: body ? parseFloat(getComputedStyle(body).paddingLeft || "0") : -1,
+      topHeight: top ? Math.round(top.getBoundingClientRect().height) : -1,
+    };
+  });
+  expect(mobileDrawer.bodyPadTop).toBe(0);
+  expect(mobileDrawer.bodyPadLeft).toBe(0);
+  expect(mobileDrawer.topHeight).toBeLessThanOrEqual(62);
+
+  await click("角色库");
+  const mobileLibrary = await studio.evaluate((el) => {
+    const btn = el.querySelector(".co-person-action .co-btn:not(.co-tool)");
+    return {
+      overflow: el.scrollWidth - el.clientWidth,
+      btnHeight: btn ? Math.round(btn.getBoundingClientRect().height) : -1,
+      btnClipped: btn ? btn.scrollWidth - btn.clientWidth : -1,
+    };
+  });
+  expect(mobileLibrary.overflow).toBeLessThanOrEqual(1);
+  expect(mobileLibrary.btnHeight).toBeLessThanOrEqual(46);
+  expect(mobileLibrary.btnClipped).toBeLessThanOrEqual(2);
+
+  // Escape leaves library back to shelf, then closes the studio drawer cleanly.
+  await page.keyboard.press("Escape");
+  await expect(studio.getByRole("heading", { name: "开始第一部短剧" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(studio).toBeHidden();
+  expect(errors).toEqual([]);
 });

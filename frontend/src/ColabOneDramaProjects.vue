@@ -71,17 +71,14 @@ const cards = computed(() => {
 
 <template>
   <section class="co-project-shelf" aria-label="我的工程">
-    <header
-      class="co-row co-between co-hero"
-      :class="{ 'is-empty': !cards.length }"
-    >
-      <h2>我的工程</h2>
-      <div v-if="!cards.length" class="co-project-start">
-        <PhFilmSlate weight="duotone" :size="56" />
-        <h3>开始第一部短剧</h3>
-        <p>新建工程开始选角，或打开本机的短剧工程文件。</p>
+    <header class="co-row co-between co-hero">
+      <div class="co-row co-gap co-project-heading">
+        <h2>我的工程</h2>
+        <span v-if="cards.length" class="co-project-count">{{
+          cards.length
+        }}</span>
       </div>
-      <div class="co-row co-gap">
+      <div v-if="cards.length" class="co-row co-gap">
         <button type="button" class="co-btn" @click="emit('import')">
           <PhFolderOpen />打开工程
         </button>
@@ -90,7 +87,22 @@ const cards = computed(() => {
         </button>
       </div>
     </header>
-    <div v-if="cards.length" class="co-project-list">
+    <div v-if="!cards.length" class="co-project-start">
+      <span class="co-project-start-icon" aria-hidden="true">
+        <PhFilmSlate weight="duotone" :size="36" />
+      </span>
+      <h3>开始第一部短剧</h3>
+      <p>新建工程开始选角，或打开本机的短剧工程文件。</p>
+      <div class="co-row co-gap co-project-start-actions">
+        <button type="button" class="co-btn" @click="emit('import')">
+          <PhFolderOpen />打开工程
+        </button>
+        <button type="button" class="co-btn co-primary" @click="emit('create')">
+          <PhPlus />新建工程
+        </button>
+      </div>
+    </div>
+    <div v-else class="co-project-list">
       <div
         v-for="card in cards"
         :key="card.id"
@@ -158,32 +170,57 @@ const cards = computed(() => {
 
 <style scoped>
 .co-project-shelf {
-  padding-block: clamp(4px, 1.5cqi, 20px);
+  padding-block: clamp(2px, 1cqi, 12px);
 }
-.co-project-shelf .co-hero.is-empty {
-  display: grid;
-  justify-items: center;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 22px;
-  text-align: center;
+.co-project-heading {
+  align-items: center;
 }
-.co-project-shelf .is-empty h2 {
-  justify-self: start;
+.co-project-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--co-radius-pill, 9999px);
+  background: var(--co-track);
+  border: 1px solid var(--co-border-secondary);
+  color: var(--co-muted);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 .co-project-start {
-  margin-top: clamp(20px, 10vh, 86px);
-  display: grid;
-  justify-items: center;
-  gap: 7px;
+  margin-top: 8px;
+  padding: clamp(36px, 8vh, 64px) 24px;
+  border: 1px dashed var(--co-border);
+  border-radius: var(--co-radius-lg, 16px);
+  background: var(--co-surface);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
 }
-.co-project-start svg {
-  margin-bottom: 10px;
-  color: var(--co-action);
+.co-project-start-icon {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  margin-bottom: 4px;
+  border-radius: 16px;
+  background: var(--co-selected);
+  border: 1px solid color-mix(in srgb, var(--co-accent) 24%, transparent);
+  color: var(--co-accent);
+}
+.co-project-start-actions {
+  margin-top: 10px;
+  justify-content: center;
 }
 .co-project-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px;
+  gap: 14px;
 }
 .co-project-item {
   position: relative;
@@ -195,10 +232,11 @@ const cards = computed(() => {
 }
 #co-short-drama .co-app .co-project-delete {
   position: absolute;
-  top: 7px;
-  right: 7px;
-  width: 36px;
-  min-height: 36px;
+  top: 10px;
+  right: 10px;
+  width: 32px;
+  min-height: 32px;
+  border-radius: var(--co-radius-sm, 8px);
 }
 @media (pointer: coarse) {
   #co-short-drama .co-app .co-project-delete {
@@ -207,40 +245,51 @@ const cards = computed(() => {
   }
 }
 .co-project-info > :first-child {
-  max-width: calc(100% - 40px);
+  max-width: calc(100% - 38px);
 }
 #co-short-drama .co-project-card {
   display: grid;
   grid-template-columns: 35% minmax(0, 1fr);
-  border: 1px solid var(--co-line);
-  border-radius: var(--co-round);
+  border: 1px solid var(--co-border);
+  border-radius: var(--co-radius-md, 12px);
   overflow: hidden;
   background: var(--co-surface);
+  box-shadow: var(--co-card-shadow);
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    box-shadow 0.16s ease,
+    transform 0.16s ease;
 }
 #co-short-drama .co-project-card:hover {
-  background: var(--co-paper);
-  border-color: color-mix(in srgb, var(--co-action) 50%, var(--co-line));
+  background: var(--co-elevated);
+  border-color: color-mix(in srgb, var(--co-accent) 46%, var(--co-border));
+  box-shadow: var(--co-card-shadow-hover);
+  transform: translateY(-1px);
 }
 #co-short-drama .co-project-card.is-recent {
   grid-template-columns: 42% minmax(0, 1fr);
+  border-color: color-mix(in srgb, var(--co-accent) 26%, var(--co-border));
 }
 .co-project-cover {
   position: relative;
   display: grid;
   place-items: center;
-  min-height: 130px;
-  font-size: 42px;
-  color: #ffc1ae;
-  background: radial-gradient(
-    ellipse at 42% 12%,
-    #584141,
-    #342931 62%,
-    #241f27
-  );
+  min-height: 128px;
+  font-size: 38px;
+  color: var(--co-accent);
+  background:
+    radial-gradient(
+      ellipse at 36% 14%,
+      color-mix(in srgb, var(--co-accent) 18%, transparent),
+      transparent 64%
+    ),
+    linear-gradient(155deg, var(--co-elevated), var(--co-subtle));
+  border-right: 1px solid var(--co-border-secondary);
 }
 .is-recent .co-project-cover {
-  min-height: clamp(206px, 25cqi, 260px);
-  font-size: 68px;
+  min-height: clamp(196px, 23cqi, 244px);
+  font-size: 56px;
 }
 .co-project-photos {
   position: absolute;
@@ -256,24 +305,34 @@ const cards = computed(() => {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: center 28%;
+  object-position: center 26%;
 }
 .co-project-info {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 5px;
-  padding: 16px;
+  gap: 7px;
+  padding: 15px 16px;
 }
 .co-project-info .co-meta {
   display: flex;
   flex-wrap: wrap;
-  column-gap: 12px;
+  gap: 6px;
   font-variant-numeric: tabular-nums;
 }
+.co-project-info .co-meta > span {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--co-track);
+  color: var(--co-secondary-text);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
 .is-recent .co-project-info {
-  padding: clamp(18px, 3cqi, 34px);
-  gap: 9px;
+  padding: clamp(18px, 2.6cqi, 28px);
+  gap: 10px;
 }
 .co-project-name,
 .co-project-summary {
@@ -281,39 +340,56 @@ const cards = computed(() => {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
-  font-size: 17px;
+  font-size: 15.5px;
+  font-weight: 600;
   line-height: 1.4;
+  color: var(--co-text);
 }
 .is-recent .co-project-name {
-  font-size: clamp(21px, 2.5cqi, 27px);
+  font-size: clamp(18px, 2cqi, 22px);
+  letter-spacing: -0.015em;
 }
 .co-project-summary {
-  color: var(--co-dim);
-  font-size: 14px;
+  color: var(--co-secondary-text);
+  font-size: 13px;
+  font-weight: 400;
   line-height: 1.65;
 }
-.co-project-recent,
+.co-project-recent {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--co-radius-pill, 9999px);
+  background: var(--co-selected);
+  border: 1px solid color-mix(in srgb, var(--co-accent) 24%, transparent);
+  color: var(--co-accent-strong);
+  font-size: 12px;
+  font-weight: 500;
+}
 .co-project-continue {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  color: var(--co-action);
-  font-size: 13px;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: var(--co-radius-pill, 9999px);
+  background: var(--co-selected);
+  color: var(--co-accent-strong);
+  font-size: 12.5px;
+  font-weight: 500;
 }
 .co-project-status {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
   margin-top: auto;
-  padding-top: 9px;
+  padding-top: 10px;
+  border-top: 1px solid var(--co-border-secondary);
   width: 100%;
-  font-size: 13px;
-}
-.co-project-continue {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--co-muted);
 }
 @container (max-width: 840px) {
   .co-project-list {
@@ -323,16 +399,18 @@ const cards = computed(() => {
 }
 @container (max-width: 560px) {
   .co-project-item.is-recent {
-    --co-project-cover-height: clamp(145px, 48cqi, 232px);
+    --co-project-cover-height: clamp(145px, 48cqi, 224px);
   }
   #co-short-drama .co-project-card.is-recent {
     grid-template-columns: minmax(0, 1fr);
   }
   .is-recent .co-project-cover {
     min-height: var(--co-project-cover-height);
+    border-right: 0;
+    border-bottom: 1px solid var(--co-border-secondary);
   }
   #co-short-drama .co-app .is-recent .co-project-delete {
-    top: calc(var(--co-project-cover-height) + 7px);
+    top: calc(var(--co-project-cover-height) + 8px);
   }
   .co-project-info {
     padding: 12px;

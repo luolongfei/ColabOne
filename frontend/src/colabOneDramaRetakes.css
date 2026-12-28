@@ -9,12 +9,12 @@
     font-weight: 600;
     font-size: 11px;
     line-height: 1.55;
-    color: white;
-    background: #a73720;
+    color: #fff;
+    background: var(--co-warning);
     z-index: 1;
   }
   & .co-review-flag.is-good {
-    background: #1e6753;
+    background: var(--co-success);
   }
   & .co-review-ref-alert {
     white-space: normal;

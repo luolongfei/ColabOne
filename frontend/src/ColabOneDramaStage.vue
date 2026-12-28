@@ -389,9 +389,10 @@ function use(on: boolean) {
 </template>
 <style scoped>
 .co-stage {
-  padding: 10px;
-  border: 1px solid var(--co-line);
-  border-radius: 9px;
+  padding: 12px;
+  background: var(--co-surface);
+  border: 1px solid var(--co-border);
+  border-radius: var(--co-radius, 10px);
 }
 .co-script-code,
 .co-script-notes {
@@ -400,13 +401,11 @@ function use(on: boolean) {
   width: 100%;
   margin-block: 6px;
   resize: vertical;
-  padding: 8px;
+  padding: 8px 10px;
   line-height: 1.55;
 }
 .co-script-code {
-  font:
-    12px/1.6 ui-monospace,
-    monospace;
+  font: 12px/1.6 var(--co-font-mono);
   overflow: auto;
   white-space: pre;
 }

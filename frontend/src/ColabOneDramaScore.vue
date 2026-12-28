@@ -71,7 +71,7 @@ const segments = computed(() => {
         >
         <span class="co-meta" v-else>下次出片仅保留对白和环境声。</span>
       </div>
-      <div class="co-row co-gap">
+      <div class="co-row co-gap co-score-actions">
         <button
           class="co-btn co-quiet co-small"
           v-if="enabled"
@@ -137,10 +137,11 @@ const segments = computed(() => {
 <style>
 #co-short-drama .co-app .co-score {
   margin: 0 0 14px;
-  padding: 9px 13px;
-  background: var(--co-paper);
-  border-radius: 10px;
-  border: 1px solid var(--co-line);
+  padding: 10px 14px;
+  background: var(--co-surface);
+  border-radius: var(--co-radius, 10px);
+  border: 1px solid var(--co-border);
+  box-shadow: var(--co-card-shadow);
   & .co-score-choice {
     font-weight: 600;
     cursor: pointer;
@@ -180,6 +181,15 @@ const segments = computed(() => {
   & p.co-hint {
     margin-top: 6px;
     font-size: 12px;
+  }
+  @container (max-width: 600px) {
+    & .co-score-actions {
+      width: 100%;
+      margin-top: 2px;
+    }
+    & .co-score-actions .co-quiet {
+      padding-inline: 2px;
+    }
   }
 }
 </style>

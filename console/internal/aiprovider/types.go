@@ -24,8 +24,8 @@ const (
 
 	// ColabOneDefaultOpenAIBaseURL is the canonical OpenAI API v1 base URL.
 	ColabOneDefaultOpenAIBaseURL = "https://api.openai.com/v1"
-	// ColabOneDefaultOpenAITextModel is the default fast low-cost OpenAI prompt model.
-	ColabOneDefaultOpenAITextModel = "gpt-6-luna"
+	// ColabOneDefaultOpenAITextModel is the default flagship OpenAI reasoning/prompt model.
+	ColabOneDefaultOpenAITextModel = "gpt-6.3-astra"
 	// ColabOneDefaultOpenAIImageModel is the default OpenAI image generation/editing model.
 	ColabOneDefaultOpenAIImageModel = "gpt-image-2"
 

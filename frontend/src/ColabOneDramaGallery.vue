@@ -406,6 +406,8 @@ function switchViews() {
     <dialog
       ref="dialog"
       class="co-gallery-dialog"
+      role="dialog"
+      aria-modal="true"
       aria-label="大图查看"
       @keydown.left.prevent="step(-1)"
       @keydown.right.prevent="step(1)"

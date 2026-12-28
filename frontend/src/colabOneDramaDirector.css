@@ -6,104 +6,100 @@
   & .co-foot .co-project-delete,
   & .co-foot .co-role-delete,
   & .co-delete-dialog .co-delete-warning {
-    color: light-dark(#b52828, #ff928e);
+    color: var(--co-danger-text);
   }
   &
     :is(.co-project-delete, .co-role-delete):enabled:is(
       :hover,
       :focus-visible
     ) {
-    color: light-dark(#b52828, #ff928e);
-    background: light-dark(#ffeded, #47292c);
-  }
-  &
-    .co-person-action
-    .co-tool.co-role-delete:enabled:is(:hover, :focus-visible) {
-    border-color: color-mix(
-      in srgb,
-      light-dark(#b52828, #ff928e) 35%,
-      transparent
-    );
+    color: var(--co-danger-text);
+    background: var(--co-danger-bg);
+    border-color: var(--co-danger-border);
   }
   & .co-delete-dialog .co-delete-option {
     display: flex;
     align-items: flex-start;
     gap: 9px;
     padding: 10px 12px;
-    border: 1px solid var(--co-line);
-    border-radius: 10px;
+    border: 1px solid var(--co-border);
+    border-radius: var(--co-radius, 10px);
     background: var(--co-surface);
     font-size: 13px;
     line-height: 1.5;
     cursor: pointer;
+    transition:
+      background-color 0.16s ease,
+      border-color 0.16s ease,
+      color 0.16s ease;
   }
   & .co-delete-dialog .co-delete-option:has(input:checked) {
-    border-color: color-mix(
-      in srgb,
-      light-dark(#b52828, #ff928e) 45%,
-      var(--co-line)
-    );
-    background: light-dark(#fff5f5, #382326);
-    color: light-dark(#9a2222, #ffb4b0);
+    border-color: var(--co-danger-border);
+    background: var(--co-danger-bg);
+    color: var(--co-danger-text);
   }
   & .co-delete-dialog .co-delete-option input[type="checkbox"] {
     width: 16px;
     height: 16px;
     margin-top: 2px;
     flex-shrink: 0;
-    accent-color: #c53232;
+    accent-color: var(--co-danger);
   }
   & :is(.co-delete-dialog, .co-drama-dialog) {
-    width: min(420px, calc(100vw - 32px));
+    width: min(430px, calc(100vw - 32px));
     margin: auto;
     padding: 0;
-    border: 1px solid var(--co-rule);
-    border-radius: var(--co-round);
-    background: var(--co-bg);
-    color: var(--co-ink);
-    box-shadow: 0 16px 56px #0003;
+    border: 1px solid var(--co-border);
+    border-radius: var(--co-radius-lg, 16px);
+    background: var(--co-elevated);
+    color: var(--co-text);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.28);
   }
   & :is(.co-delete-dialog, .co-drama-dialog)::backdrop {
-    background: #03040799;
+    background: var(--co-overlay);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
   }
   & :is(.co-delete-dialog, .co-drama-dialog) .co-stack {
-    padding: 24px;
+    padding: 22px 24px;
   }
   & :is(.co-delete-dialog, .co-drama-dialog) .co-end {
     margin-top: 8px;
   }
   & .co-confirm-delete {
-    border-color: transparent;
-    color: #fff;
-    background: #c53232;
+    border-color: var(--co-danger);
+    color: var(--co-on-danger);
+    background: var(--co-danger);
   }
   & .co-confirm-delete:enabled:hover {
-    background: #ac2525;
-    color: #fff;
+    background: var(--co-danger-hover);
+    border-color: var(--co-danger-hover);
+    color: var(--co-on-danger);
   }
   & .co-steps {
-    margin: 0 auto 26px;
-    max-width: 960px;
+    margin: 0 auto 24px;
+    max-width: 980px;
     justify-content: center;
     gap: clamp(7px, 1.3cqi, 18px);
   }
   & .co-steps button {
     flex: none;
-    font-weight: 580;
+    font-weight: 500;
     white-space: nowrap;
   }
   & .co-steps button + button:before {
-    width: clamp(16px, 4.6cqi, 58px);
+    width: clamp(16px, 4.4cqi, 54px);
     margin-right: 1cqi;
   }
   & .co-steps .is-now b {
-    outline: 4px solid var(--co-soft);
+    outline: none;
+    box-shadow: 0 0 0 3px var(--co-focus-ring);
   }
   & .co-steps button:disabled {
-    opacity: 0.65;
+    opacity: 0.5;
   }
   & .co-steps button:not(.is-now):enabled:hover {
-    color: var(--co-action);
+    color: var(--co-accent-strong);
   }
   & .co-sheet-shot,
   & .co-talkscene {
@@ -301,17 +297,19 @@
     background: var(--co-accent);
   }
   & .co-gallery-dialog {
-    border: 0;
-    padding: 10px;
-    background: var(--co-bg);
-    color: var(--co-ink);
-    border-radius: 12px;
+    border: 1px solid var(--co-border);
+    padding: 12px;
+    background: var(--co-elevated);
+    color: var(--co-text);
+    border-radius: var(--co-radius-lg, 16px);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48);
     width: fit-content;
     max-width: 96vw;
     max-height: 96vh;
   }
   & .co-gallery-dialog::backdrop {
-    background: #030407d4;
+    background: rgba(9, 10, 13, 0.82);
+    backdrop-filter: blur(6px);
   }
   & .co-gallery-dialog img {
     display: block;

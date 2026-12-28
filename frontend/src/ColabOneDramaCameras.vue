@@ -179,9 +179,10 @@ const example = computed(
   gap: 11px;
   padding: 15px;
   margin: 12px 0 16px;
-  border: 1px solid var(--co-rule);
+  border: 1px solid var(--co-border);
   border-radius: var(--co-round);
   background: var(--co-surface);
+  box-shadow: var(--co-card-shadow);
   & .co-camera-groups {
     gap: clamp(6px, 1.7cqi, 21px);
     border-bottom: 1px solid var(--co-line);
@@ -194,8 +195,8 @@ const example = computed(
   }
   & .co-camera-groups button[aria-pressed="true"] {
     color: var(--co-action);
-    border-color: var(--co-action);
-    font-weight: 640;
+    border-color: var(--co-accent);
+    font-weight: 600;
   }
   & .co-camera-grid {
     display: grid;
@@ -203,11 +204,11 @@ const example = computed(
     gap: 8px;
   }
   & .co-camera-grid button {
-    background: var(--co-bg);
-    border: 1px solid var(--co-line);
-    padding: 11px 12px;
+    background: var(--co-elevated);
+    border: 1px solid var(--co-border-secondary);
+    padding: 10px 12px;
     text-align: left;
-    border-radius: 10px;
+    border-radius: var(--co-radius, 10px);
     display: flex;
     gap: 5px;
     flex-direction: column;

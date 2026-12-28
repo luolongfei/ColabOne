@@ -2180,6 +2180,8 @@ def test_all_frontend_modals_are_centered_and_openai_image_default_in_sync():
         encoding="utf-8"
     )
     vue_modal = (src_dir / "ColabOneAIProviderModal.vue").read_text(encoding="utf-8")
+    assert 'ColabOneDefaultOpenAITextModel = "gpt-6.3-astra"' in go_types
+    assert 'COLABONE_DEFAULT_OPENAI_TEXT_MODEL = "gpt-6.3-astra"' in vue_modal
     assert 'ColabOneDefaultOpenAIImageModel = "gpt-image-2"' in go_types
     assert 'COLABONE_DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2"' in vue_modal
 

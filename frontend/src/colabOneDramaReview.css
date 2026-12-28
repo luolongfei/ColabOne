@@ -22,25 +22,32 @@
     min-height: 28px;
     border-radius: 7px;
   }
-  & .co-take-issues .co-btn:hover:enabled,
-  & .co-take-review .co-btn.is-chosen:not(.is-retain) {
+  & .co-take-issues .co-btn:hover:enabled {
     background: var(--co-soft);
     color: var(--co-action);
     border-color: color-mix(in srgb, var(--co-action) 26%, var(--co-bg));
   }
+  & .co-take-review .co-btn.is-chosen:not(.is-retain) {
+    background: var(--co-warning-bg);
+    color: var(--co-warning-text);
+    border-color: var(--co-warning-border);
+  }
   & .co-take-issues .co-btn.is-chosen:enabled {
-    background: var(--co-action);
-    color: var(--co-bg);
+    background: var(--co-accent);
+    border-color: var(--co-accent);
+    color: var(--co-on-accent);
   }
   & .co-take-nav {
     font-variant-numeric: tabular-nums;
     border-top: 1px solid var(--co-line);
-    padding-top: 5px;
+    padding-top: 6px;
   }
-  & .co-take-nav .co-btn,
+  & .co-take-nav .co-btn {
+    color: var(--co-action);
+  }
   & .co-sheet-warnings,
   & .co-sheet-shot.is-retake .co-sheet-slate b {
-    color: var(--co-action);
+    color: var(--co-warning-text);
   }
   & .co-sheet-shot.is-retain .co-sheet-slate b {
     color: var(--co-sheet-green);

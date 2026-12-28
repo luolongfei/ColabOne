@@ -350,8 +350,14 @@
     justify-content: flex-end;
   }
 
-  .ant-drawer .ant-drawer-body {
+  .ant-drawer:not(.co-drama-drawer) .ant-drawer-body {
     padding: 12px 14px calc(20px + var(--co-safe-bottom)) !important;
+    overflow-x: hidden !important;
+    overscroll-behavior: contain;
+  }
+
+  .ant-drawer.co-drama-drawer .ant-drawer-body {
+    padding: 0 !important;
     overflow-x: hidden !important;
     overscroll-behavior: contain;
   }
@@ -365,7 +371,7 @@
     overscroll-behavior: contain;
   }
 
-  .ant-drawer .ant-drawer-wrapper-body:has(> .ant-drawer-footer) .ant-drawer-body {
+  .ant-drawer:not(.co-drama-drawer) .ant-drawer-wrapper-body:has(> .ant-drawer-footer) .ant-drawer-body {
     padding: 12px 14px 16px !important;
   }
 

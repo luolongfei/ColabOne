@@ -34,15 +34,18 @@ import type { ColabOneAIProvidersState } from "./types";
 const COLABONE_CUSTOM_MODEL_OPTION = "__custom__";
 
 const COLABONE_DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
-const COLABONE_DEFAULT_OPENAI_TEXT_MODEL = "gpt-6-luna";
+const COLABONE_DEFAULT_OPENAI_TEXT_MODEL = "gpt-6.3-astra";
 const COLABONE_DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2";
 
 const COLABONE_DEFAULT_VOLC_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3";
 const COLABONE_DEFAULT_VOLC_IMAGE_MODEL = "doubao-seedream-5-5-261028";
 
 const COLABONE_OPENAI_TEXT_MODEL_OPTIONS = [
-  "gpt-6-sol",
+  "gpt-6.3-astra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
   "gpt-6.1-sol",
+  "gpt-6-sol",
   "gpt-6-luna",
   "gpt-6.1-terra",
 ] as const;

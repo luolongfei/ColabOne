@@ -173,7 +173,7 @@ describe("AI provider form lifecycle", () => {
     expect(state.volcKey).toBe("");
   });
 
-  it("defaults OpenAI text model to gpt-6-luna and switches non-preset models into custom input mode", async () => {
+  it("defaults OpenAI text model to gpt-6.3-astra and switches non-preset models into custom input mode", async () => {
     mocks.command.mockResolvedValueOnce({ providers: null });
     const { state } = mountState(ColabOneAIProviderModal, {
       open: true,
@@ -181,13 +181,16 @@ describe("AI provider form lifecycle", () => {
     });
     await nextTick();
     expect(state.COLABONE_OPENAI_TEXT_MODEL_OPTIONS).toEqual([
-      "gpt-6-sol",
+      "gpt-6.3-astra",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
       "gpt-6.1-sol",
+      "gpt-6-sol",
       "gpt-6-luna",
       "gpt-6.1-terra",
     ]);
-    expect(state.openaiTextModelPreset).toBe("gpt-6-luna");
-    expect(state.openaiTextModel).toBe("gpt-6-luna");
+    expect(state.openaiTextModelPreset).toBe("gpt-6.3-astra");
+    expect(state.openaiTextModel).toBe("gpt-6.3-astra");
     expect(state.isOpenaiTextModelCustom).toBe(false);
     expect(state.openaiImageModelPreset).toBe("gpt-image-2");
     expect(state.COLABONE_OPENAI_IMAGE_MODEL_OPTIONS[0]).toBe("gpt-image-2");

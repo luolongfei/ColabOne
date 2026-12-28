@@ -1,10 +1,11 @@
 #co-short-drama .co-app .co-director-panel {
   width: 100%;
-  max-width: 960px;
-  margin: 0 auto 20px;
-  background: var(--co-bg);
-  border: 1px solid var(--co-line);
-  border-radius: var(--co-round);
+  max-width: 980px;
+  margin: 0 auto 18px;
+  background: var(--co-surface);
+  border: 1px solid var(--co-border);
+  border-radius: var(--co-radius-md, 12px);
+  box-shadow: var(--co-card-shadow);
   font-size: 13px;
   line-height: 1.55;
   container-type: inline-size;
@@ -124,13 +125,18 @@
     padding: 0 4px;
   }
   & .co-director-compose {
-    background: var(--co-paper);
-    border: 1px solid var(--co-rule);
-    border-radius: 10px;
+    background: var(--co-input-bg);
+    border: 1px solid var(--co-input-border);
+    border-radius: var(--co-radius, 10px);
     padding: 9px 11px 6px;
+    transition:
+      background-color 0.16s ease,
+      border-color 0.16s ease,
+      box-shadow 0.16s ease;
     &:focus-within {
-      border-color: var(--co-action);
-      box-shadow: 0 0 0 3px var(--co-soft);
+      background: var(--co-surface);
+      border-color: var(--co-focus);
+      box-shadow: 0 0 0 3px var(--co-focus-ring);
     }
     & textarea {
       border: 0;
@@ -138,6 +144,12 @@
       min-height: 44px;
       padding: 0;
       outline: none;
+      box-shadow: none;
+    }
+    & textarea:focus {
+      background: transparent;
+      border: 0;
+      box-shadow: none;
     }
   }
   & .co-director-slate,

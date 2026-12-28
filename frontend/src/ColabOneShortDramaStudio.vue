@@ -340,6 +340,7 @@ watch(
 );
 onMounted(async () => {
   window.addEventListener("pagehide", save);
+  window.addEventListener("keydown", onStudioKeydown);
   try {
     const data = await db.open(props.scope);
     if (disposed) {
@@ -413,6 +414,7 @@ onBeforeUnmount(() => {
   clearTimeout(syncTimer);
   stopPreview();
   window.removeEventListener("pagehide", save);
+  window.removeEventListener("keydown", onStudioKeydown);
   void save().finally(() => db.close());
 });
 function checkpoint() {
@@ -2887,6 +2889,69 @@ function onFocus(e: FocusEvent) {
   )
     checkpoint();
 }
+function hasVisibleOverlay(selector: string): boolean {
+  for (const el of document.querySelectorAll<HTMLElement>(selector)) {
+    const style = window.getComputedStyle(el);
+    if (
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      style.pointerEvents !== "none" &&
+      el.getBoundingClientRect().height > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+function onStudioKeydown(e: KeyboardEvent) {
+  if (e.defaultPrevented || busy.value) return;
+  if (
+    document.querySelector("dialog[open]") ||
+    hasVisibleOverlay(".ant-modal-wrap, .co-pose3d-backdrop")
+  )
+    return;
+  if (
+    e.key === "Escape" &&
+    !hasVisibleOverlay(
+      ".ant-select-dropdown:not(.ant-select-dropdown-hidden), .ant-popover:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden)",
+    )
+  ) {
+    if (panel.value) {
+      e.preventDefault();
+      if (panel.value === "library" && libraryDetails.value) library();
+      else leavePanel();
+      return;
+    }
+    if (camerasOpen.value) {
+      e.preventDefault();
+      camerasOpen.value = false;
+      return;
+    }
+    if (home.value) {
+      e.preventDefault();
+      emit("close");
+      return;
+    }
+  }
+  if (
+    (e.ctrlKey || e.metaKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === "z" &&
+    !home.value &&
+    !panel.value &&
+    history.value.length
+  ) {
+    const el = e.target as HTMLElement | null;
+    if (
+      el?.matches("input,textarea,select,[contenteditable]") ||
+      el?.isContentEditable
+    )
+      return;
+    e.preventDefault();
+    undo();
+  }
+}
 const clock = (time: number) =>
   String(Math.floor(time / 60)).padStart(2, "0") +
   ":" +
@@ -2928,8 +2993,9 @@ const clock = (time: number) =>
               <span class="co-slash">/</span>
               <button
                 class="co-project"
+                :class="{ 'is-chosen': panel === 'projects' }"
                 title="工程设置"
-                @click="open('projects')"
+                @click="panel === 'projects' ? open('') : open('projects')"
                 :disabled="!!busy"
               >
                 <span>{{
@@ -2939,13 +3005,19 @@ const clock = (time: number) =>
             </template>
           </div>
           <div class="co-row co-toptools">
-            <button class="co-btn co-quiet" :disabled="!!busy" @click="library">
+            <button
+              class="co-btn co-quiet"
+              :class="{ 'is-chosen': panel === 'library' || backToLibrary }"
+              :disabled="!!busy"
+              @click="library"
+            >
               <PhUsers />角色库
             </button>
             <button
               class="co-btn co-quiet"
+              :class="{ 'is-chosen': panel === 'settings' }"
               :disabled="!!busy"
-              @click="open('settings')"
+              @click="panel === 'settings' ? open('') : open('settings')"
             >
               <PhSlidersHorizontal />创作设置
             </button>
@@ -2962,6 +3034,7 @@ const clock = (time: number) =>
             <button
               class="co-btn co-tool"
               :disabled="!!busy"
+              title="关闭短剧片场"
               aria-label="关闭短剧片场"
               @click="emit('close')"
             >

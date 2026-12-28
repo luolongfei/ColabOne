@@ -222,6 +222,8 @@ defineExpose({ ready, request });
       <dialog
         ref="confirmation"
         class="co-drama-dialog"
+        role="dialog"
+        aria-modal="true"
         aria-labelledby="co-confirm-h3"
         @cancel.stop
         @click.self="confirmation?.close()"
@@ -276,7 +278,7 @@ defineExpose({ ready, request });
     max-width: 360px;
   }
   & [role="alert"] {
-    color: var(--co-action);
+    color: var(--co-danger-text);
   }
 }
 </style>

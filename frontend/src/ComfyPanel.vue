@@ -10987,23 +10987,6 @@ watch(presetsPopoverOpen, (open) => {
   }
 });
 
-watch(
-  [
-    () => Boolean(isShareMode.value && sharePaused.value),
-    () => currentWorkflowPresets.value.map((p) => p.id).join(","),
-  ] as const,
-  ([paused]) => {
-    if (
-      paused ||
-      (deletePresetConfirmId.value &&
-        !currentWorkflowPresets.value.some(
-          (p) => p.id === deletePresetConfirmId.value,
-        ))
-    ) {
-      deletePresetConfirmId.value = "";
-    }
-  },
-);
 const savePresetModalOpen = ref(false);
 const savePresetName = ref("");
 const savePresetNote = ref("");
@@ -11091,6 +11074,24 @@ const currentWorkflowPresets = computed<ColabOneWorkflowPreset[]>(() => {
   }
   return workflowPresets.value.filter((p) => p.workflow_id === wf.id);
 });
+
+watch(
+  [
+    () => Boolean(isShareMode.value && sharePaused.value),
+    () => currentWorkflowPresets.value.map((p) => p.id).join(","),
+  ] as const,
+  ([paused]) => {
+    if (
+      paused ||
+      (deletePresetConfirmId.value &&
+        !currentWorkflowPresets.value.some(
+          (p) => p.id === deletePresetConfirmId.value,
+        ))
+    ) {
+      deletePresetConfirmId.value = "";
+    }
+  },
+);
 
 function isOutputProvenanceExpanded(key: string): boolean {
   return Boolean(expandedOutputProvenanceIds.value[key]);
@@ -14001,6 +14002,7 @@ function hasVisibleAntOverlay(): boolean {
     [
       ".ant-modal-wrap",
       ".co-pose3d-backdrop",
+      "dialog[open]",
       '[role="dialog"][aria-modal="true"]',
       ".ant-popconfirm:not(.ant-popover-hidden)",
       ".ant-popover:not(.ant-popover-hidden)",
@@ -14028,7 +14030,7 @@ function hasVisibleAntOverlay(): boolean {
 function hasVisibleAntModal(): boolean {
   if (typeof document === "undefined") return false;
   const modals = document.querySelectorAll<HTMLElement>(
-    '.ant-modal-wrap, .co-pose3d-backdrop, [role="dialog"][aria-modal="true"]',
+    '.ant-modal-wrap, .co-pose3d-backdrop, dialog[open], [role="dialog"][aria-modal="true"]',
   );
   for (const el of modals) {
     if (/\bant-[\w-]+-leave(?:-active|-to)?\b/.test(el.className)) {
@@ -14207,6 +14209,9 @@ function handlePanelKeydown(e: KeyboardEvent) {
     return;
   }
   if (paramDrawerOpen.value && selectedWorkflow.value) {
+    if (isShortDrama.value) {
+      return;
+    }
     e.stopImmediatePropagation();
     closeParamDrawer();
   } else if (outputsDrawerOpen.value) {
