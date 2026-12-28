@@ -119,11 +119,27 @@ Motion works with drafts, native final cuts and Colab super-resolution. Paid reg
 
 #### Storyboard rehearsal on desktop
 
-The native studio can ask the configured text provider to decide which shots need rehearsal. The `short_drama.create` mode `blocking` takes scene text, cast descriptions, framing, timing and a suggested layout. It returns `needed`, `reason` and a layout with numbered actors, action, prop, camera, distance and two beat percentages. Without a configured writer, local rules supply a starting layout. Automatic planning skips locked shots, title cards, cutaways, offscreen shots and manual references. It supports 2 to 14 seconds with one to four visible actors, including up to two principal performers.
+The native studio asks the configured text provider to decide which shots need rehearsal. The `short_drama.create` mode `choreography` takes the storyboard text, cast descriptions, framing and timing. A skip contains `needed: false` and a `reason`. Otherwise the response includes `movement`, `camera`, `beat`, integer `start` and `end` percentages, and a `script` of Python expression lines. The writer receives no preset list. A requested revision can include `previous`, `revision` and `force: true`. The old `blocking` command remains available. Without a writer, local presets are available. Automatic staging preserves manual references and skips locked shots, title cards, cutaways and offscreen shots. It supports 2 to 14 seconds with one to four visible performers.
 
-Install Blender separately on the desktop. The client searches standard locations and PATH, or accepts an absolute executable path in `COLABONE_BLENDER_PATH` at startup. The native bridge validates the layout and runs a fixed scene script in background Blender using its bundled interpreter. The script receives only bounded numbers, switches and enumerated choices. There is no remote Blender endpoint. Local rendering needs no Colab GPU or cast images.
+Install Blender separately on the desktop. The client searches standard locations and PATH, or accepts an absolute executable path in `COLABONE_BLENDER_PATH` at startup. The native bridge runs a trusted renderer in background Blender with its bundled interpreter. Only the main desktop window can request local rendering. A rehearsal uses no Colab GPU or cast photos.
 
-Review the silent clip, edit the layout and render again as needed. New previews remain unapproved until the user confirms each one. A changed shot or layout requires a fresh preview and confirmation. Explicitly skipping the reference allows that shot to proceed without motion input. Rehearsal alone never starts an H3 job.
+#### Editing the per-shot script
+
+Each frame evaluates expressions at `t` in seconds with `duration`, `start`, `end` in seconds and `pi`. Script coordinates are metres in world space, positive X right, positive Z up, with the camera normally on the negative Y side. Angles are degrees except inputs to trigonometric functions. Use one assignment or drawing call per line. Scalars and three-component tuples support arithmetic and indexing. Helpers include `mix(a,b,u)`, `ease(t,begin,finish)`, `clamp`, `min`, `max`, `sin`, `cos`, `abs` and `sqrt`. For example, this one-performer shot combines a curved lateral move, a change of elevation and a focus on a rising prop.
+
+```python
+u = ease(t, start, end)
+hand = mix((0.27,-0.2,1.0), (0.43,-0.2,1.42), u)
+actor(1, (0,0,0), 0, right=hand, nod=10-16*u)
+ball("prop", hand+(0,0,0.082), (0.12,0.12,0.12), (0.6,0.12,0.03))
+camera((0.35*sin(pi*u), -4+u, 0.9+0.6*u), (0.18,0,1+0.2*u), 45+3*u)
+```
+
+Use one `actor(index, root, yaw)` per numbered performer. Optional keywords are `right`, `left` (palm centres), `right_foot`, `left_foot` (heel contact points), `lean`, `nod`, `turn`, `twist`, `crouch` (metres) and `right_grip`, `left_grip` (0 to 1). Use `box` and `ball` with a unique name, centre, full dimensions, constant RGB tuple and optional XYZ rotation. A `rod` takes a name, two endpoints, diameter and RGB. The single `camera(eye, target, lens, roll)` uses a vertical 32 mm sensor and optional roll. Scripted shots can vary the lens, target, position and roll independently.
+
+Blender interprets a bounded subset of the Python syntax tree. Model text remains data in the shot plan. The interpreter accepts no attribute access, imports, file operations, loops or calls outside the listed API. It validates the whole timeline before animating. Limits include 16,000 UTF-8 bytes, 256 lines, 3,200 syntax nodes and 32 props. A fresh script rejected by the interpreter may receive one automatic text correction. Manual edits and imported scripts require explicit revision to send them back to the writer.
+
+Review the silent clip and adjust its script or request a rewrite. Rendering always resets approval. Shot or script changes require a fresh preview and confirmation. Skipping the reference lets the shot proceed without motion input. H3 receives the selected video frames only, never the script. Sampling time edits only affect review.
 
 ### Delivery options
 

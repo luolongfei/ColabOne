@@ -67,7 +67,10 @@ import {
   colabOneDramaMotionIssue,
 } from "./colabOneDramaMotion";
 import { ColabOneDesktop } from "./colabOneBridge";
-import { colabOneStageShots } from "./colabOneDramaStage";
+import {
+  colabOneStageShots,
+  type ColabOneStageMode,
+} from "./colabOneDramaStage";
 import {
   colabOneDramaOpenMotion,
   colabOneDramaCloseMotion,
@@ -980,7 +983,7 @@ const roleOptions = computed(() =>
 async function create(
   mode:
     | "director"
-    | "blocking"
+    | "choreography"
     | "direction"
     | "dialogue"
     | "profile"
@@ -2356,7 +2359,7 @@ function showStage(index: number) {
 }
 async function stageShots(
   signal: AbortSignal,
-  mode: "auto" | "render" | "decide",
+  mode: ColabOneStageMode,
   only?: number,
 ) {
   const target = p.value;
@@ -2368,8 +2371,8 @@ async function stageShots(
       status: (text) => {
         busy.value = text;
       },
-      request: textProvider.value
-        ? (input) => create("blocking", input)
+      write: textProvider.value
+        ? (input) => create("choreography", input)
         : undefined,
       render: async (layout, signal) => {
         const ticket = colabOneDramaId();
@@ -2408,7 +2411,7 @@ async function stageShots(
   if (result.pending.length) showStage(only ?? result.pending[0]);
   return result;
 }
-async function stageCurrent(mode: "auto" | "render" | "decide", only?: number) {
+async function stageCurrent(mode: ColabOneStageMode, only?: number) {
   if (
     !nativeStage.value ||
     stageRun.value ||

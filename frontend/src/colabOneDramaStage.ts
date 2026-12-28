@@ -61,7 +61,16 @@ export type ColabOneDramaStage = {
   reason: string;
   use: boolean;
   layout: ColabOnePrevisPlan;
+  notes?: { movement: string; camera: string; beat: string };
 };
+export type ColabOneStageMode =
+  | "auto"
+  | "render"
+  | "decide"
+  | "preset"
+  | {
+      revision: string;
+    };
 type Shot = ColabOneDramaShot;
 type Plan = ColabOneDramaPlan;
 type Layout = ColabOnePrevisPlan;
@@ -130,7 +139,21 @@ const fields = [
 function readLayout(v: unknown): Layout {
   if (!record(v) || !valid(v))
     throw new Error("白模调度超出范围，请重新编排。");
-  return Object.fromEntries(fields.map((k) => [k, v[k]])) as unknown as Layout;
+  const layout = Object.fromEntries(
+    fields.map((k) => [k, v[k]]),
+  ) as unknown as Layout;
+  if (v.script !== undefined) {
+    if (
+      typeof v.script !== "string" ||
+      !v.script.trim() ||
+      v.script.includes("\0") ||
+      new TextEncoder().encode(v.script).length > 16000 ||
+      v.script.split("\n").length > 256
+    )
+      throw new Error("白模脚本为空或超过 16 KB、256 行的限制。");
+    layout.script = v.script;
+  }
+  return layout;
 }
 export function colabOneStageRead(v: unknown): ColabOneDramaStage {
   if (
@@ -143,12 +166,14 @@ export function colabOneStageRead(v: unknown): ColabOneDramaStage {
     (v.method !== "ai" && v.method !== "local")
   )
     throw new Error("白模调度记录无效。");
+  const layout = readLayout(v.layout);
   return {
     source: v.source,
     method: v.method,
     reason: v.reason,
     use: v.use,
-    layout: readLayout(v.layout),
+    layout,
+    ...(layout.script && { notes: readNotes(v.notes) }),
   };
 }
 
@@ -320,10 +345,87 @@ export function colabOneStageDecision(
   };
 }
 
+function readNotes(v: unknown) {
+  if (
+    !record(v) ||
+    typeof v.movement !== "string" ||
+    !v.movement.trim() ||
+    typeof v.camera !== "string" ||
+    !v.camera.trim() ||
+    typeof v.beat !== "string"
+  )
+    throw new Error("导演未返回有效的动作和摄影说明。");
+  return {
+    movement: v.movement.trim().slice(0, 800),
+    camera: v.camera.trim().slice(0, 420),
+    beat: v.beat.trim().slice(0, 80),
+  };
+}
+
+export function colabOneStageScriptInput(
+  s: Shot,
+  p: Plan,
+  edit?: { revision: string },
+  diagnostic?: string,
+) {
+  const { defaults: _defaults, ...storyboard } = colabOneStageInput(s, p);
+  if (!edit) return storyboard;
+  const previous =
+    s.stage?.source === colabOneDramaMotionSource(s, p)
+      ? s.stage.layout.script
+      : undefined;
+  return {
+    ...storyboard,
+    force: true,
+    previous,
+    revision: edit.revision.trim().slice(0, 800),
+    diagnostic,
+  };
+}
+
+export function colabOneStageScript(
+  base: ColabOneDramaStage,
+  answer: unknown,
+  force = false,
+): ColabOneDramaStage {
+  if (
+    !record(answer) ||
+    typeof answer.needed !== "boolean" ||
+    typeof answer.reason !== "string" ||
+    !answer.reason.trim()
+  )
+    throw new Error("导演未返回白模判断，请重新生成。");
+  const result: ColabOneDramaStage = {
+    ...base,
+    method: "ai",
+    use: answer.needed,
+    reason: answer.reason.trim().slice(0, 180),
+  };
+  if (!answer.needed && !force) return result;
+  if (!answer.needed) throw new Error("导演未按要求生成白模，请补充调度要求。");
+  const script =
+    Array.isArray(answer.script) &&
+    answer.script.every((line) => typeof line === "string")
+      ? answer.script.join("\n")
+      : answer.script;
+  if (typeof script !== "string")
+    throw new Error("导演未返回逐帧脚本，请重新生成。");
+  result.notes = readNotes(answer);
+  // Legacy fields remain available for the preset editor. Script execution
+  // only consumes cast size, timing, format and the per-shot source.
+  result.layout = readLayout({
+    ...base.layout,
+    script,
+    start: answer.start,
+    end: answer.end,
+  });
+  return result;
+}
+
 export type ColabOneStageHost = {
   plan: Plan;
   signal: AbortSignal;
-  request?: (input: unknown) => Promise<unknown>;
+  write?: (input: unknown) => Promise<unknown>;
   render: (layout: Layout, signal: AbortSignal) => Promise<string>;
   attach: (data: string) => string;
   checkpoint: () => void;
@@ -333,7 +435,7 @@ export type ColabOneStageHost = {
 // One pending proposal per shot. A completed movie is always initially unapproved.
 export async function colabOneStageShots(
   host: ColabOneStageHost,
-  mode: "auto" | "decide" | "render" = "auto",
+  mode: ColabOneStageMode = "auto",
   only?: number,
 ) {
   const { plan, signal } = host;
@@ -342,10 +444,7 @@ export async function colabOneStageShots(
   for (const [i, s] of plan.shots.entries()) {
     signal.throwIfAborted();
     if (only !== undefined && only !== i) continue;
-    if (
-      !colabOneStageEligible(s, plan) ||
-      (s.motion && !s.motion.generated && mode === "auto")
-    ) {
+    if (!colabOneStageEligible(s, plan) || (s.motion && !s.motion.generated)) {
       skipped++;
       continue;
     }
@@ -371,47 +470,85 @@ export async function colabOneStageShots(
       if (!s.stage.use) skipped++;
       continue;
     }
-    if (!same || mode === "decide") {
-      let proposal = colabOneStageDefault(s, plan);
-      if (host.request && mode !== "render") {
-        host.status("导演正在判断第 " + (i + 1) + " 镜是否需要白模");
-        const answer = await host.request(
-          colabOneStageInput(s, plan, proposal),
-        );
-        current();
-        proposal = colabOneStageDecision(proposal, answer);
-      }
+    const edit = typeof mode === "object" ? mode : undefined;
+    const install = (proposal: ColabOneDramaStage) => {
       host.checkpoint();
       s.stage = proposal;
       if (s.motion?.generated) s.motion.enabled = false;
-    }
-    const stage = s.stage!;
-    if (mode === "render" && !stage.use) {
+    };
+    const write = async (diagnostic?: string) => {
+      const key = colabOneDramaStageKey(s, plan);
+      const options = diagnostic ? (edit ?? { revision: "" }) : edit;
+      host.status(
+        (diagnostic ? "导演正在修正第 " : "导演正在为第 ") +
+          (i + 1) +
+          " 镜编写白模脚本",
+      );
+      const input = colabOneStageScriptInput(s, plan, options, diagnostic);
+      const answer = await host.write!(input);
+      current();
+      if (key !== colabOneDramaStageKey(s, plan))
+        throw new Error("调度已变化，已停止编写。");
+      const proposal = colabOneStageScript(
+        colabOneStageDefault(s, plan),
+        answer,
+        !!options,
+      );
+      install(proposal);
+    };
+    const compose = !same || mode === "decide" || mode === "preset" || !!edit;
+    const writing =
+      compose && host.write && mode !== "preset" && mode !== "render";
+    if (edit && !host.write) throw new Error("请先配置片场的文字服务。");
+    if (writing) await write();
+    else if (compose) install(colabOneStageDefault(s, plan));
+    if ((mode === "render" || mode === "preset") && !s.stage!.use) {
       host.checkpoint();
-      stage.use = true;
+      s.stage!.use = true;
     }
-    if (!stage.use) {
+    if (!s.stage!.use) {
       skipped++;
       continue;
     }
-    const layout = readLayout(stage.layout);
-    const key = colabOneDramaStageKey(s, plan);
-    host.status(
-      "Blender 正在预演第 " +
-        (i + 1) +
-        " 镜 · " +
-        colabOneStageOptions.action[
-          layout.action as keyof typeof colabOneStageOptions.action
-        ],
-    );
-    const data = await host.render(layout, signal);
+    let layout = readLayout(s.stage!.layout);
+    let key = colabOneDramaStageKey(s, plan);
+    const render = () => {
+      const label = layout.script
+        ? "逐镜脚本"
+        : colabOneStageOptions.action[
+            layout.action as keyof typeof colabOneStageOptions.action
+          ];
+      host.status("Blender 正在预演第 " + (i + 1) + " 镜 · " + label);
+      return host.render(layout, signal);
+    };
+    let data: string;
+    try {
+      data = await render();
+    } catch (e) {
+      current();
+      // One correction only for a newly written script rejected by our interpreter.
+      const diagnostic = String(e).match(
+        /白模脚本校验失败，行号 [0-9]+ [^\n]{1,80}/,
+      )?.[0];
+      if (
+        !writing ||
+        !diagnostic ||
+        !s.stage?.use ||
+        key !== colabOneDramaStageKey(s, plan)
+      )
+        throw e;
+      await write(diagnostic);
+      key = colabOneDramaStageKey(s, plan);
+      layout = readLayout(s.stage!.layout);
+      data = await render();
+    }
     current();
     if (!s.stage?.use || key !== colabOneDramaStageKey(s, plan))
       throw new Error("调度已变化，已丢弃旧白模。");
     host.checkpoint();
     s.motion = {
       key: host.attach(data),
-      label: "导演预演 · Blender",
+      label: layout.script ? "逐镜脚本 · Blender" : "导演预演 · Blender",
       enabled: false,
       generated: true,
       source: key,

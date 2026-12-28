@@ -100,6 +100,8 @@ func (c *ColabOneController) handleShortDramaCreate(ctx context.Context, payload
 	var frames []aiprovider.ColabOneReferenceImage
 	mode := asTrimmedString(payload["mode"])
 	switch mode {
+	case "choreography":
+		system = colabOneDramaChoreography
 	case "blocking":
 		system = colabOneDramaBlocking
 	case "director":

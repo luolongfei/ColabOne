@@ -29,7 +29,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   checkpoint: [];
-  stage: [mode: "decide" | "render"];
+  stage: [mode: import("./colabOneDramaStage").ColabOneStageMode];
   attach: [data: string, name: string];
 }>();
 const source = computed(() =>

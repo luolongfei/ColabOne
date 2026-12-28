@@ -1,0 +1,177 @@
+"""Numerical per-frame Python expressions. No Python globals, eval or exec."""
+import ast
+import math
+import operator
+import re
+
+
+class ColabOneTimelineError(ValueError):
+    def __init__(self, line, detail):
+        self.line = line
+        self.detail = detail
+        super().__init__(f"{line}: {detail}")
+
+
+def _number(value, low=-10000, high=10000):
+    if type(value) not in (float, int) or not low <= value <= high:
+        raise ValueError
+    return value
+
+
+def _vec(value, low=-40, high=40):
+    if not isinstance(value, tuple) or len(value) != 3:
+        raise ValueError
+    return tuple(_number(x, low, high) for x in value)
+
+
+def _op(fn, a, b):
+    if isinstance(a, tuple) or isinstance(b, tuple):
+        aa = a if isinstance(a, tuple) else (a,) * 3
+        bb = b if isinstance(b, tuple) else (b,) * 3
+        return tuple(_number(fn(_number(x), _number(y))) for x, y in zip(aa, bb))
+    return _number(fn(_number(a), _number(b)))
+
+
+def _mix(a, b, u):
+    return _op(operator.add, a, _op(operator.mul, _op(operator.sub, b, a), _number(u)))
+
+
+def _clamp(x, a, b):
+    return min(_number(b), max(_number(a), _number(x)))
+
+
+def _ease(t, a, b):
+    u = _clamp((_number(t) - _number(a)) / (_number(b) - a), 0, 1)
+    return u * u * (3 - 2 * u)
+
+
+_math = {
+    "sin": math.sin, "cos": math.cos, "sqrt": math.sqrt,
+    "min": lambda a, b: min(_number(a), _number(b)),
+    "max": lambda a, b: max(_number(a), _number(b)),
+    "abs": abs, "ease": _ease, "mix": _mix, "clamp": _clamp,
+}
+_ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+        ast.Div: operator.truediv}
+_commands = {"actor", "camera", "box", "ball", "rod"}
+_inputs = {"t", "duration", "start", "end", "pi"}
+
+
+def _expr(node, env, depth=0):
+    if depth > 32:
+        raise ValueError
+    def read(child):
+        return _expr(child, env, depth + 1)
+    if isinstance(node, ast.Constant):
+        return _number(node.value)
+    if isinstance(node, ast.Name):
+        return env[node.id]
+    if isinstance(node, ast.Tuple):
+        return _vec(tuple(read(x) for x in node.elts), -10000, 10000)
+    if isinstance(node, ast.Subscript):
+        value = read(node.value)
+        index = read(node.slice)
+        if not isinstance(value, tuple) or type(index) is not int or not 0 <= index < 3:
+            raise ValueError
+        return value[index]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return _op(operator.mul, -1 if isinstance(node.op, ast.USub) else 1, read(node.operand))
+    if isinstance(node, ast.BinOp):
+        return _op(_ops[type(node.op)], read(node.left), read(node.right))
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        result = _math[node.func.id](*(read(arg) for arg in node.args))
+        return _vec(result, -10000, 10000) if isinstance(result, tuple) else _number(result)
+    raise ValueError
+
+
+def _actor(i, root, yaw, *, right=None, left=None, right_foot=None, left_foot=None,
+           lean=0, nod=0, turn=0, twist=0, crouch=0, right_grip=1, left_grip=1):
+    if type(i) is not int:
+        raise ValueError
+    return (i, _vec(root), _number(yaw), *(_vec(pt) if pt is not None else None
+            for pt in (right, left, right_foot, left_foot)),
+            _number(lean, -90, 90), _number(nod, -90, 90),
+            _number(turn, -150, 150), _number(twist, -135, 135),
+            _number(crouch, 0, .55), _number(right_grip, 0, 1), _number(left_grip, 0, 1))
+
+
+def _camera(eye, target, lens, roll=0):
+    if math.dist(_vec(eye), _vec(target)) < .1:
+        raise ValueError
+    return eye, target, _number(lens, 8, 300), _number(roll)
+
+
+def _solid(center, size, color, rotation=(0, 0, 0)):
+    return _vec(center), _vec(size, .001, 80), _vec(color, 0, 1), _vec(rotation, -10000, 10000)
+
+
+def _rod(a, b, diameter, color):
+    return _vec(a), _vec(b), _number(diameter, .001, 5), _vec(color, 0, 1)
+
+
+def colabone_timeline(plan):
+    """Parse once. Validate all frames and work bounds before touching scene data."""
+    source = plan["script"]
+    if (not isinstance(source, str) or len(source.encode("utf-8")) > 16000
+            or len(source.splitlines()) > 256 or "\x00" in source):
+        raise ColabOneTimelineError(0, "脚本过长或无效")
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError) as err:
+        raise ColabOneTimelineError(getattr(err, "lineno", 0) or 0, "请检查语法") from None
+    if sum(1 for _ in ast.walk(tree)) > 3200:
+        raise ColabOneTimelineError(0, "表达式过多")
+    count, seconds = plan["count"], plan["seconds"]
+    frames = []
+    for f in range(seconds * 24):
+        env = dict(t=f/24, duration=seconds, start=seconds*plan["start"]/100,
+                   end=seconds*plan["end"]/100, pi=math.pi)
+        actors, props, view = {}, {}, None
+        for stmt in tree.body:
+            try:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    name = stmt.targets[0].id
+                    if (not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,47}", name)
+                            or name in _inputs or name in _math or name in _commands):
+                        raise ValueError
+                    env[name] = _expr(stmt.value, env)
+                    continue
+                if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                    raise ValueError
+                call = stmt.value
+                if not isinstance(call.func, ast.Name) or call.func.id not in _commands:
+                    raise ValueError
+                kind = call.func.id
+                kwargs = {kw.arg: _expr(kw.value, env) for kw in call.keywords}
+                if None in kwargs or len(kwargs) != len(call.keywords):
+                    raise ValueError
+                if kind in ("camera", "actor"):
+                    args = [_expr(x, env) for x in call.args]
+                    if kind == "camera":
+                        if view is not None:
+                            raise ValueError
+                        view = _camera(*args, **kwargs)
+                    else:
+                        pose = _actor(*args, **kwargs)
+                        if not 1 <= pose[0] <= count or pose[0] in actors:
+                            raise ValueError
+                        actors[pose[0]] = pose
+                else:
+                    tag = call.args[0]
+                    if not isinstance(tag, ast.Constant) or not isinstance(tag.value, str):
+                        raise ValueError
+                    name = tag.value
+                    if (not re.fullmatch("[A-Za-z][A-Za-z0-9_ -]{0,39}", name)
+                            or name in props or len(props) >= 32):
+                        raise ValueError
+                    args = [_expr(x, env) for x in call.args[1:]]
+                    data = (_rod if kind == "rod" else _solid)(*args, **kwargs)
+                    if f and data[-1 if kind == "rod" else 2] != frames[0][1][name][1][-1 if kind == "rod" else 2]:
+                        raise ValueError
+                    props[name] = (kind, data)
+            except (ValueError, KeyError, TypeError, ArithmeticError, IndexError):
+                raise ColabOneTimelineError(stmt.lineno, "只允许指定的数值表达式、有效坐标与场景函数") from None
+        if len(actors) != count or view is None:
+            raise ColabOneTimelineError(0, "请为每个角色及相机各编写一次调用")
+        frames.append((actors, props, view))
+    return frames

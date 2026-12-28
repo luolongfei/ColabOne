@@ -48,6 +48,17 @@ export function colabOneDramaStageKey(
   p: ColabOneDramaPlan,
 ) {
   const v = s.stage?.layout;
+  if (v?.script !== undefined)
+    return JSON.stringify([
+      colabOneDramaMotionSource(s, p),
+      "script-v1",
+      v.count,
+      v.seconds,
+      v.portrait,
+      v.start,
+      v.end,
+      v.script,
+    ]);
   return JSON.stringify([
     colabOneDramaMotionSource(s, p),
     v && [
@@ -123,6 +134,9 @@ const windows: Record<string, ColabOneDramaBeatRange> = {
 export function colabOneDramaMotionBeat(shot: ColabOneDramaShot) {
   if (shot.motion?.generated && shot.stage?.use) {
     const action = shot.stage.layout.action;
+    const beat = shot.stage.notes?.beat;
+    if (beat && /递交|交接|接稳|共托|合托|递物/.test(beat))
+      return colabOneDramaBeats.find((b) => b.name === "道具交接");
     const name =
       action === "handoff"
         ? "道具交接"

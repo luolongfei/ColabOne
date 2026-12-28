@@ -13,13 +13,31 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
+//go:embed studio.py
+var studio string
+
 //go:embed scene.py
-var scene []byte
+var scene string
+
+//go:embed timeline.py
+var timeline string
+
+//go:embed choreography.py
+var choreography string
+
+func (p ColabOnePrevisPlan) renderer() string {
+	if p.Script != "" {
+		return studio + "\n" + timeline + "\n" + choreography
+	}
+	return studio + "\n" + scene
+}
 
 // The only data that crosses into Blender. Actor numbers are one-based in cast order.
 type ColabOnePrevisPlan struct {
+	Script   string `json:"script,omitempty"`
 	Seconds  int    `json:"seconds"`
 	Portrait bool   `json:"portrait"`
 	Count    int    `json:"count"`
@@ -39,8 +57,16 @@ type ColabOnePrevisPlan struct {
 }
 
 func (p ColabOnePrevisPlan) Valid() bool {
-	if p.Count < 1 || p.Count > 4 || p.Lead < 1 || p.Lead > p.Count || p.Seconds < 2 || p.Seconds > 14 ||
-		p.Start < 10 || p.End > 90 || p.End-p.Start < 4 || p.Gap < 85 || p.Gap > 220 ||
+	if p.Count < 1 || p.Count > 4 || p.Seconds < 2 || p.Seconds > 14 ||
+		p.Start < 10 || p.Start > 86 || p.End > 90 || p.End < p.Start+4 {
+		return false
+	}
+	if p.Script != "" {
+		return len(p.Script) <= 16000 && utf8.ValidString(p.Script) &&
+			!strings.ContainsRune(p.Script, 0) && strings.TrimSpace(p.Script) != "" &&
+			strings.Count(p.Script, "\n") < 256
+	}
+	if p.Lead < 1 || p.Lead > p.Count || p.Gap < 85 || p.Gap > 220 ||
 		p.Travel < 0 || p.Travel > 250 || p.Move < 0 || p.Move > 100 {
 		return false
 	}
@@ -91,8 +117,8 @@ func executable() string {
 	return ""
 }
 
-// Render owns an empty, private work directory supplied by the desktop. Neither
-// the program path nor source text can be provided by a project or a model.
+// Render owns an empty, private work directory supplied by the desktop. Only
+// trusted embedded code is passed to Blender. Shot expressions stay in plan.json.
 func Render(ctx context.Context, dir string, p ColabOnePrevisPlan) ([]byte, error) {
 	if !p.Valid() {
 		return nil, errors.New("白模调度参数无效，请检查角色、距离和动作时间")
@@ -106,7 +132,7 @@ func Render(ctx context.Context, dir string, p ColabOnePrevisPlan) ([]byte, erro
 		return nil, err
 	}
 	script := filepath.Join(dir, "scene.py")
-	if err = os.WriteFile(script, scene, 0600); err != nil {
+	if err = os.WriteFile(script, []byte(p.renderer()), 0600); err != nil {
 		return nil, err
 	}
 	if err = os.WriteFile(filepath.Join(dir, "plan.json"), spec, 0600); err != nil {
@@ -130,6 +156,11 @@ func Render(ctx context.Context, dir string, p ColabOnePrevisPlan) ([]byte, erro
 		return nil, errors.New("白模渲染已停止或超时，已保留原镜头")
 	}
 	if err != nil {
+		if p.Script != "" {
+			if reason, e := os.ReadFile(filepath.Join(dir, "invalid.txt")); e == nil && len(reason) < 256 {
+				return nil, fmt.Errorf("白模脚本校验失败，行号 %s", reason)
+			}
+		}
 		return nil, fmt.Errorf("Blender 渲染失败（%s）。请检查 Blender 的后台渲染及视频编码支持。", strings.TrimSpace(filepath.Base(program)))
 	}
 	path := filepath.Join(dir, "preview.mp4")

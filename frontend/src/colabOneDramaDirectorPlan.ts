@@ -166,7 +166,11 @@ function bindShot(
     shot.lastFrame = old.lastFrame;
     if (old.motion) shot.motion = { ...old.motion };
     if (old.stage && shot.kind !== "card")
-      shot.stage = { ...old.stage, layout: { ...old.stage.layout } };
+      shot.stage = {
+        ...old.stage,
+        layout: { ...old.stage.layout },
+        ...(old.stage.notes && { notes: { ...old.stage.notes } }),
+      };
     if (old.beatRange) shot.beatRange = [...old.beatRange];
     shot.excludeCast = old.excludeCast;
     shot.priority = old.priority;

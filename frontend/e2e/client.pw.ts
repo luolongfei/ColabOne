@@ -15388,7 +15388,7 @@ async function openShortDramaStudio(
         req.action === "short_drama.create"
       ) {
         w.__calls.push(req);
-        if (req.payload.mode === "blocking")
+        if (req.payload.mode === "choreography")
           return JSON.stringify({ needed:false, reason:"保持原有表演" });
         if (req.payload.mode === "direction") {
           const input = JSON.parse(req.payload.input);
@@ -17291,12 +17291,17 @@ test("Short Drama Studio pauses a directed Blender shot and cancels without uplo
       }
       if (
         method === "ColabOneDesktop.Command" &&
-        args[0].payload?.mode === "blocking"
+        args[0].payload?.mode === "choreography"
       ) {
         return JSON.stringify({
           needed: true,
           reason: "先接后放",
-          layout: { action: "handoff", move: 38 },
+          movement: "甲递出信封，乙托住后收回。",
+          camera: "缓推",
+          beat: "道具交接",
+          start: 44,
+          end: 61,
+          script: ["actor(1,(-0.5,0,0),0)", "actor(2,(0.5,0,0),180)", "camera((0,-5,1),(0,0,1),48)"],
         });
       }
       return previous(method, ...args);
@@ -17309,11 +17314,10 @@ test("Short Drama Studio pauses a directed Blender shot and cancels without uplo
   await expect
     .poll(() => page.evaluate(() => (window as any).stagePlan))
     .toMatchObject({
-      action: "handoff",
-      camera: "push",
-      prop: "envelope",
-      move: 38,
-      count: 2,
+      script:expect.stringContaining("camera((0,-5,1)"),
+      start:44,
+      end:61,
+      count:2,
     });
   await click("停止预演");
   await expect

@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { Select as ASelect } from "ant-design-vue";
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import type {
   ColabOneDramaShot,
   ColabOneDramaPlan,
 } from "./colabOneShortDrama";
 import {
   colabOneStageActors,
+  type ColabOneStageMode,
   colabOneStageEligible,
   colabOneStageOptions,
   colabOneStagePair,
@@ -24,7 +25,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   checkpoint: [];
-  stage: [mode: "decide" | "render"];
+  stage: [mode: ColabOneStageMode];
 }>();
 const actors = computed(() => colabOneStageActors(props.shot, props.plan));
 const eligible = computed(
@@ -42,6 +43,22 @@ const fresh = computed(
 const approved = computed(
   () => rendered.value && stage.value?.use && props.shot.motion?.enabled,
 );
+const revision = ref("");
+watch(
+  () => [props.shot.id, props.shot.motion?.key],
+  () => {
+    revision.value = "";
+  },
+);
+function updateScript(event: Event) {
+  const code = (event.target as HTMLTextAreaElement).value;
+  const l = layout.value;
+  if (!l || !stage.value?.notes || l.script === code) return;
+  if (rendered.value) emit("checkpoint");
+  l.script = code;
+  stage.value.use = true;
+  if (props.shot.motion?.generated) props.shot.motion.enabled = false;
+}
 const fields = {
   action: "表演",
   side: "主角起位",
@@ -131,11 +148,11 @@ function use(on: boolean) {
         {{ stage ? "重新判断本镜" : "判断并预演本镜" }}
       </button>
       <button
-        v-if="eligible && (!stage || (!stage.use && !rendered))"
+        v-if="eligible && (!stage || !stage.use || stage.notes)"
         class="co-btn co-small co-quiet"
-        @click="emit('stage', 'render')"
+        @click="emit('stage', 'preset')"
       >
-        直接生成白模
+        用本地预设
       </button>
       <span v-if="stage" class="co-hint">{{
         approved
@@ -154,114 +171,170 @@ function use(on: boolean) {
       {{ stage.method === "ai" ? "导演判断" : "本地判断" }} · {{ stage.reason }}
     </p>
     <p v-else-if="eligible" class="co-hint">
-      {{ ai ? "仅发送分镜文字给创作服务。" : "按分镜动作和摄影设置判断。" }}本机
-      Blender 渲染，确认后才用于拍摄。
+      {{
+        ai
+          ? "导演会按分镜写脚本，仅发送分镜文字。"
+          : "按分镜动作和摄影设置判断。"
+      }}本机 Blender 渲染，确认后才用于拍摄。
     </p>
+    <details v-if="eligible && ai" class="co-stage-edit">
+      <summary>
+        {{ stage?.notes ? "修改导演脚本" : "让 AI 为本镜写脚本" }}
+      </summary>
+      <p class="co-hint">
+        发送本镜文字、修改要求和本镜已有脚本，重新编排人物、道具和机位。
+      </p>
+      <textarea
+        class="co-input co-script-notes"
+        v-model="revision"
+        rows="2"
+        maxlength="800"
+        aria-label="白模修改要求"
+        placeholder="例如，接住后先停半秒，再低头。镜头沿弧线下降，最后停稳。"
+      />
+      <button class="co-btn co-small" @click="emit('stage', { revision })">
+        {{ stage?.notes ? "改写并预演" : "编写并预演" }}
+      </button>
+    </details>
     <template v-if="stage && layout">
       <p v-if="!fresh" class="co-hint">分镜已修改，请重新判断本镜。</p>
       <template v-else-if="stage.use || rendered">
-        <p v-if="stage.use" class="co-hint">
-          {{ actors[layout.lead - 1]?.name }}从{{
-            layout.side === "left" ? "左" : "右"
-          }}侧起位{{
-            layout.partner ? "，对手为" + actors[layout.partner - 1]?.name : ""
-          }}
-          ·
-          {{
-            colabOneStageOptions.action[
-              layout.action as keyof typeof colabOneStageOptions.action
-            ]
-          }}
-          ·
-          {{
-            colabOneStageOptions.camera[
-              layout.camera as keyof typeof colabOneStageOptions.camera
-            ]
-          }}
-        </p>
-        <details v-if="eligible" class="co-stage-edit">
-          <summary>调整走位、动作与机位</summary>
-          <div class="co-stage-fields">
-            <div
-              class="co-stage-field"
-              v-for="key in actors.length > 1
-                ? (['lead', 'partner'] as const)
-                : (['lead'] as const)"
-              :key="key"
-            >
-              <span>{{ key === "lead" ? "发起角色" : "对手角色" }}</span>
-              <ASelect
-                :aria-label="key === 'lead' ? '发起角色' : '对手角色'"
-                :value="layout[key]"
-                :options="castOptions"
-                @change="assign(key, $event)"
-              />
-            </div>
-            <div class="co-stage-field" v-for="k in visible" :key="k">
-              <span>{{ fields[k] }}</span>
-              <ASelect
-                :aria-label="fields[k]"
-                :value="layout[k]"
-                :options="choices(k)"
-                @change="change(k, $event)"
-              />
-            </div>
-            <label v-if="actors.length > 1"
-              >间距（厘米）<input
-                type="number"
-                :value="layout.gap"
-                min="85"
-                :max="layout.action === 'handoff' ? 125 : 220"
-                @change="number('gap', $event)"
-            /></label>
-            <label
-              v-if="
-                [
-                  'cross',
-                  'walk',
-                  'handoff',
-                  'impact',
-                  'protect',
-                  'kick',
-                  'embrace',
-                ].includes(layout.action)
-              "
-              >移动（厘米）<input
-                type="number"
-                :value="layout.travel"
-                min="0"
-                max="250"
-                @change="number('travel', $event)"
-            /></label>
-            <label v-if="layout.camera !== 'static'"
-              >运镜幅度（%）<input
-                type="number"
-                min="0"
-                max="100"
-                :value="layout.move"
-                @change="number('move', $event)"
-            /></label>
-            <template v-if="!['hold', 'cross', 'walk'].includes(layout.action)">
-              <label v-for="k in ['start', 'end'] as const" :key="k"
-                >{{
-                  layout.action === "handoff"
-                    ? k === "start"
-                      ? "接稳"
-                      : "撤手"
-                    : k === "start"
-                      ? "动作开始"
-                      : "动作结束"
-                }}（秒）
-                <input
+        <template v-if="stage.notes">
+          <p class="co-hint">
+            <strong>表演</strong> · {{ stage.notes.movement }}
+          </p>
+          <p class="co-hint">
+            <strong>摄影</strong> · {{ stage.notes.camera }}
+          </p>
+          <details class="co-stage-edit">
+            <summary>查看逐帧脚本</summary>
+            <p class="co-hint">
+              每帧按秒计算人物关节、道具和相机。支持数值表达式和片场绘制函数。改动后请重新生成。
+            </p>
+            <textarea
+              class="co-input co-script-code"
+              :value="layout.script"
+              :readonly="!eligible"
+              @input="updateScript"
+              aria-label="白模逐帧脚本"
+              rows="9"
+              :spellcheck="false"
+              wrap="off"
+              maxlength="16000"
+            />
+            <p class="co-hint">
+              动作与摄影说明记录导演写稿时的设计。手动编辑以实际预演为准。
+            </p>
+          </details>
+        </template>
+        <template v-else>
+          <p v-if="stage.use" class="co-hint">
+            {{ actors[layout.lead - 1]?.name }}从{{
+              layout.side === "left" ? "左" : "右"
+            }}侧起位{{
+              layout.partner
+                ? "，对手为" + actors[layout.partner - 1]?.name
+                : ""
+            }}
+            ·
+            {{
+              colabOneStageOptions.action[
+                layout.action as keyof typeof colabOneStageOptions.action
+              ]
+            }}
+            ·
+            {{
+              colabOneStageOptions.camera[
+                layout.camera as keyof typeof colabOneStageOptions.camera
+              ]
+            }}
+          </p>
+          <details v-if="eligible" class="co-stage-edit">
+            <summary>调整走位、动作与机位</summary>
+            <div class="co-stage-fields">
+              <div
+                class="co-stage-field"
+                v-for="key in actors.length > 1
+                  ? (['lead', 'partner'] as const)
+                  : (['lead'] as const)"
+                :key="key"
+              >
+                <span>{{ key === "lead" ? "发起角色" : "对手角色" }}</span>
+                <ASelect
+                  :aria-label="key === 'lead' ? '发起角色' : '对手角色'"
+                  :value="layout[key]"
+                  :options="castOptions"
+                  @change="assign(key, $event)"
+                />
+              </div>
+              <div class="co-stage-field" v-for="k in visible" :key="k">
+                <span>{{ fields[k] }}</span>
+                <ASelect
+                  :aria-label="fields[k]"
+                  :value="layout[k]"
+                  :options="choices(k)"
+                  @change="change(k, $event)"
+                />
+              </div>
+              <label v-if="actors.length > 1"
+                >间距（厘米）<input
                   type="number"
-                  :step="shot.seconds / 100"
-                  :value="seconds(k)"
-                  @change="number(k, $event)"
+                  :value="layout.gap"
+                  min="85"
+                  :max="layout.action === 'handoff' ? 125 : 220"
+                  @change="number('gap', $event)"
               /></label>
-            </template>
-          </div>
-          <p class="co-hint">修改后请重新生成。下方审片时间仅用于抽帧。</p>
-        </details>
+              <label
+                v-if="
+                  [
+                    'cross',
+                    'walk',
+                    'handoff',
+                    'impact',
+                    'protect',
+                    'kick',
+                    'embrace',
+                  ].includes(layout.action)
+                "
+                >移动（厘米）<input
+                  type="number"
+                  :value="layout.travel"
+                  min="0"
+                  max="250"
+                  @change="number('travel', $event)"
+              /></label>
+              <label v-if="layout.camera !== 'static'"
+                >运镜幅度（%）<input
+                  type="number"
+                  min="0"
+                  max="100"
+                  :value="layout.move"
+                  @change="number('move', $event)"
+              /></label>
+              <template
+                v-if="!['hold', 'cross', 'walk'].includes(layout.action)"
+              >
+                <label v-for="k in ['start', 'end'] as const" :key="k"
+                  >{{
+                    layout.action === "handoff"
+                      ? k === "start"
+                        ? "接稳"
+                        : "撤手"
+                      : k === "start"
+                        ? "动作开始"
+                        : "动作结束"
+                  }}（秒）
+                  <input
+                    type="number"
+                    :step="shot.seconds / 100"
+                    :value="seconds(k)"
+                    @change="number(k, $event)"
+                /></label>
+              </template>
+            </div>
+            <p class="co-hint">修改后请重新生成。下方审片时间仅用于抽帧。</p>
+          </details>
+        </template>
       </template>
       <div class="co-row co-gap">
         <button
@@ -291,6 +364,23 @@ function use(on: boolean) {
   padding: 10px;
   border: 1px solid var(--co-line);
   border-radius: 9px;
+}
+.co-script-code,
+.co-script-notes {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-block: 6px;
+  resize: vertical;
+  padding: 8px;
+  line-height: 1.55;
+}
+.co-script-code {
+  font:
+    12px/1.6 ui-monospace,
+    monospace;
+  overflow: auto;
+  white-space: pre;
 }
 .co-stage-edit summary {
   cursor: pointer;

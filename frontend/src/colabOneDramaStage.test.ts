@@ -22,6 +22,20 @@ import {
   colabOneDirectorObservation,
 } from "./colabOneDramaDirectorRun";
 
+const written = {
+  needed: true,
+  reason: "需要展示接触",
+  movement: "两人合托",
+  camera: "下移推进",
+  beat: "道具交接",
+  start: 47,
+  end: 58,
+  script: [
+    "actor(1,(-0.5,0,0),0)",
+    "actor(2,(0.5,0,0),180)",
+    "camera((0.12*sin(t),-5,1),(0,0,1),48)",
+  ],
+};
 function setup() {
   const plan = colabOneDramaProject();
   plan.roles = ["林", "杜"].map((name, i) => ({
@@ -186,7 +200,7 @@ it("ignores results cancelled while planning or rendering, and refuses stale sho
   await expect(
     colabOneStageShots({
       ...host,
-      request: async () => {
+      write: async () => {
         ac.abort();
         return { needed: true };
       },
@@ -256,10 +270,12 @@ it("carries the director's contact and release times into review without changin
   delete shot.setup;
   await colabOneStageShots({
     ...host,
-    request: async () => ({
-      needed: true,
+    write: async () => ({
+      ...written,
       reason: "纸袋转手",
-      layout: { action: "handoff", start: 43, end: 67 },
+      beat: "道具交接",
+      start: 43,
+      end: 67,
     }),
   });
   delete shot.beatRange;
@@ -268,4 +284,79 @@ it("carries the director's contact and release times into review without changin
   expect(observation.shot.beat).toBe("道具交接");
   expect(observation.shot.phases?.[1]).toBe("接稳后再松手");
   expect(observation.shot.plannedActionSeconds).toEqual([2.15, 3.35]);
+});
+
+it("writes a per-shot timeline, persists the actual source and invalidates edits", async () => {
+  const { plan, shot, host, media, payload } = setup();
+  const write = vi.fn(async (_input: unknown) => written);
+  const app = { ...host, write };
+  await colabOneStageShots(app);
+  const input = write.mock.calls[0][0];
+  expect(input).not.toHaveProperty("defaults");
+  expect(JSON.stringify(input)).not.toContain("private");
+  expect(host.render).toHaveBeenCalledWith(
+    expect.objectContaining({ script: written.script.join("\n") }),
+    host.signal,
+  );
+  expect(payload).toThrow("预览并确认");
+  shot.motion!.enabled = true;
+  expect(payload().shots[0].motion_video).toBe(media.render1);
+  expect(JSON.stringify(payload())).not.toContain("sin(t)");
+  const reopened = await colabOneOpenDramaFile(
+    colabOneDramaFile(plan, media),
+    new Set(),
+    [],
+  );
+  expect(reopened.project.shots[0].stage).toEqual(shot.stage);
+  expect(
+    colabOneDramaMotionIssue(reopened.project.shots[0], reopened.project),
+  ).toBe("");
+  shot.stage!.layout.script += "\na = 1";
+  expect(payload).toThrow("重新生成");
+  await colabOneStageShots(app, "render", 0);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(shot.motion?.enabled).toBe(false);
+  await colabOneStageShots(app, { revision: "抬高机位" }, 0);
+  expect(write.mock.calls[1][0]).toMatchObject({
+    previous: expect.stringContaining("a = 1"),
+    force: true,
+    revision: "抬高机位",
+  });
+  await colabOneStageShots(app, "preset", 0);
+  expect(shot.stage?.layout.script).toBeUndefined();
+});
+it("repairs only fresh invalid scripts once and never submits a failed clip", async () => {
+  const { host, shot, payload } = setup();
+  const write = vi.fn(async (_input: unknown) => written);
+  host.render.mockRejectedValue(new Error("白模脚本校验失败，行号 2 位置错误"));
+  await expect(colabOneStageShots({ ...host, write })).rejects.toThrow(
+    "位置错误",
+  );
+  expect(host.render).toHaveBeenCalledTimes(2);
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(write.mock.calls[1][0]).toMatchObject({
+    previous: written.script.join("\n"),
+    diagnostic: expect.stringContaining("行号 2"),
+  });
+  expect(shot.motion).toBeUndefined();
+  expect(payload).toThrow("重新生成");
+  await expect(
+    colabOneStageShots({ ...host, write }, "render"),
+  ).rejects.toThrow("位置错误");
+  expect(write).toHaveBeenCalledTimes(2);
+});
+it("respects the writer's skip and does not interpret a broken reply as a preset", async () => {
+  const { host } = setup();
+  const result = await colabOneStageShots({
+    ...host,
+    write: async () => ({ needed: false, reason: "静止对白" }),
+  });
+  expect(result.skipped).toBe(1);
+  await expect(
+    colabOneStageShots(
+      { ...host, write: async () => ({ ...written, script: [] }) },
+      "decide",
+    ),
+  ).rejects.toThrow("脚本");
+  expect(host.render).not.toHaveBeenCalled();
 });

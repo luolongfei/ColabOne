@@ -3,6 +3,7 @@ package previs
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -43,5 +44,18 @@ func TestColabOnePlanBounds(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 0 {
 		t.Fatal("unexpected work artifacts")
+	}
+}
+
+func TestColabOneCustomTimelineIsData(t *testing.T) {
+	p := ColabOnePrevisPlan{Count: 2, Seconds: 5, Start: 47, End: 58, Script: "x = 11.0234812"}
+	if !p.Valid() || strings.Contains(p.renderer(), p.Script) || !strings.Contains(p.renderer(), "colabone_timeline(plan)") || strings.Contains(p.renderer(), "def object_center") {
+		t.Fatal("custom choreography must remain outside of executable source and independent of presets")
+	}
+	for _, src := range []string{" ", "a\x00b", strings.Repeat("x", 16001), strings.Repeat("a\n", 257)} {
+		p.Script = src
+		if p.Valid() {
+			t.Fatal("bad script bounds")
+		}
 	}
 }
