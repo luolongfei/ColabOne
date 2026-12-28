@@ -29,6 +29,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   checkpoint: [];
+  inspect: [index: number];
   stage: [mode: import("./colabOneDramaStage").ColabOneStageMode];
   attach: [data: string, name: string];
 }>();
@@ -257,6 +258,7 @@ async function load(file?: File) {
         :shot="shot"
         :plan="plan"
         @checkpoint="emit('checkpoint')"
+        @inspect="emit('inspect', $event)"
         @stage="emit('stage', $event)"
       />
       <template v-if="range">

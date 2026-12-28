@@ -92,6 +92,28 @@ export function colabOneDramaStageReady(
     s.motion.source === colabOneDramaStageKey(s, p)
   );
 }
+// Navigate in shot order and wrap once. Stale scripts must be regenerated,
+// and neither skipped nor externally supplied videos belong to this queue.
+export function colabOneNextDramaRehearsal(
+  current: ColabOneDramaShot,
+  plan: ColabOneDramaPlan,
+) {
+  const shots = plan.shots;
+  const index = shots.indexOf(current);
+  if (index < 0) return;
+  for (let offset = 1; offset < shots.length; offset++) {
+    const next = (index + offset) % shots.length;
+    const s = shots[next];
+    if (
+      !s.locked &&
+      s.stage?.use &&
+      !s.motion?.enabled &&
+      colabOneDramaStageReady(s, plan)
+    )
+      return next;
+  }
+}
+
 export function colabOneDramaMotionIssue(
   s: ColabOneDramaShot,
   p: ColabOneDramaPlan,

@@ -395,6 +395,31 @@ it("rehearses empty sets with a camera and props only, never a dummy actor", asy
   expect(write.mock.calls[1][0]).toMatchObject({ actors: [] });
 });
 
+it("reports a cleared cutaway script before rendering or exporting it", async () => {
+  const { plan, host, media } = setup();
+  const empty = colabOneDramaShot("cutaway");
+  Object.assign(empty, { seconds: 3, desc: "一束花滚入水中" });
+  plan.shots = [empty];
+  await colabOneStageShots({
+    ...host,
+    write: async () => ({ ...written, script: "camera((0,-4,1),(0,0,0),45)" }),
+  });
+  const layout = empty.stage!.layout;
+  const script = layout.script;
+  for (const code of ["", "  "]) {
+    layout.script = code;
+    await expect(colabOneStageShots(host, "render", 0)).rejects.toThrow(
+      "脚本为空",
+    );
+    expect(() => colabOneDramaFile(plan, media)).toThrow(
+      "第 1 镜，白模脚本为空",
+    );
+  }
+  expect(host.render).toHaveBeenCalledTimes(1);
+  layout.script = script;
+  expect(() => colabOneDramaFile(plan, media)).not.toThrow();
+});
+
 it("visits only pending current clips and never approves the next one", async () => {
   const { plan, host } = setup();
   const shots = Array.from({ length: 7 }, (_, i) => ({

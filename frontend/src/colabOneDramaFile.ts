@@ -101,9 +101,22 @@ export function colabOneDramaFile(
         add({ key, output });
     }
   }
-  for (const shot of plan.shots)
+  for (const [i, shot] of plan.shots.entries()) {
+    if (shot.stage) {
+      try {
+        colabOneStageRead(shot.stage);
+      } catch (e) {
+        throw new Error(
+          "第 " +
+            (i + 1) +
+            " 镜，" +
+            (e instanceof Error ? e.message : String(e)),
+        );
+      }
+    }
     if (shot.direction && !colabOneDramaDirection(shot, plan))
       delete shot.direction;
+  }
   let size = 0;
   const media: Record<string, string> = {};
   for (const key of keys) {

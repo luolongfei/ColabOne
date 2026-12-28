@@ -504,7 +504,7 @@ export async function colabOneStageShots(
     if (
       !colabOneStageActors(s, plan).length &&
       !writing &&
-      (compose || !s.stage?.layout.script)
+      (compose || s.stage?.layout.script === undefined)
     ) {
       skipped++;
       continue;
