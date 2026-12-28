@@ -5,6 +5,7 @@ import {
   colabOneDramaMotionBeat,
   colabOneDramaMotionIssue,
   colabOneDramaMotionSource,
+  colabOneDramaMotionAnchors,
   type ColabOneDramaBeatRange,
 } from "./colabOneDramaMotion";
 import {
@@ -16,6 +17,7 @@ import type {
   ColabOneDramaShot,
 } from "./colabOneShortDrama";
 import ColabOneDramaBeatStrip from "./ColabOneDramaBeatStrip.vue";
+import ColabOneDramaMotionInspector from "./ColabOneDramaMotionInspector.vue";
 import ColabOneDramaStage from "./ColabOneDramaStage.vue";
 import example from "./assets/colabone-handoff.mp4?url";
 
@@ -41,6 +43,7 @@ const video = ref<HTMLVideoElement>();
 const picker = ref<HTMLInputElement>();
 const pending = ref(false);
 const error = ref("");
+const inspecting = ref(false);
 const position = ref(0);
 const duration = ref(0);
 const controller = new AbortController();
@@ -49,6 +52,7 @@ const motion = computed(() => props.shot.motion);
 watch(
   () => motion.value?.key,
   () => {
+    inspecting.value = false;
     duration.value = position.value = 0;
     error.value = "";
   },
@@ -63,6 +67,7 @@ const labels = computed(() =>
   handoff.value ? ["接稳", "松手"] : ["动作开始", "动作结束"],
 );
 function seek(t: number) {
+  inspecting.value = false;
   const clip = video.value;
   if (!clip || !duration.value) return;
   clip.pause();
@@ -70,7 +75,7 @@ function seek(t: number) {
 }
 function ready() {
   const clip = video.value;
-  if (!clip) return;
+  if (!clip || !Number.isFinite(clip.duration)) return;
   duration.value = clip.duration;
   clip.playbackRate = Math.min(
     8,
@@ -102,7 +107,10 @@ function enable(on: boolean) {
   if (!item) return;
   emit("checkpoint");
   item.enabled = on;
-  if (on) item.source = source.value;
+  if (on) {
+    item.source = source.value;
+    item.anchors = colabOneDramaMotionAnchors(props.shot);
+  }
 }
 function remove() {
   emit("checkpoint");
@@ -215,6 +223,7 @@ async function load(file?: File) {
           preload="auto"
           aria-label="本镜白模预演"
           @loadedmetadata="ready"
+          @play="inspecting = false"
           @timeupdate="
             position =
               duration && video
@@ -226,6 +235,15 @@ async function load(file?: File) {
         <div class="co-stack">
           <strong>{{ motion.label }}</strong>
           <span>{{ position.toFixed(2) }} / {{ shot.seconds }} 秒</span>
+          <button
+            v-if="possible && duration"
+            type="button"
+            class="co-btn co-small"
+            :aria-expanded="inspecting"
+            @click="inspecting = !inspecting"
+          >
+            {{ inspecting ? "收起逐帧检查" : "逐帧检查手部" }}
+          </button>
           <label v-if="!motion.generated" class="co-row co-gap">
             <input
               type="checkbox"
@@ -251,6 +269,16 @@ async function load(file?: File) {
           </p>
         </div>
       </div>
+      <ColabOneDramaMotionInspector
+        v-if="motion && inspecting && possible && duration && video"
+        :key="[motion.key, shot.seconds, plan.format].join('/')"
+        :video="video"
+        :seconds="shot.seconds"
+        :format="plan.format"
+        :range="range"
+        :anchor="shot.firstFrame ? photos[shot.firstFrame] : undefined"
+        :ending="shot.lastFrame ? photos[shot.lastFrame] : undefined"
+      />
       <ColabOneDramaStage
         v-if="(native || shot.stage) && (!motion || motion.generated)"
         :native="!!native"

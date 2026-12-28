@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { colabOneDramaEvidence } from "./colabOneDramaEvidence";
 import {
+  colabOneDirectorObservation,
   colabOneRunDramaDirector,
   type ColabOneDirectorRun,
 } from "./colabOneDramaDirectorRun";
@@ -29,7 +30,12 @@ it("reviews the incoming edit and only refreshes affected joins after one approv
   });
   project.shots = [
     { ...interior(), scene: "车外" },
-    { ...interior(), continuity: "门已关好", firstFrame: "private-key" },
+    {
+      ...interior(),
+      desc: "她给他披上外套",
+      continuity: "门已关好",
+      firstFrame: "private-key",
+    },
     { ...colabOneDramaShot("cutaway"), scene: "钟楼" },
     interior(),
     { ...interior(), locked: true },
@@ -71,6 +77,12 @@ it("reviews the incoming edit and only refreshes affected joins after one approv
       expect(images).toHaveLength(data.times.length);
       expect(JSON.stringify(data)).not.toMatch(/private-key|data:image|\.mp4/);
       const number = data.shot.number;
+      if (number === 2) {
+        expect(data.shot).toMatchObject({ handContact: true });
+        expect(data.shot).not.toHaveProperty("plannedActionSeconds");
+        expect(data.times).toHaveLength(9);
+        expect(data.times[4]).toBeCloseTo(2.485, 3);
+      } else expect(data.shot).not.toHaveProperty("handContact");
       seen.push([number, data.previousShot?.number]);
       if (number === 4)
         expect(data.previousShot).toMatchObject({
@@ -134,6 +146,7 @@ function fixture(
     width?: number;
     height?: number;
     large?: boolean;
+    detailTooLarge?: boolean;
     staleTail?: boolean;
   } = {},
 ) {
@@ -220,6 +233,8 @@ function fixture(
       const encode = node.toDataURL;
       node.toDataURL = (type, quality) => {
         sizes.push([node.width, node.height]);
+        if (options.detailTooLarge && Math.max(node.width, node.height) === 832)
+          return "data:image/jpeg;base64," + "A".repeat(240_000);
         return encode(type, quality);
       };
       canvases.push(node);
@@ -230,6 +245,73 @@ function fixture(
 }
 
 describe("local shot evidence", () => {
+  it("identifies contact to review without interpreting dialogue or head movement as hand beats", () => {
+    const p = colabOneDramaProject();
+    const s = colabOneDramaShot();
+    p.shots.push(s);
+    const observation = (criteria = "") =>
+      colabOneDirectorObservation(p, 0, criteria, "", [0.03, 1, 4]).shot;
+    for (const desc of [
+      "递给他礼盒",
+      "握住她的手",
+      "扶她坐下",
+      "抓住他的衣角",
+      "两人抬起木箱",
+      "把外套披在她肩上",
+    ]) {
+      s.desc = desc;
+      expect(observation().handContact, desc).toBe(true);
+    }
+    for (const desc of [
+      "抬起头",
+      "抓紧时间",
+      "没有握住她的手",
+      "他说“把外套披上”。",
+      "她抬起眼看他",
+    ]) {
+      s.desc = desc;
+      expect(observation().handContact, desc).toBeUndefined();
+    }
+    expect(observation("检查两人的握手").handContact).toBe(true);
+    s.kind = "cutaway";
+    expect(observation("递出礼盒").handContact).toBeUndefined();
+  });
+  it("keeps the opening comparison and takes an extra sample inside a known grip interval", async () => {
+    const env = fixture({ width: 480, height: 832 });
+    const { times, images } = await colabOneDramaEvidence(
+      "/cut.mp4",
+      4,
+      10,
+      true,
+      controller.signal,
+      [50, 70],
+      4,
+      true,
+    );
+    expect(times).toEqual([0.03, 0.25, 0.8, 4.54, 5.36, 6, 6.46, 7.6, 9.94]);
+    expect(images).toHaveLength(9);
+    expect(env.drawn).toEqual([4 - 0.5 / 24, ...times.map((t) => 4 + t)]);
+    expect(env.sizes[5]).toEqual([480, 832]);
+    expect(images.join("").length).toBeLessThanOrEqual(1_600_000);
+  });
+  it("retains nine ordered samples and falls back to the original image budget for noisy hand details", async () => {
+    const env = fixture({ detailTooLarge: true });
+    const { times, images } = await colabOneDramaEvidence(
+      "/cut.mp4",
+      5,
+      5,
+      false,
+      controller.signal,
+      undefined,
+      5,
+      true,
+    );
+    expect(times).toHaveLength(9);
+    expect(times.every((t, i) => !i || t > times[i - 1])).toBe(true);
+    expect(env.sizes).toContainEqual([832, 468]);
+    expect(env.sizes).toContainEqual([576, 324]);
+    expect(images.join("").length).toBeLessThanOrEqual(1_600_000);
+  });
   it("pairs the last frame of the preceding take with the opening and samples early dialogue resets", async () => {
     const env = fixture({ width: 1080, height: 1920 });
     const { times, images, previousSide } = await colabOneDramaEvidence(

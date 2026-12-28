@@ -16,7 +16,24 @@ export type ColabOneDramaMotion = {
   enabled: boolean;
   generated?: boolean;
   source: string;
+  anchors?: string;
 };
+
+// Approval binds a guide to the actual opening/closing plates. Replacing a
+// plate may change who is holding an object without changing the script.
+export function colabOneDramaMotionAnchors(s: {
+  firstFrame?: unknown;
+  lastFrame?: unknown;
+  continueFrom?: unknown;
+}) {
+  return s.firstFrame || s.lastFrame || s.continueFrom
+    ? JSON.stringify([
+        s.firstFrame || "",
+        s.lastFrame || "",
+        s.continueFrom || "",
+      ])
+    : undefined;
+}
 
 export function colabOneDramaMotionSource(
   s: ColabOneDramaShot,
@@ -59,15 +76,17 @@ export function colabOneDramaActorSlots(
       );
 }
 
-export function colabOneDramaStageKey(
+// A change to the rig changes the actual motion pixels even if the script
+// stays the same. Keep old clips for comparison but never approve them as a
+// render of the new hands. Sets without performers have no rig to invalidate.
+function stageKey(
   s: ColabOneDramaShot,
   p: ColabOneDramaPlan,
-  legacy = false,
+  version: "current" | "palette" | "mono",
 ) {
   const v = s.stage?.layout;
-  // Preserve previously approved monochrome clips. New renders must become
-  // stale if editing the cast changes the colour assigned to an actor.
-  const slots = legacy ? [] : [colabOneDramaActorSlots(s, p)];
+  const slots = version === "mono" ? [] : [colabOneDramaActorSlots(s, p)];
+  const rig = version === "current" && v?.count ? ["hands-v1"] : [];
   if (v?.script !== undefined)
     return JSON.stringify([
       colabOneDramaMotionSource(s, p),
@@ -78,6 +97,7 @@ export function colabOneDramaStageKey(
       v.start,
       v.end,
       v.script,
+      ...rig,
       ...slots,
     ]);
   return JSON.stringify([
@@ -100,9 +120,18 @@ export function colabOneDramaStageKey(
       v.start,
       v.end,
     ],
+    ...rig,
     ...slots,
   ]);
 }
+
+export function colabOneDramaStageKey(
+  s: ColabOneDramaShot,
+  p: ColabOneDramaPlan,
+) {
+  return stageKey(s, p, "current");
+}
+
 export function colabOneDramaStageReady(
   s: ColabOneDramaShot,
   p: ColabOneDramaPlan,
@@ -112,7 +141,7 @@ export function colabOneDramaStageReady(
     !!s.stage &&
     s.stage.source === colabOneDramaMotionSource(s, p) &&
     (s.motion.source === colabOneDramaStageKey(s, p) ||
-      s.motion.source === colabOneDramaStageKey(s, p, true))
+      (!s.stage.layout.count && s.motion.source === stageKey(s, p, "mono")))
   );
 }
 // Navigate in shot order and wrap once. Stale scripts must be regenerated,
@@ -130,8 +159,8 @@ export function colabOneNextDramaRehearsal(
     if (
       !s.locked &&
       s.stage?.use &&
-      !s.motion?.enabled &&
-      colabOneDramaStageReady(s, plan)
+      colabOneDramaStageReady(s, plan) &&
+      colabOneDramaMotionIssue(s, plan)
     )
       return next;
   }
@@ -141,18 +170,32 @@ export function colabOneDramaMotionIssue(
   s: ColabOneDramaShot,
   p: ColabOneDramaPlan,
 ) {
+  const anchors =
+    s.motion?.anchors === colabOneDramaMotionAnchors(s)
+      ? ""
+      : "首尾帧或接拍设置已更换，请核对手势和持物位置后重新确认白模。";
   if (s.stage?.use || (s.motion?.generated && s.motion.enabled)) {
-    if (!s.stage?.use || !colabOneDramaStageReady(s, p))
+    if (!s.stage?.use || !colabOneDramaStageReady(s, p)) {
+      if (
+        s.stage?.use &&
+        s.stage.layout.count &&
+        s.motion?.generated &&
+        s.stage.source === colabOneDramaMotionSource(s, p) &&
+        (s.motion.source === stageKey(s, p, "palette") ||
+          s.motion.source === stageKey(s, p, "mono"))
+      )
+        return "旧版白模未分指，请按调度重新生成并检查手部，或跳过本镜预演。";
       return "分镜或调度已变更，请重新生成白模或跳过本镜预演。";
+    }
     if (!s.motion?.enabled) return "请先预览并确认本镜白模，或选择跳过。";
-    return "";
+    return anchors;
   }
   if (!s.motion?.enabled) return "";
   if (s.kind === "card" || s.seconds < 2 || s.seconds > 14)
     return "运动参考仅用于 2 至 14 秒的非字幕镜头。";
   if (s.motion.source !== colabOneDramaMotionSource(s, p))
     return "镜头已变更，请重新确认白模或关闭运动参考。";
-  return "";
+  return anchors;
 }
 
 export function colabOneDramaMotionData(url: unknown): url is string {
@@ -211,6 +254,19 @@ export function colabOneDramaBeatRange(
 export function colabOneDramaMotionFrames(seconds: number) {
   const frames = seconds * 24;
   return frames + ((5 - (frames % 17) + 17) % 17);
+}
+
+// The inspection slider and the uploaded motion sheets must seek to the
+// same source times, including the held last frame on H3's sampling grid.
+export function colabOneDramaReferenceTime(
+  duration: number,
+  count: number,
+  index: number,
+) {
+  return (
+    (Math.max(0, duration - 1 / 24) * Math.min(count - 1, Math.max(0, index))) /
+    Math.max(1, count - 1)
+  );
 }
 
 export function colabOneDramaBeatTimes(

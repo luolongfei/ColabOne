@@ -64,6 +64,12 @@ func TestColabOneShortDramaReviewVision(t *testing.T) {
 						t.Errorf("missing constraint %q", part)
 					}
 				}
+				for _, part := range []string{"shot.handContact", "手与手", "穿模", "反腕", "多指", "手指黏连",
+					"接方托稳", "接触点被挡", "去向不明时给 uncertain", "三个不同样本", "不得给 pass"} {
+					if !strings.Contains(instruction, part) {
+						t.Errorf("missing hand review instruction %q", part)
+					}
+				}
 				var parts []struct {
 					Type, Text string
 					Image      map[string]string `json:"image_url"`
@@ -223,5 +229,61 @@ func TestColabOneShortDramaReviewVerdicts(t *testing.T) {
 	r["reason"], r["fix"] = "第二、三帧开口者是另一名演员。", "让指定演员开口。"
 	if v, err := colabOneDramaReviewDecision(r, 3, secret); err != nil || v["verdict"] != "retake" {
 		t.Fatal("rejected visible speaker evidence")
+	}
+}
+
+func TestColabOneShortDramaHandReviewRequiresOrderedVisibleEvidence(t *testing.T) {
+	const input = `{"shot":{"handContact":true,"description":"她扶住他的手腕。"},"times":[0.1,1,2,3,4]}`
+	const reason = "手部未被遮挡。她从右侧伸手，掌心托住他的腕部，两人保持接触。"
+	review := func(why string, evidence string) map[string]any {
+		t.Helper()
+		result := map[string]any{
+			"verdict": "pass", "frame": float64(3), "issues": []any{}, "fix": "", "reason": why,
+		}
+		if evidence != "" {
+			var hands any
+			if err := json.Unmarshal([]byte(evidence), &hands); err != nil {
+				t.Fatal(err)
+			}
+			result["hands"] = hands
+		}
+		report, err := colabOneDramaReviewShotDecision(input, result, 5, "")
+		if err != nil || len(report) != 5 || report["fix"] != "" || !reflect.DeepEqual(report["issues"], []string{}) {
+			t.Fatalf("unexpected hand review result: %v, %v", report, err)
+		}
+		return report
+	}
+	const valid = `{"visible":true,"frames":[1,3,5]}`
+	if r := review(reason, valid); r["verdict"] != "pass" || !strings.Contains(r["reason"].(string), "1、3、5（本镜 0.1、2、4 秒）") {
+		t.Fatal("well-supported hand contact must stay visible in the report")
+	}
+	for _, bad := range []string{"", "null", `{"visible":false,"frames":[1,3,5]}`,
+		`{"visible":true,"frames":[]}`, `{"visible":true,"frames":[1,3]}`,
+		`{"visible":true,"frames":[1,3,3]}`, `{"visible":true,"frames":[3,1,4]}`,
+		`{"visible":true,"frames":[0,3,4]}`, `{"visible":true,"frames":[1,3,6]}`,
+		`{"visible":true,"frames":[1,2.1,5]}`, `{"visible":true,"frames":[1,"3",5]}`} {
+		if r := review(reason, bad); r["verdict"] != "uncertain" || !strings.Contains(r["reason"].(string), "逐帧核对") {
+			t.Fatalf("accepted unsupported hand evidence: %q", bad)
+		}
+	}
+	for _, gap := range []string{"手指被袖口挡住。", "交接处被遮挡，只能看到结果。", "未拍到双手接触的画面。"} {
+		if r := review(gap, valid); r["verdict"] != "uncertain" || r["reason"] != gap {
+			t.Fatalf("ignored visible evidence gap: %v", r)
+		}
+	}
+}
+
+func TestColabOneShortDramaHandReviewKeepsSpecificDefectsAndExistingCategories(t *testing.T) {
+	for issue, reason := range map[string]string{
+		"道具穿帮": "她抬起礼盒时左手穿过盒盖，盒子随后在未被挡住的掌心消失。",
+		"人物走样": "抓握时右手反腕，两个手指黏连，随后多出一指。",
+		"走位不对": "披衣时双手穿过对方的肩膀。",
+	} {
+		result := map[string]any{"verdict": "retake", "frame": float64(2), "issues": []any{issue},
+			"fix": "按原动作保持手腕方向和接触点。", "reason": reason}
+		r, err := colabOneDramaReviewShotDecision(`{"shot":{"handContact":true}}`, result, 3, "")
+		if err != nil || r["verdict"] != "retake" || !reflect.DeepEqual(r["issues"], []string{issue}) {
+			t.Fatalf("lost observed defect %q: %v, %v", issue, r, err)
+		}
 	}
 }

@@ -19,6 +19,9 @@ import (
 //go:embed contacts.py
 var contacts string
 
+//go:embed inspection.py
+var inspection string
+
 //go:embed studio.py
 var studio string
 
@@ -32,7 +35,7 @@ var timeline string
 var choreography string
 
 func (p ColabOnePrevisPlan) renderer() string {
-	base := contacts + "\n" + studio + "\n"
+	base := contacts + "\n" + inspection + "\n" + studio + "\n"
 	if p.Script != "" {
 		return base + timeline + "\n" + choreography
 	}
@@ -104,6 +107,38 @@ func (p ColabOnePrevisPlan) Valid() bool {
 		slices.Contains([]string{"box", "envelope", "cup", "phone", "parcel"}, p.Prop)
 }
 
+func (p ColabOnePrevisPlan) contactError(data []byte) error {
+	var issue struct {
+		Frame, Actor, Side int
+		Part, Other        string
+		Miss               bool
+	}
+	if json.Unmarshal(data, &issue) != nil || issue.Frame < 1 || issue.Frame > p.Seconds*24 ||
+		issue.Actor < 1 || issue.Actor > p.Count || (issue.Side != -1 && issue.Side != 1) {
+		return errors.New("白模手部检查未完成，请检查手势和道具后重新预演")
+	}
+	side := "右手"
+	if issue.Side == 1 {
+		side = "左手"
+	}
+	part := map[string]string{
+		"Wrist": "腕部", "Palm": "掌心", "Knuckles": "掌指关节", "Thumb": "拇指", "Index": "食指",
+		"Middle": "中指", "Ring": "无名指", "Little": "小指",
+	}[strings.SplitN(issue.Part, " ", 2)[0]]
+	other := issue.Other
+	if other == "" || len(other) > 48 || strings.IndexFunc(other, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(" ._-", r))
+	}) != -1 {
+		other = "邻近物体"
+	}
+	if issue.Miss {
+		return fmt.Errorf("白模接触落空，第 %d 帧（%.2f 秒）角色 %d 的%s没有碰到 %s，请调整手部与目标的距离",
+			issue.Frame, float64(issue.Frame-1)/24, issue.Actor, side, other)
+	}
+	return fmt.Errorf("白模手部穿模，第 %d 帧（%.2f 秒）角色 %d 的%s%s与 %s 相交，请调整动作或道具后重新预演",
+		issue.Frame, float64(issue.Frame-1)/24, issue.Actor, side, part, other)
+}
+
 func executable() string {
 	if path := os.Getenv("COLABONE_BLENDER_PATH"); path != "" {
 		if filepath.IsAbs(path) {
@@ -171,6 +206,9 @@ func Render(ctx context.Context, dir string, p ColabOnePrevisPlan) ([]byte, erro
 		return nil, errors.New("白模渲染已停止或超时，已保留原镜头")
 	}
 	if err != nil {
+		if report, e := os.ReadFile(filepath.Join(dir, "contact.json")); e == nil && len(report) <= 512 {
+			return nil, p.contactError(report)
+		}
 		if p.Script != "" {
 			if reason, e := os.ReadFile(filepath.Join(dir, "invalid.txt")); e == nil && len(reason) < 256 {
 				return nil, fmt.Errorf("白模脚本校验失败，行号 %s", reason)

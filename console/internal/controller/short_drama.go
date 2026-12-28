@@ -198,7 +198,7 @@ func (c *ColabOneController) handleShortDramaCreate(ctx context.Context, payload
 		return nil, errors.New("创作服务未返回有效的结构化内容，请重试")
 	}
 	if mode == "review" {
-		return colabOneDramaReviewDecision(result, len(frames), profile.APIKey)
+		return colabOneDramaReviewShotDecision(input, result, len(frames), profile.APIKey)
 	}
 	if mode == "direction" {
 		// A rewrite must never return replacement script or shot fields. The

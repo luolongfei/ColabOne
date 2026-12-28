@@ -53,7 +53,7 @@ _math = {
 }
 _ops = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
         ast.Div: operator.truediv}
-_commands = {"actor", "camera", "box", "ball", "rod"}
+_commands = {"actor", "camera", "box", "ball", "rod", "touch"}
 _inputs = {"t", "duration", "start", "end", "pi"}
 
 
@@ -85,14 +85,17 @@ def _expr(node, env, depth=0):
 
 
 def _actor(i, root, yaw, *, right=None, left=None, right_foot=None, left_foot=None,
-           lean=0, nod=0, turn=0, twist=0, crouch=0, right_grip=1, left_grip=1):
+           lean=0, nod=0, turn=0, twist=0, crouch=0, right_grip=1, left_grip=1,
+           right_curl=None, left_curl=None):
     if type(i) is not int:
         raise ValueError
     return (i, _vec(root), _number(yaw), *(_vec(pt) if pt is not None else None
             for pt in (right, left, right_foot, left_foot)),
             _number(lean, -90, 90), _number(nod, -90, 90),
             _number(turn, -150, 150), _number(twist, -135, 135),
-            _number(crouch, 0, .55), _number(right_grip, 0, 1), _number(left_grip, 0, 1))
+            _number(crouch, 0, .55), _number(right_grip, 0, 1), _number(left_grip, 0, 1),
+            *(_number(value, 0, 1) if value is not None else None
+              for value in (right_curl, left_curl)))
 
 
 def _camera(eye, target, lens, roll=0):
@@ -109,7 +112,34 @@ def _rod(a, b, diameter, color):
     return _vec(a), _vec(b), _number(diameter, .001, 5), _vec(color, 0, 1)
 
 
-def colabone_timeline(plan):
+def _contact_target(call, count, env):
+    # Declarations use a fixed instant. Never accept a moving sample time,
+    # arbitrary target strings or references to a non-existent performer.
+    def hand(actor, side):
+        if type(actor) is not int or not 1 <= actor <= count or side not in ("left", "right"):
+            raise ValueError
+        return (actor, -1 if side == "right" else 1)
+
+    if call.keywords or len(call.args) not in (4, 5):
+        raise ValueError
+    if not all(isinstance(a, ast.Constant) for a in call.args[:-1]):
+        raise ValueError
+    actor, side, *target = (a.value for a in call.args[:-1])
+    source = hand(actor, side)
+    if len(target) == 2:
+        other = hand(*target)
+        if source == other:
+            raise ValueError
+    else:
+        other = target[0]
+        if not isinstance(other, str):
+            raise ValueError
+    fixed = {k: env[k] for k in ("duration", "start", "end")}
+    at = _number(_expr(call.args[-1], fixed), 0, fixed["duration"])
+    return min(1 + round(at * 24), fixed["duration"] * 24), source, other
+
+
+def colabone_timeline(plan, contacts=None):
     """Parse once. Validate all frames and work bounds before touching scene data."""
     source = plan["script"]
     if (not isinstance(source, str) or len(source.encode("utf-8")) > 16000
@@ -122,7 +152,7 @@ def colabone_timeline(plan):
     if sum(1 for _ in ast.walk(tree)) > 3200:
         raise ColabOneTimelineError(0, "表达式过多")
     count, seconds = plan["count"], plan["seconds"]
-    frames = []
+    frames, checks = [], []
     for f in range(seconds * 24):
         env = dict(t=f/24, duration=seconds, start=seconds*plan["start"]/100,
                    end=seconds*plan["end"]/100, pi=math.pi)
@@ -142,6 +172,12 @@ def colabone_timeline(plan):
                 if not isinstance(call.func, ast.Name) or call.func.id not in _commands:
                     raise ValueError
                 kind = call.func.id
+                if kind == "touch":
+                    if f == 0:
+                        if len(checks) >= 24:
+                            raise ColabOneTimelineError(stmt.lineno, "每镜最多指定 24 个接触点")
+                        checks.append((stmt.lineno, _contact_target(call, count, env)))
+                    continue
                 kwargs = {kw.arg: _expr(kw.value, env) for kw in call.keywords}
                 if None in kwargs or len(kwargs) != len(call.keywords):
                     raise ValueError
@@ -174,4 +210,10 @@ def colabone_timeline(plan):
         if len(actors) != count or view is None:
             raise ColabOneTimelineError(0, "请为每个角色及相机各编写一次调用")
         frames.append((actors, props, view))
+    for line, check in checks:
+        other = check[2]
+        if isinstance(other, str) and other not in frames[0][1]:
+            raise ColabOneTimelineError(line, "接触检查需要本镜已绘制的道具")
+    if contacts is not None:
+        contacts.extend(check for _, check in checks)
     return frames

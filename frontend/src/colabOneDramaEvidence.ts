@@ -1,7 +1,56 @@
 import {
   colabOneDramaBeatTimes,
+  colabOneDramaMotionBeat,
   type ColabOneDramaBeatRange,
 } from "./colabOneDramaMotion";
+import type { ColabOneDramaShot } from "./colabOneShortDrama";
+
+// This selects what to ask the vision reviewer to verify. It never infers
+// contact from a script, changes choreography or labels a sampled pose.
+export function colabOneDramaHandContact(
+  shot: ColabOneDramaShot,
+  criteria: string,
+) {
+  if (shot.kind === "card" || shot.kind === "cutaway" || shot.excludeCast)
+    return false;
+  const beat = colabOneDramaMotionBeat(shot)?.name;
+  if (beat && ["道具交接", "拔出道具", "放下道具", "接人保护"].includes(beat))
+    return true;
+  const text = [
+    shot.desc,
+    shot.setup?.blocking,
+    shot.setup?.propContinuity,
+    criteria,
+  ]
+    .join("。")
+    .replace(/“[^”]*”|「[^」]*」|"[^"]*"/g, "");
+  return text.split(/[，。！？；,;.!?]/).some((clause) => {
+    if (
+      /没有|并未|不要|不许|不得|不能|无需|假装|未能|\b(?:no|never|not)\b/i.test(
+        clause,
+      )
+    )
+      return false;
+    return (
+      /递[给出过上](?!眼神)|交到.{0,8}手|(?:礼盒|包|信|钥匙|花|钱|物件|道具)交给|接过(?!话)|道具交接|手部接触|手指扣住|掌心接触/.test(
+        clause,
+      ) ||
+      /[双左右伸]手.{0,7}(?:接住|护住|捧着|轻触|拿着)|轻触(?:枪身|手背|掌心)|收回袖[中里口]/.test(
+        clause,
+      ) ||
+      /握[手住紧着]|紧握|扶[住起着他她]|搀扶|抓[住起紧](?!时间|机会|时机|重点|破绽)|攥住|托[住起着]|[握抓托].{0,5}(?:手腕|手掌|衣袖|衣角|肩膀)/.test(
+        clause,
+      ) ||
+      /[抬举]起(?!头|眼|眸|下巴|脸|眉|脚|腿|视线|[左右双]?手[挥打示])|抬着|披[上到在给]|披(?:外套|披风|大衣)/.test(
+        clause,
+      ) ||
+      /\b(?:handoff|hands? over|shakes? hands|grasps?|grips?|drapes?|lifts? (?:the|a))\b/i.test(
+        clause,
+      )
+    );
+  });
+}
+
 // All shots in a review share the caller's AbortSignal. Keep the decoder
 // private to that review so seeking never interrupts the visible player.
 type Decoder = {
@@ -109,7 +158,11 @@ export function colabOneDramaDecoded(
   });
 }
 
-export function colabOneDramaSampleTimes(seconds: number, action: boolean) {
+export function colabOneDramaSampleTimes(
+  seconds: number,
+  action: boolean,
+  handContact = false,
+) {
   // Leave the cut itself out of both neighboring samples. Keep the 0.6 s
   // reaction checkpoint and also cover follow-through and the final pose.
   const first = Math.min(0.03, seconds / 10);
@@ -126,19 +179,23 @@ export function colabOneDramaSampleTimes(seconds: number, action: boolean) {
       0.9 + ((end - 0.9) * 2) / 3,
       end,
     ];
-  const count = Math.max(1, Math.min(action ? 9 : 5, Math.floor(seconds * 20)));
+  const count = Math.max(
+    1,
+    Math.min(action || handContact ? 9 : 5, Math.floor(seconds * 20)),
+  );
   return Array.from({ length: count }, (_, i) =>
     count === 1 ? seconds / 2 : first + ((end - first) * i) / (count - 1),
   );
 }
 
-function jpeg(canvas: HTMLCanvasElement, budget: number) {
+function jpeg(canvas: HTMLCanvasElement, budget: number, allowResize = false) {
   for (const quality of [0.9, 0.8, 0.68, 0.5]) {
     const uri = canvas.toDataURL("image/jpeg", quality);
     if (!uri.startsWith("data:image/jpeg;base64,"))
       throw new Error("浏览器无法生成审片图片。");
     if (uri.length <= budget) return uri;
   }
+  if (allowResize) return "";
   throw new Error("审片图片过大，请使用初剪版重试。");
 }
 
@@ -151,6 +208,7 @@ async function extract(
   signal: AbortSignal,
   range?: ColabOneDramaBeatRange,
   previousEnd?: number,
+  handContact = false,
 ) {
   if (signal.aborted) throw cancelled();
   const deadline = performance.now() + 30_000;
@@ -177,12 +235,22 @@ async function extract(
   const times = (
     range && seconds >= 0.95
       ? colabOneDramaBeatTimes(seconds, range)
-      : colabOneDramaSampleTimes(seconds, action)
+      : colabOneDramaSampleTimes(seconds, action, handContact)
   ).map((t) => Number(t.toFixed(3)));
+  if (handContact && range && seconds >= 0.95) {
+    // Trade the second follow-through for one central grip sample. A very
+    // short interval may not contain a third distinct frame on the 24 fps edit.
+    const mid = Number((((range[0] + range[1]) * seconds) / 200).toFixed(3));
+    if (mid - times[4] >= 1 / 24 && times[5] - mid >= 1 / 24) {
+      times.splice(7, 1);
+      times.splice(5, 0, mid);
+    }
+  }
   if (previousSide && times.length >= 5) {
     // A brief reset to the costume pose can be gone by the first quarter.
     // Keep the midpoint, contact, release and final pose samples intact.
-    if (!action && !range && times[1] > 0.25) times.splice(1, 0, 0.25);
+    if (!action && !range && times.length < 9 && times[1] > 0.25)
+      times.splice(1, 0, 0.25);
     times[1] = Math.min(times[1], 0.25);
     times[2] = Math.min(times[2], 0.8);
   }
@@ -191,7 +259,7 @@ async function extract(
   try {
     const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) throw new Error("无法创建审片画布。");
-    const draw = async (target: number, x = 0, y = 0) => {
+    const draw = async (target: number, x = 0, y = 0, dw = w, dh = h) => {
       if (Math.abs(video.currentTime - target) > 0.0001 || video.seeking)
         await colabOneDramaDecoded(video, signal, deadline, "seeked", () => {
           video.currentTime = target;
@@ -200,9 +268,21 @@ async function extract(
       if (Math.abs(video.currentTime - target) > (previousSide ? 0.01 : 0.1))
         throw new Error("视频预览无法精确定位，请改用本地视频副本。");
       ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(video, x, y, w, h);
+      ctx.drawImage(video, x, y, dw, dh);
     };
+    // Preserve the full 480P draft detail for small fingers when it fits.
+    // Never crop out the other hand or spend another image slot.
+    const detail = Math.min(1, 832 / Math.max(width, height));
     const read = async (t: number, budget: number) => {
+      if (handContact && detail > scale) {
+        canvas.width = Math.max(1, Math.round(width * detail));
+        canvas.height = Math.max(1, Math.round(height * detail));
+        await draw(start + t, 0, 0, canvas.width, canvas.height);
+        const image = jpeg(canvas, budget, true);
+        if (image) return image;
+        canvas.width = w;
+        canvas.height = h;
+      }
       await draw(start + t);
       return jpeg(canvas, budget);
     };
@@ -263,6 +343,7 @@ export async function colabOneDramaEvidence(
   signal: AbortSignal,
   range?: ColabOneDramaBeatRange,
   previousEnd?: number,
+  handContact = false,
 ): Promise<{
   images: string[];
   times: number[];
@@ -294,6 +375,7 @@ export async function colabOneDramaEvidence(
       signal,
       range,
       previousEnd,
+      handContact,
     ),
   );
   const tail = job.then(

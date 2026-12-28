@@ -8,7 +8,7 @@ def radians(rotation):
 
 def animate_actor(player, spec):
     (_, origin, yaw, right, left, rfoot, lfoot, lean, nod, turn, twist,
-     crouch, rgrip, lgrip) = spec
+     crouch, rgrip, lgrip, rcurl, lcurl) = spec
     origin = Vector(origin)
     key(player.base, "location", origin)
     key(player.base, "rotation_euler", radians((0, 0, yaw)))
@@ -25,7 +25,7 @@ def animate_actor(player, spec):
     key(player.body, "rotation_euler", torso)
     key(player.head, "location", hip + .615*up)
     key(player.head, "rotation_euler", radians((0, nod+.22*lean, twist+turn)))
-    for side, (thigh, shin, knee, shoe, arm, sleeve, elbow, palm, thumb, shadow) in player.limbs.items():
+    for side, (thigh, shin, knee, shoe, arm, sleeve, elbow, shadow) in player.limbs.items():
         foot, hand, grip = (rfoot, right, rgrip) if side == -1 else (lfoot, left, lgrip)
         sole = local(foot) if foot else Vector((side*.094, side*.106, 0))
         ankle = sole + Vector((0, 0, .082))
@@ -41,11 +41,13 @@ def animate_actor(player, spec):
         shoulder = hip + orient @ Vector((0, side*.194, .47))
         target = local(hand) if hand else shoulder + Vector((.08, side*.055, -.56+.29*crouch))
         grip = grip if hand else 0
-        player.hands.append(ColabOneHand(player, side, shoulder, target, grip))
+        curl = rcurl if side == -1 else lcurl
+        player.hands.append(ColabOneHand(player, side, shoulder, target, grip, curl))
 
 
 try:
-    timeline = colabone_timeline(plan)
+    checks = []
+    timeline = colabone_timeline(plan, checks)
 except ColabOneTimelineError as exc:
     (root / "invalid.txt").write_text(f"{exc.line} {exc.detail}", encoding="utf-8")
     raise
@@ -57,7 +59,7 @@ props = {}
 for frame, (cast, shapes, view) in enumerate(timeline, 1):
     for i, player in players.items():
         animate_actor(player, cast[i])
-    pose_arms(players.values())
+    obstacles = []
     for name, (kind, data) in shapes.items():
         color = data[3] if kind == "rod" else data[2]
         if name not in props:
@@ -75,6 +77,8 @@ for frame, (cast, shapes, view) in enumerate(timeline, 1):
             key(item, "location", center)
             key(item, "scale", size)
             key(item, "rotation_euler", radians(angles))
+        obstacles.append(colabone_obstacle(item, kind))
+    pose_arms(players.values(), obstacles)
     eye, target, lens, roll = view
     orient = (Vector(target)-Vector(eye)).to_track_quat("-Z", "Y").to_matrix()
     orient = orient @ Matrix.Rotation(math.radians(roll), 3, "Z")
@@ -82,4 +86,4 @@ for frame, (cast, shapes, view) in enumerate(timeline, 1):
     key(cam, "location", eye)
     key(cam, "rotation_quaternion", orient.to_quaternion())
     key(cam.data, "lens", lens)
-finish()
+finish(checks, props)

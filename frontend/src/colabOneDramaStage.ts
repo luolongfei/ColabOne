@@ -296,6 +296,20 @@ export function colabOneStageDefault(s: Shot, p: Plan): ColabOneDramaStage {
   };
 }
 
+// A same-scene cut can change the angle without resetting the ownership
+// of a prop. Send only the immediately preceding action, never photo data.
+function precedingAction(s: Shot, p: Plan) {
+  const prev = p.shots[p.shots.indexOf(s) - 1];
+  if (!prev || prev.kind === "card" || !s.scene.trim() || prev.scene.trim() !== s.scene.trim()) return;
+  return {
+    description: prev.desc.slice(0, 800),
+    blocking: prev.setup?.blocking,
+    propContinuity: prev.setup?.propContinuity,
+    endState: prev.continuity?.slice(0, 400),
+    movement: prev.stage?.use && colabOneDramaStageReady(prev, p) ? prev.stage.notes?.movement : undefined,
+  };
+}
+
 // Keep the writer's request text-only. Never pass the project, photo URLs or paths.
 export function colabOneStageInput(
   s: Shot,
@@ -306,6 +320,9 @@ export function colabOneStageInput(
     scene: s.scene,
     description: s.desc,
     continuity: s.continuity,
+    opening: s.continueFrom ? "previousFrame" : s.firstFrame ? "keyframe" : "free",
+    endKeyframe: !!s.lastFrame,
+    previousShot: precedingAction(s, p),
     camera: s.camera,
     framing: s.frame,
     format: p.format,
@@ -541,9 +558,9 @@ export async function colabOneStageShots(
       data = await render();
     } catch (e) {
       current();
-      // One correction only for a newly written script rejected by our interpreter.
+      // One correction for fresh scripts rejected during validation or posing.
       const diagnostic = String(e).match(
-        /白模脚本校验失败，行号 [0-9]+ [^\n]{1,80}/,
+        /(?:白模脚本校验失败，行号 [0-9]+ |白模(?:手部穿模|接触落空)，第 [0-9]+ 帧)[^\n]{1,120}/,
       )?.[0];
       if (
         !writing ||

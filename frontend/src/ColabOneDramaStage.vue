@@ -14,6 +14,8 @@ import {
 } from "./colabOneDramaStage";
 import {
   colabOneDramaMotionSource,
+  colabOneDramaMotionAnchors,
+  colabOneDramaMotionIssue,
   colabOneDramaStageReady,
   colabOneNextDramaRehearsal,
 } from "./colabOneDramaMotion";
@@ -43,7 +45,7 @@ const fresh = computed(
     stage.value?.source === colabOneDramaMotionSource(props.shot, props.plan),
 );
 const approved = computed(
-  () => rendered.value && stage.value?.use && props.shot.motion?.enabled,
+  () => rendered.value && stage.value?.use && !colabOneDramaMotionIssue(props.shot, props.plan),
 );
 const revision = ref("");
 const nextReview = computed(() =>
@@ -144,7 +146,10 @@ function use(on: boolean) {
   if (on && (!rendered.value || !props.loaded)) return;
   emit("checkpoint");
   stage.value!.use = on;
-  if (props.shot.motion?.generated) props.shot.motion.enabled = on;
+  if (props.shot.motion?.generated) {
+    props.shot.motion.enabled = on;
+    if (on) props.shot.motion.anchors = colabOneDramaMotionAnchors(props.shot);
+  }
 }
 </script>
 <template>

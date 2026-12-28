@@ -10,11 +10,25 @@ import {
   colabOneDramaBeatRange,
   colabOneDramaBeatTimes,
   colabOneDramaMotionFrames,
+  colabOneDramaReferenceTime,
   colabOneDramaMotionSource,
 } from "./colabOneDramaMotion";
 import { colabOneDramaFile, colabOneOpenDramaFile } from "./colabOneDramaFile";
 import { colabOneUploadAnimeEpisodeMedia } from "./colabOneAnimeMedia";
 import { colabOneDirectorObservation } from "./colabOneDramaDirectorRun";
+
+it("uses the same first, middle and last guide samples for inspection and upload", () => {
+  for (const seconds of [2, 4, 8, 14]) {
+    const count = colabOneDramaMotionFrames(seconds);
+    const at = (index: number) => colabOneDramaReferenceTime(seconds, count, index);
+    expect(at(0)).toBe(0);
+    expect(at(count - 1)).toBeCloseTo(seconds - 1 / 24, 8);
+    expect(at(-1)).toBe(0);
+    expect(at(count)).toBe(at(count - 1));
+    for (let i = 1; i < count; i++)
+      expect(at(i) - at(i - 1)).toBeCloseTo(at(1), 8);
+  }
+});
 
 const media: Record<string, string> = {
   box: "data:video/mp4;base64,YWJj",

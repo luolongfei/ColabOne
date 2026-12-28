@@ -1,6 +1,6 @@
 import { colabOneStageRead } from "./colabOneDramaStage";
 import { colabOneDramaLineDelivery } from "./colabOneDramaSpeech";
-import { colabOneDramaMotionData } from "./colabOneDramaMotion";
+import { colabOneDramaMotionAnchors, colabOneDramaMotionData } from "./colabOneDramaMotion";
 import {
   colabOneDramaMusic,
   colabOneDramaMusicPlan,
@@ -479,6 +479,14 @@ export async function colabOneOpenDramaFile(
         enabled: motion.enabled,
         ...(motion.generated === true && { generated: true }),
       };
+      // Remap approved anchors with the imported photos. Never turn a
+      // previously mismatched guide into an approved one during import.
+      const originalAnchors = colabOneDramaMotionAnchors({
+        firstFrame: s.firstFrame, lastFrame: s.lastFrame, continueFrom: s.continueFrom,
+      });
+      shot.motion.anchors = motion.anchors === originalAnchors
+        ? colabOneDramaMotionAnchors(shot)
+        : "changed";
     }
     if (s.stage !== undefined) {
       check(kind !== "card");

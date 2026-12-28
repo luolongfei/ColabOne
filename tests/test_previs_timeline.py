@@ -69,3 +69,39 @@ def test_script_needs_one_camera_and_all_actors():
         _run("actor(1,(0,0,0),0)")
     with pytest.raises(timeline.ColabOneTimelineError):
         _run("camera((0,-3,1),(0,0,1),48)")
+
+def test_curl_and_wrist_pose_are_independent_and_legacy_scripts_stay_automatic():
+    assert _run(scene)[0][0][1][-2:] == (None, None)
+    source = scene.replace("nod=12*fall", "right_grip=1, left_grip=0, right_curl=reach, left_curl=1")
+    frames = _run(source)
+    assert frames[0][0][1][-4:] == (1, 0, 0, 1)
+    assert frames[-1][0][1][-4:] == (1, 0, 1, 1)
+
+
+@pytest.mark.parametrize("invalid", ["right_curl=-.01", "left_curl=1.01", "right_curl=(1,0,0)"])
+def test_rejects_invalid_finger_controls(invalid):
+    with pytest.raises(timeline.ColabOneTimelineError):
+        _run(scene.replace("nod=12*fall", invalid))
+
+
+def test_contact_checks_are_fixed_samples_and_do_not_change_animation():
+    plan = {"script": scene, "count": 1, "seconds": 4, "start": 40, "end": 60}
+    original = timeline.colabone_timeline(plan)
+    plan["script"] += 'touch(1,"right","sphere",start)\ntouch(1,"left",1,"right",duration)\n'
+    checks = []
+    assert timeline.colabone_timeline(plan, checks) == original
+    assert checks == [(39, (1, -1), "sphere"), (96, (1, 1), (1, -1))]
+
+
+@pytest.mark.parametrize("command", [
+    'touch(1,"right","missing",1)',
+    'touch(1,"wrong","sphere",1)',
+    'touch(2,"right","sphere",1)',
+    'touch(1,"left",1,"left",1)',
+    'touch(1,"left","sphere",t)',
+    'touch(1,"left","sphere",duration+1)',
+    'touch(1,"left","sphere",0)\n' * 25,
+])
+def test_invalid_contact_checks_are_rejected_before_render(command):
+    with pytest.raises(timeline.ColabOneTimelineError):
+        _run(scene + command)

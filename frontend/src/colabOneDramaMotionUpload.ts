@@ -2,7 +2,12 @@ import { colabOneDramaDecoded } from "./colabOneDramaEvidence";
 import {
   colabOneDramaMotionData,
   colabOneDramaMotionFrames,
+  colabOneDramaReferenceTime,
 } from "./colabOneDramaMotion";
+
+export function colabOneDramaMotionSize(format: unknown) {
+  return format === "9:16" ? { w: 320, h: 576 } : { w: 576, h: 320 };
+}
 
 export async function colabOneDramaOpenMotion(
   source: unknown,
@@ -34,7 +39,8 @@ export async function colabOneDramaOpenMotion(
       !Number.isFinite(ratio)
     )
       throw new Error("请使用 0.5 至 15 秒的白模视频。");
-    const target = format === "9:16" ? 320 / 576 : 576 / 320;
+    const { w, h } = colabOneDramaMotionSize(format);
+    const target = w / h;
     if (format && Math.abs(ratio / target - 1) > 0.08)
       throw new Error("白模画幅与镜头不符，请选择 " + format + " 的预演。");
     return video;
@@ -68,9 +74,7 @@ export async function colabOneDramaMotionSheets(
     throw new Error("请重新选择 2 至 14 秒镜头的运动参考。");
   const video = await colabOneDramaOpenMotion(source, format, signal);
   const canvas = document.createElement("canvas");
-  const portrait = format === "9:16";
-  const w = portrait ? 320 : 576;
-  const h = portrait ? 576 : 320;
+  const { w, h } = colabOneDramaMotionSize(format);
   canvas.width = w * 6;
   canvas.height = h * 6;
   const check = () => {
@@ -88,7 +92,7 @@ export async function colabOneDramaMotionSheets(
     // Resample the full take, including the last pose, onto H3's 17k+5 grid.
     for (let i = 0; i < count; i++) {
       check();
-      const target = ((duration - 1 / 24) * i) / (count - 1);
+      const target = colabOneDramaReferenceTime(duration, count, i);
       if (i)
         await colabOneDramaDecoded(
           video,

@@ -239,6 +239,14 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
             definitions.append("<Video 1> is a silent blocking rehearsal for [Shot 1].")
             instruction = ("<Video 1>: follow only staging, movement timing, contact order and camera path. "
                            "Replace the mannequins and scenery with the described people and setting.")
+            if shot.kind != "cutaway":
+                instruction += (
+                    " Never copy simplified mannequin hands. Reconstruct visible hands with a natural wrist "
+                    "aligned to the forearm, one thumb and four distinct fingers, allowing natural occlusion. "
+                    "Keep fingers separate, bending around the contact surface without passing through another "
+                    "hand, skin, fabric or a prop. Keep each held object continuous through occlusion. "
+                    "For a handoff, establish the receiving grip before release."
+                )
             if subjects:
                 instruction += " Keep identities and costumes from the pictures."
             retention.append(instruction)

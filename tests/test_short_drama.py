@@ -590,10 +590,41 @@ def test_motion_uses_video_slot_alongside_all_pictures_and_audio():
     assert graph["16"]["inputs"]["positive"] == ["21", 0]
     assert graph["16"]["inputs"]["audio"] == ["15", 0]
     assert "<Video 1>" in params["prompt"] and "<Picture 9>" in params["prompt"]
+    for phrase in ("contact order and camera path", "Never copy simplified mannequin hands",
+                   "one thumb and four distinct fingers", "without passing through another hand",
+                   "held object continuous through occlusion", "receiving grip before release"):
+        assert phrase in params["prompt"]
     only, _ = colabone_short_drama_request(request([scene(motion_sheets=["input_id:" + "e"*32]*4)]))
     assert _variant(only.shots[0]) == "ref2va"
     with pytest.raises(ValueError, match="独立运动参考"):
         type(spec).model_validate({**spec.model_dump(), "quality": "final", "delivery": "h3_1080", "h3_confirmed": True})
+
+
+def test_hand_direction_is_bound_to_rehearsed_performances_and_their_cache(tmp_path):
+    from server.short_drama import _approved_draft, _cached_clip, _prompt, _take_key
+
+    sheets = ["input_id:" + c * 32 for c in "abcd"]
+    spec, _ = colabone_short_drama_request(request([scene(motion_sheets=sheets)]))
+    shot = spec.shots[0]
+    models = colabone_h3_models(81920)
+    prompt = _prompt(spec, shot)
+    assert "Never copy simplified mannequin hands" in prompt
+    for updates in ({"kind": "cutaway"}, {"motion_sheets": []}):
+        other = _prompt(spec, shot.model_copy(update=updates))
+        assert "mannequin hands" not in other and "receiving grip" not in other
+    # A previous rehearsal with the same media but no hand instructions
+    # must not count as a reviewed draft for the new performance.
+    key = _take_key(spec, shot, models, sheets, "draft")
+    assert key[5] == prompt
+    old = list(key)
+    start = prompt.index(" Never copy simplified")
+    old[5] = prompt[:start] + prompt[prompt.index("\n", start):]
+    previous = _cached_clip(tmp_path, old)
+    previous.write_bytes(b"old")
+    assert _approved_draft(tmp_path, spec, shot, models, sheets, 81920) is None
+    current = _cached_clip(tmp_path, key)
+    current.write_bytes(b"new")
+    assert _approved_draft(tmp_path, spec, shot, models, sheets, 81920) == current
 
 
 @pytest.mark.parametrize("seconds,ref,count", [

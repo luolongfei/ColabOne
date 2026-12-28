@@ -69,6 +69,7 @@ def mesh(name, size, mat, pos=(0, 0, 0), parent=None, box=False):
         bpy.ops.mesh.primitive_uv_sphere_add(segments=20, ring_count=12, radius=.5)
     obj = bpy.context.object
     obj.name = name
+    obj["size"] = size
     obj.parent = parent
     obj.location = pos
     for vertex in obj.data.vertices:
@@ -127,6 +128,8 @@ class Mannequin:
         self.d = d
         slot = slots[i-1]
         self.hands = []
+        self.gloves = {}
+        self.anatomy = []
         rgb = colabone_actor_rgb(slot)
         mat = material("Actor %02d suit" % slot, rgb)
         skin = material("Actor %02d face and hands" % slot, tuple(.16+.84*c for c in rgb))
@@ -134,7 +137,10 @@ class Mannequin:
         self.base = group("Actor %02d" % i)
         self.base.scale = (self.size,)*3
         def part(name, size, pos=(0, 0, 0), m=mat, parent=self.base):
-            return mesh(name, size, m, pos, parent)
+            obj = mesh(name, size, m, pos, parent)
+            if name not in ("Upper arm", "Forearm", "Elbow", "Footprint"):
+                self.anatomy.append((obj, size))
+            return obj
         self.hip = part("Pelvis", (.26, .35, .25))
         self.body = group("Torso")
         self.body.parent = self.base
@@ -157,106 +163,266 @@ class Mannequin:
                 part("Thigh", (.165, .16, 1)), part("Shin", (.119, .123, 1)),
                 part("Knee", (.123, .123, .13)), part("Shoe", (.268, .113, .112), m=mat),
                 part("Upper arm", (.14, .137, 1)), part("Forearm", (.106, .113, 1)),
-                part("Elbow", (.11, .11, .11)), part("Palm", (.162, .083, .045), m=skin),
-                part("Thumb", (.076, .028, .028), m=skin),
+                part("Elbow", (.11, .11, .11)),
                 part("Footprint", (.318, .145, .009), m=shadow),
             )
 
-# The local palm origin is its centre, not its wrist. Resolve all hands
-# in a shared world space before bending either arm to its final target.
-class ColabOneHand(ColabOneContact):
-    def __init__(self, player, side, shoulder, target, grip):
-        self.player, self.side, self.shoulder = player, side, shoulder
-        self.axes_base = player.base.rotation_euler.to_matrix()
-        self.tilt = player.d*1.23*(1-grip)
-        self.grip = grip
-        rotation = self.axes_base @ Matrix.Rotation(self.tilt, 3, "Y")
-        center = player.base.location + self.axes_base @ (target*player.size)
-        super().__init__(center, rotation.col, tuple(v*player.size for v in (.081, .0415, .0225)))
+            self.gloves[side] = {}
+            hand_id = "%d:%d" % (i, side)
+            for limb in self.limbs[side][4:7]:
+                limb["hand"] = hand_id
+            for name, _, _ in colabone_hand_parts(side, 0):
+                item = mesh(name, (1, 1, 1), skin, parent=self.base)
+                item["hand"] = hand_id
+                if " " in name:
+                    item["finger"] = name.split()[0]
+                    # Round the knuckle ends but keep the shaft full enough
+                    # that a flexed finger reads as one continuous silhouette.
+                    for vertex in item.data.vertices:
+                        z = vertex.co.z
+                        vertex.co.z = z*.4 + math.copysign(.3, z)
+                item.rotation_mode = "QUATERNION"
+                self.gloves[side][name] = item
 
-    def move(self, direction, distance):
-        self.point = tuple(x + distance*d for x,d in zip(self.point, direction))
+
+def colabone_hand_parts(side, curl):
+    """The render and the contact solver consume the same solids."""
+    identity = Matrix.Identity(3)
+    yield "Wrist", Vector((-.067, 0, 0)), (identity, (.057, .064, .042))
+    yield "Palm", Vector((-.028, 0, 0)), (identity, (.102, .085, .042))
+    yield "Knuckles", Vector((.003, 0, 0)), (identity, (.048, .086, .031))
+    for name, joints, radius in colabone_fingers(side, curl):
+        for j, (p, q) in enumerate(zip(joints, joints[1:])):
+            p, q = Vector(p), Vector(q)
+            axis = q - p
+            width = radius * (2.22 - j*.18)
+            size = (width, width, axis.length + radius*1.56)
+            rotation = axis.to_track_quat("Z", "Y").to_matrix()
+            yield f"{name} {j+1}", (p+q)*.5, (rotation, size)
+
+
+def colabone_rotation(obj):
+    if obj.rotation_mode == "QUATERNION":
+        return obj.rotation_quaternion.to_matrix()
+    return obj.rotation_euler.to_matrix()
+
+
+def colabone_obstacle(item, kind, parent=None):
+    pos = item.location.copy()
+    if item.parent and parent is not None:
+        pos += parent
+    size = [x*y for x, y in zip(item.get("size", (1, 1, 1)), item.scale)]
+    shape = colabone_solid(kind, pos, colabone_rotation(item).col, size)
+    shape.rod = kind == "rod"
+    return shape
+
+
+def colabone_anatomy(player):
+    # Read the just-keyed local transforms. matrix_world is not guaranteed
+    # current until Blender evaluates the whole dependency graph.
+    base = colabone_rotation(player.base)
+    for item, size in player.anatomy:
+        pos, axes = item.location.copy(), colabone_rotation(item)
+        if item.parent != player.base:
+            parent = colabone_rotation(item.parent)
+            pos = item.parent.location + parent @ pos
+            axes = parent @ axes
+        world = player.base.location + base @ (pos*player.size)
+        yield colabone_solid("ball", world, (base @ axes).col,
+                             tuple(x*y*player.size for x, y in zip(size, item.scale)))
+
+
+def colabone_basis(forward, normal):
+    across = normal.cross(forward)
+    if across.length < .0001:
+        across = forward.orthogonal()
+    across.normalize()
+    return Matrix((forward, across, forward.cross(across))).transposed()
+
+
+class ColabOneHand:
+    """Orient a hand from the forearm, then move all five fingers as one unit."""
+    def __init__(self, player, side, shoulder, target, grip, curl=None):
+        self.player, self.side, self.shoulder = player, side, shoulder
+        self.sign = side*player.d
+        self.base = colabone_rotation(player.base)
+        self.pole = colabone_rotation(player.body) @ Vector((-player.d*.5, side*.42, -1))
+        self.point = player.base.location + self.base @ (target*player.size)
+        self.grip = grip
+        self.curl = curl
+        self.offset = Vector()
+        self.attachment = 0
+        self.radius = .128*player.size
+
+    def placement(self, props):
+        # A hanging hand follows the forearm with its palm towards the thigh.
+        # A carrying hand stays level even if the actor leans or walks.
+        player = self.player
+        facing = Vector((player.d, 0, 0))
+        target = self.local()
+        mid = joint(self.shoulder, target, .321, .365, self.pole)
+        aim = (target-mid).normalized()
+        loose = (aim*.74 + Vector((.06*player.d, 0, -.26))).normalized()
+        carry = (facing + Vector((aim.x, aim.y, 0))*.46).normalized()
+        forward = loose.lerp(carry, self.grip)
+        if forward.length < .0001:
+            forward = facing
+        normal = Vector((0, -self.side*(1-self.grip), self.grip))
+        rotation = self.base @ colabone_basis(forward.normalized(), normal)
+        curl = .24*(1-self.grip)
+        # A slender rod close to the scripted palm centre is a handle. Align
+        # finger rows along it, then seat it in the hollow opposing the thumb.
+        # Ignore short decoration, trim and rods merely passing in the distance.
+        handles = []
+        for obj in props:
+            if not obj.rod or not (.004 <= obj.half[0] <= .020 and obj.half[2] >= .055):
+                continue
+            axis = Vector(obj.axes[2])
+            point = Vector(obj.point)
+            along = (self.point-point).dot(axis)
+            anchor = point + axis*along
+            distance = (self.point-anchor).length
+            if abs(along) < obj.half[2]-.014 and distance < .055:
+                handles.append((distance, obj.half[0], anchor, axis))
+        if handles and self.curl != 0:
+            distance, radius, anchor, axis = min(handles, key=lambda h:h[0])
+            if axis.z < 0:
+                axis.negate()
+            across = axis*self.sign
+            finger = self.base @ carry
+            finger -= across*finger.dot(across)
+            if finger.length > .12:
+                finger.normalize()
+                grip = Matrix((finger, across, finger.cross(across))).transposed()
+                weight = 1-ease(distance, .024, .055)
+                if self.curl is not None:
+                    weight *= ease(self.curl, 0, .6)
+                self.attachment = weight
+                rotation = rotation.lerp(grip, weight)
+                self.point = self.point.lerp(anchor - grip.col[2]*(radius+.021*player.size)
+                                             + grip.col[0]*(.006*player.size), weight)
+                curl += (.86-curl)*weight
+        self.rotation = rotation
+        self.parts = {}
+        for name, local, (axes, size) in colabone_hand_parts(
+                self.sign, curl if self.curl is None else self.curl):
+            pos = self.point + rotation @ (local*player.size)
+            shape = "finger" if " " in name else "ball"
+            self.parts[name] = colabone_solid(shape, pos, (rotation @ axes).col,
+                                               tuple(x*player.size for x in size))
+
+    def local(self):
+        return self.base.transposed() @ (self.point-self.player.base.location) / self.player.size
 
     def solve(self):
-        player = self.player
-        target = self.axes_base.transposed() @ (Vector(self.point)-player.base.location) / player.size
-        axis = Vector((player.d*math.cos(self.tilt), 0, -player.d*math.sin(self.tilt)))
-        wrist = target - axis*.059
-        pole = player.body.rotation_euler.to_matrix() @ Vector((-player.d*.5, self.side*.42, -1))
-        mid = joint(self.shoulder, wrist, .321, .303, pole)
-        return target, axis, wrist, mid
+        wrist = self.local() - self.base.transposed() @ self.rotation.col[0] * .067
+        mid = joint(self.shoulder, wrist, .321, .303, self.pole)
+        return wrist, mid
 
-    def forearm(self):
-        _, _, wrist, mid = self.solve()
+    def arm(self):
+        wrist, mid = self.solve()
         player = self.player
-        center = player.base.location + self.axes_base @ ((wrist+mid)*(.5*player.size))
-        direction = wrist-mid
-        basis = self.axes_base @ direction.to_track_quat("Z", "Y").to_matrix()
-        half = (.053, .0565, .5*(direction.length+.065))
-        return ColabOneContact(center, basis.col, tuple(v*player.size for v in half))
+        for a, b, u, v in ((self.shoulder, mid, .14, .137), (mid, wrist, .106, .113)):
+            center = player.base.location + self.base @ ((a+b)*(.5*player.size))
+            axis = b-a
+            basis = self.base @ axis.to_track_quat("Z", "Y").to_matrix()
+            yield colabone_solid("ball", center, basis.col,
+                                  tuple(x*player.size for x in (u, v, axis.length+.065)))
+        center = player.base.location + self.base @ (mid*player.size)
+        yield colabone_solid("ball", center, self.base.col, (.11*player.size,)*3)
+
+    def move(self, step):
+        self.offset += step
+        self.point += step
+        for part in self.parts.values():
+            part.point = tuple(Vector(part.point) + step)
+
+    def collision(self, shape, previous):
+        if not shape.nearby(self.point, self.radius):
+            return None
+        best = None
+        for part in self.parts.values():
+            if shape.nearby(part.point, part.radius):
+                hit = part.correction(shape, previous)
+                if hit and (not best or hit[1] > best[1]):
+                    best = hit
+        return best
 
     def bake(self):
-        arm, sleeve, elbow, palm, thumb = self.player.limbs[self.side][4:9]
-        target, axis, wrist, mid = self.solve()
+        arm, sleeve, elbow = self.player.limbs[self.side][4:7]
+        wrist, mid = self.solve()
         segment(arm, self.shoulder, mid)
         segment(sleeve, mid, wrist)
         key(elbow, "location", mid)
-        pose(palm, target, self.tilt)
-        # Rest the thumb along the edge of its own palm, not through the supported prop.
-        pose(thumb, target + axis*.013 + Vector((0, self.side*.041, .008*self.grip)), self.tilt)
+        for name, part in self.parts.items():
+            obj = self.player.gloves[self.side][name]
+            position = self.base.transposed() @ (Vector(part.point)-self.player.base.location)
+            orient = self.base.transposed() @ Matrix(part.axes).transposed()
+            quat = orient.to_quaternion()
+            if obj.rotation_quaternion.dot(quat) < 0:
+                quat.negate()
+            key(obj, "location", position/self.player.size)
+            key(obj, "rotation_quaternion", quat)
+            key(obj, "scale", tuple(2*x/self.player.size for x in part.half))
 
 
-def pose_arms(players):
-    bodies = []
+def pose_arms(players, props):
+    fixed = list(props)
     hands = []
     for player in players:
-        basis = player.base.rotation_euler.to_matrix()
-        torso = basis @ player.body.rotation_euler.to_matrix()
-        hip = player.base.location + basis @ (player.hip.location*player.size)
-        for z, half in ((.195, (.1365, .185, .265)), (.37, (.145, .21, .1925)),
-                        (.471, (.1125, .236, .082))):
-            bodies.append(ColabOneContact(hip + torso.col[2]*(z*player.size),
-                                          torso.col, tuple(v*player.size for v in half)))
+        fixed.extend(colabone_anatomy(player))
         hands.extend(player.hands)
         player.hands.clear()
+    for i, hand in enumerate(hands):
+        hand.placement(props)
+        # Warm-start constrained trajectories, avoiding a sudden flip when
+        # two escape planes exchange order during a sustained contact.
+        if i in _previous_offsets:
+            # A firmly seated handle already supplies a stable contact frame.
+            hand.move(_previous_offsets[i]*(.72*(1-hand.attachment)))
 
-    # Small bounded position solve. Fixed torso surfaces take priority over
-    # inter-hand contacts. Remember contact normals for consecutive samples.
     contacts = {}
-    for _ in range(6):
+    for _ in range(12):
         changed = False
-        forearms = [hand.forearm() for hand in hands]
+        arms = [list(hand.arm()) for hand in hands]
         for i, hand in enumerate(hands):
-            for j, forearm in enumerate(forearms):
-                if i != j:
-                    contact = hand.correction(forearm)
-                    if contact:
-                        hand.move(*contact)
-                        changed = True
-            for other in bodies:
-                correction = hand.correction(other)
-                if correction:
-                    hand.move(*correction)
-                    changed = True
-            for j in range(i):
-                other = hands[j]
-                pair = (i, j)
-                hit = hand.correction(other, _previous_contacts.get(pair))
+            obstacles = fixed + [part for j, arm in enumerate(arms) if i != j for part in arm]
+            for k, shape in enumerate(obstacles):
+                token = (i, "obstacle", k)
+                hit = hand.collision(shape, _previous_contacts.get(token))
                 if hit:
                     direction, depth = hit
-                    contacts[pair] = direction
-                    hand.move(direction, .5*depth)
-                    other.move(direction, -.5*depth)
+                    contacts[token] = direction
+                    hand.move(Vector(direction)*(depth+.0002))
+                    changed = True
+            for j, other in enumerate(hands[:i]):
+                if (hand.point-other.point).length > hand.radius + other.radius:
+                    continue
+                token = (i, "hand", j)
+                best = None
+                for part in other.parts.values():
+                    hit = hand.collision(part, _previous_contacts.get(token))
+                    if hit and (not best or hit[1] > best[1]):
+                        best = hit
+                if best:
+                    direction, depth = best
+                    contacts[token] = direction
+                    step = Vector(direction)*(.5*depth+.0001)
+                    hand.move(step)
+                    other.move(-step)
                     changed = True
         if not changed:
             break
     _previous_contacts.clear()
     _previous_contacts.update(contacts)
-    for hand in hands:
+    for i, hand in enumerate(hands):
+        _previous_offsets[i] = hand.offset
         hand.bake()
 
 
 _previous_contacts = {}
+_previous_offsets = {}
+
 
 
 bpy.ops.object.camera_add()
@@ -269,7 +435,11 @@ for name, t in (("Start",0), ("Contact",a), ("Release",b), ("Settle",1)):
     scene.timeline_markers.new(name,frame=1+round(t*(scene.frame_end-1)))
 
 
-def finish():
+def finish(checks=(), items=None):
+    problem = colabone_mesh_conflict(scene, checks, items)
+    if problem:
+        (root / "contact.json").write_text(json.dumps(problem), encoding="utf-8")
+        raise ValueError("Unresolved hand contact")
     scene.frame_set(1)
     for screen in bpy.data.screens:
         for area in screen.areas:

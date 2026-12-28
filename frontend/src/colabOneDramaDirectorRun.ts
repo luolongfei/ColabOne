@@ -17,7 +17,10 @@ import {
   colabOneDramaActionFix,
 } from "./colabOneDramaAction";
 import { colabOneDramaDirectionInput } from "./colabOneDramaDirection";
-import { colabOneDramaEvidence } from "./colabOneDramaEvidence";
+import {
+  colabOneDramaEvidence,
+  colabOneDramaHandContact,
+} from "./colabOneDramaEvidence";
 import { colabOneDramaRetakePlan } from "./colabOneDramaRetakes";
 import {
   colabOneDramaDirectorPlan,
@@ -121,6 +124,7 @@ export function colabOneDirectorObservation(
       continuity: shot.continuity,
       blocking: shot.setup?.blocking,
       beat: colabOneDramaMotionBeat(shot)?.name,
+      ...(colabOneDramaHandContact(shot, criteria) && { handContact: true }),
       ...(range && {
         plannedActionSeconds: range.map((t) =>
           Number(((shot.seconds * t) / 100).toFixed(2)),
@@ -359,6 +363,7 @@ export async function colabOneRunDramaDirector(
             indices.length,
         );
         const action = colabOneDramaAction(shot);
+        const criteria = session.criteria[shot.id] || "";
         const { images, times, previousSide } = await colabOneDramaEvidence(
           media.url,
           start,
@@ -367,13 +372,14 @@ export async function colabOneRunDramaDirector(
           signal,
           colabOneDramaBeatRange(shot),
           before === undefined ? undefined : ends[before],
+          colabOneDramaHandContact(shot, criteria),
         );
         const result = await request(
           "review",
           colabOneDirectorObservation(
             plan,
             index,
-            session.criteria[shot.id] || "",
+            criteria,
             target,
             times,
             before !== undefined && previousSide

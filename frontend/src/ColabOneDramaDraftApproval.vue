@@ -5,6 +5,7 @@ import {
   colabOneDramaCutCheck,
   type ColabOneDramaCutIssue,
 } from "./colabOneDramaCutCheck";
+import { colabOneDramaHandReviews } from "./colabOneDramaHandReview";
 import type { ColabOneDirectorReport } from "./colabOneDramaDirectorRun";
 import type { ColabOneDramaShot } from "./colabOneShortDrama";
 
@@ -78,12 +79,38 @@ const unresolved = computed(() => {
       : [],
   );
 });
-watch([() => props.current, () => unresolved.value.length], () => {
+// Keep explicit hand checks local to this draft. A general retain mark or
+// an automated verdict cannot attest to the frames between AI samples.
+const handReviews = computed(() =>
+  colabOneDramaHandReviews(props.shots, props.reports),
+);
+const confirmedHands = ref<string[]>([]);
+watch(
+  () => props.source,
+  () => {
+    confirmedHands.value = [];
+  },
+);
+watch(handReviews, (rows) => {
+  confirmedHands.value = confirmedHands.value.filter((key) =>
+    rows.some((row) => row.key === key && !row.retake),
+  );
+});
+const allHandsChecked = computed(() =>
+  handReviews.value.every(
+    (row) => !row.retake && confirmedHands.value.includes(row.key),
+  ),
+);
+const eligible = computed(
+  () =>
+    props.current &&
+    !checking.value &&
+    !unresolved.value.length &&
+    allHandsChecked.value,
+);
+watch(eligible, () => {
   approved.value = false;
 });
-const eligible = computed(
-  () => props.current && !checking.value && !unresolved.value.length,
-);
 defineExpose({ ready: computed(() => eligible.value && approved.value) });
 </script>
 
@@ -141,6 +168,41 @@ defineExpose({ ready: computed(() => eligible.value && approved.value) });
           查看第 {{ unresolved[0] + 1 }} 镜
         </button>
       </div>
+      <div
+        v-if="handReviews.length"
+        class="co-hand-review"
+        role="group"
+        aria-label="手部复核"
+      >
+        <strong
+          >手部复核 · 已人工确认 {{ confirmedHands.length }} /
+          {{ handReviews.length }} 镜</strong
+        >
+        <p class="co-hint">
+          抽帧可能漏掉手部变形。请用「逐帧检查」查看接触前后，核对手形、手指数量和抓握位置，检查手指是否穿过人物或道具。交接时确认接稳后再松手。
+        </p>
+        <div v-for="row in handReviews" :key="row.key" class="co-hand-row">
+          <button
+            type="button"
+            class="co-btn co-small"
+            :disabled="disabled"
+            @click="emit('jump', row.index)"
+          >
+            回看第 {{ row.index + 1 }} 镜
+          </button>
+          <span class="co-hint">{{ row.focus }} · {{ row.status }}</span>
+          <label class="co-row co-gap">
+            <input
+              type="checkbox"
+              v-model="confirmedHands"
+              :value="row.key"
+              :aria-label="`已核对第 ${row.index + 1} 镜手部`"
+              :disabled="disabled || row.retake"
+            />
+            {{ row.retake ? "待重拍" : "已人工核对" }}
+          </label>
+        </div>
+      </div>
       <label class="co-row co-gap">
         <input
           type="checkbox"
@@ -172,5 +234,21 @@ defineExpose({ ready: computed(() => eligible.value && approved.value) });
   height: 17px;
   padding: 0;
   accent-color: var(--co-accent);
+}
+.co-hand-review {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.co-hand-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-block: 6px;
+  border-top: 1px solid var(--co-border-secondary);
+}
+.co-hand-row label {
+  margin-inline-start: auto;
 }
 </style>

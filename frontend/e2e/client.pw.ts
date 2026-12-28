@@ -15582,6 +15582,19 @@ test("Short Drama Studio previews silent motion locally and submits just its ord
   const player = studio.getByLabel("本镜白模预演");
   await expect(player).toBeVisible();
   await expect(studio.getByLabel("接稳秒数")).toHaveValue("2.35");
+  await click("逐帧检查手部");
+  const inspection = studio.getByRole("region", { name: "H3 运动参考逐帧检查" });
+  await expect(inspection.getByText("白模参考", { exact: true })).toBeVisible();
+  const slider = inspection.getByRole("slider", { name: "运动参考帧" });
+  await expect(slider).toHaveValue("0");
+  await inspection.getByRole("button", { name: "下一帧" }).click();
+  await expect(slider).toHaveValue("1");
+  await inspection.getByRole("button", { name: "落幅" }).click();
+  await expect(slider).toHaveValue("123");
+  await expect(inspection.getByText("白模参考", { exact: true })).toBeVisible();
+  await inspection.getByLabel("运动参考画面").click();
+  await expect(inspection.getByRole("button", { name: "2×" })).toHaveAttribute("aria-pressed", "true");
+  await click("收起逐帧检查");
   await click("定位到 2.45 秒");
   await expect.poll(() => player.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeCloseTo(2.45);
   const motion = studio.getByLabel("用作 H3 运动参考");
@@ -16973,6 +16986,51 @@ test("Short Drama Studio starts with a project, arranges a pasted story, adds a 
   expect(runs[1].shots[0].take).toBe(2);
   expect(runs[2].shots).toEqual(runs[1].shots);
   expect(JSON.stringify(runs)).not.toContain("base64");
+});
+
+test("Short Drama Studio checks contact before accepting a handoff take", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  for (const name of ["何鸣", "周佳"]) {
+    await click("添加角色");
+    await studio.getByLabel("角色名", { exact: true }).fill(name);
+    await click("保存并加入本剧");
+  }
+  await click("剧本对白");
+  await studio
+    .getByLabel("整段剧情")
+    .fill("内景 · 车站 · 夜\n何鸣把票递给周佳，周佳接过车票。\n何鸣：拿好了。");
+  await click("按原文分镜");
+  await click("生成初剪");
+  const panel = studio.getByRole("group", { name: "手部复核" });
+  const hand = panel.getByRole("checkbox", { name: "已核对第 1 镜手部" });
+  const approval = studio.getByRole("checkbox", { name: /我已审看这版初剪/ });
+  const final = studio.getByRole("button", { name: /确认初剪，制作正式版/ });
+  await expect(panel).toContainText("道具交接");
+  await panel.getByRole("button", { name: "回看第 1 镜" }).click();
+  await studio
+    .locator(".co-take-review")
+    .getByText("选用", { exact: true })
+    .click();
+  await expect(approval).toBeDisabled();
+  await expect(final).toBeDisabled();
+  await hand.check();
+  await approval.check();
+  await expect(final).toBeEnabled();
+  await hand.uncheck();
+  await expect(approval).not.toBeChecked();
+  await expect(final).toBeDisabled();
+  await hand.check();
+  await click("道具穿帮");
+  await expect(hand).not.toBeChecked();
+  await expect(hand).toBeDisabled();
+  await click("重拍标记的 1 镜");
+  await expect(hand).toBeEnabled();
+  await expect(hand).not.toBeChecked();
+  await expect(approval).toBeDisabled();
 });
 
 test("Short Drama Studio preserves action blocking through the shot log, retake and previous-take comparison", async ({

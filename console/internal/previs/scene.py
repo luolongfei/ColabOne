@@ -46,8 +46,11 @@ if action in ("handoff", "place", "draw"):
         block("Tie", (0, 0, .002), (.024, depth + .012, height + .004), ribbon, prop)
         for side in (-1, 1):
             mesh("Bow", (.063, .027, .019), ribbon, (.027*side, 0, height / 2 + .01), prop)
+carried = [(item, "ball" if item.name.startswith("Bow") else "box")
+           for item in prop.children]
 if action == "place":
-    block("Table", (sign*.28, -.24, .76), (.52, .50, .05), stone)
+    table = block("Table", (sign*.28, -.24, .76), (.52, .50, .05), stone)
+    carried.append((table, "box"))
     block("Pedestal", (sign*.28, -.24, .365), (.075, .075, .73), gray)
 
 lead = plan["lead"]
@@ -145,7 +148,7 @@ class Actor(Mannequin):
         key(self.head, "location", hip + .615*up)
         turn = -.94*ease(t, a, b)*d if action=="turn" and first else 0
         key(self.head, "rotation_euler", (0, d*(look+.22*lean), turn))
-        for side, (thigh, shin, knee, shoe, arm, sleeve, elbow, palm, thumb, print_) in self.limbs.items():
+        for side, (thigh, shin, knee, shoe, arm, sleeve, elbow, print_) in self.limbs.items():
             # Keep the planted foot in world space while the other leg swings.
             strides = max(2, math.ceil(max(travel+gap, 1.2)/.34))
             phase = t*strides/2 + (.5 if side==1 else 0)
@@ -179,12 +182,15 @@ class Actor(Mannequin):
             grip = 0
             if side==-1 and active and (action=="handoff" or first and action in ("draw","place")):
                 grip = hold
-                target = (center-pos+Vector((-d*width*.29,0,-height/2-.021*self.size)))/self.size
+                # Leave room for opposed fingertips. Two centred palms would
+                # interlock under the load and lever one hand through its base.
+                reach = max(.104*self.size, width*.39) if action=="handoff" else width*.29
+                target = (center-pos+Vector((-d*reach,0,-height/2-.022*self.size)))/self.size
                 if action=="place":
                     target.z += .058
                     target.y -= .22
                 free = free.lerp(target,grip)
-                free.z -= .056*math.sin(grip*math.pi)
+                free.z -= .065*math.sin(grip*math.pi)
             elif action in ("embrace","protect","impact","kick") and active:
                 reach = .51 if action in ("embrace","protect") else (.42 if action=="impact" and first else .25)
                 free = free.lerp(shoulder+Vector((d*reach,side*.065,-.08+side*.04)),hold)
@@ -213,7 +219,9 @@ for frame in range(1,scene.frame_end+1):
     key(prop,"location",center)
     for player in players:
         player.animate(t,center)
-    pose_arms(players)
+    obstacles = [colabone_obstacle(item, kind, center)
+                 for item, kind in carried]
+    pose_arms(players, obstacles)
     progress = ease(t,0,1)
     field = base
     target = Vector((0,0,{"wide":.94,"full":.94,"medium":1.25,"close":1.40}[plan["framing"]]))
