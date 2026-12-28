@@ -1,3 +1,7 @@
+import {
+  colabOneDramaBeatRange,
+  colabOneDramaMotionBeat,
+} from "./colabOneDramaMotion";
 import { colabOneDramaMusic } from "./colabOneDramaMusic";
 import {
   colabOneDramaSnapshot,
@@ -13,7 +17,6 @@ import {
   colabOneDramaActionFix,
 } from "./colabOneDramaAction";
 import { colabOneDramaDirectionInput } from "./colabOneDramaDirection";
-import { colabOneDramaBeatFor } from "./colabOneDramaBeats";
 import { colabOneDramaEvidence } from "./colabOneDramaEvidence";
 import { colabOneDramaRetakePlan } from "./colabOneDramaRetakes";
 import {
@@ -43,6 +46,11 @@ export type ColabOneDirectorRun = {
   status: (text: string) => void;
   cast: (plan: ColabOneDramaPlan, wish: string) => Promise<void>;
   commit: (plan: ColabOneDramaPlan) => void;
+  rehearse?: () => Promise<{
+    generated: number;
+    skipped: number;
+    pending: number[];
+  }>;
   request: (
     mode: "director" | "direction" | "review",
     input: unknown,
@@ -66,6 +74,7 @@ export function colabOneDirectorObservation(
 ) {
   const shot = plan.shots[i];
   const cast = colabOneDramaCast(shot);
+  const range = colabOneDramaBeatRange(shot);
   return {
     wish,
     times,
@@ -80,7 +89,13 @@ export function colabOneDirectorObservation(
       camera: shot.camera,
       continuity: shot.continuity,
       blocking: shot.setup?.blocking,
-      beat: colabOneDramaBeatFor(shot)?.name,
+      beat: colabOneDramaMotionBeat(shot)?.name,
+      ...(range && {
+        plannedActionSeconds: range.map((t) =>
+          Number(((shot.seconds * t) / 100).toFixed(2)),
+        ),
+        phases: colabOneDramaMotionBeat(shot)?.parts,
+      }),
       props: shot.setup?.propContinuity || shot.setup?.props,
       pace: colabOneDramaAction(shot).pace,
       offscreen: !!shot.excludeCast,
@@ -215,6 +230,25 @@ export async function colabOneRunDramaDirector(
       shot.music ??= colabOneDramaMusic(result.music);
     }
   };
+  const rehearse = async () => {
+    if (!host.rehearse) return false;
+    const { generated, skipped, pending } = await host.rehearse();
+    check();
+    if (generated || pending.length || skipped)
+      say(
+        "白模预演 · 本次生成 " +
+          generated +
+          " 镜，跳过 " +
+          skipped +
+          " 镜。" +
+          (pending.length
+            ? "第 " +
+              pending.map((i) => i + 1).join("、") +
+              " 镜待确认。请预览后确认使用或跳过，再拍初剪。"
+            : ""),
+      );
+    return !!pending.length;
+  };
   if (mode === "plan") {
     if (!target) {
       const plan = colabOneDramaSnapshot(project);
@@ -226,6 +260,7 @@ export async function colabOneRunDramaDirector(
       host.commit(plan);
       say("已检查现有分镜，补全未锁定镜头的摄影指令，保留原台词和选角。");
     }
+    await rehearse();
     return;
   }
   const existing = await host.existing();
@@ -241,6 +276,7 @@ export async function colabOneRunDramaDirector(
     check();
     if (JSON.stringify(plan) !== JSON.stringify(colabOneDramaSnapshot(project)))
       host.commit(plan);
+    if (await rehearse()) return;
     task = await host.render();
     check();
   }
@@ -279,8 +315,9 @@ export async function colabOneRunDramaDirector(
           media.url,
           start,
           shot.seconds,
-          action.pace === "迅速" || !!colabOneDramaBeatFor(shot),
+          action.pace === "迅速" || !!colabOneDramaMotionBeat(shot),
           signal,
+          colabOneDramaBeatRange(shot),
         );
         const result = await request(
           "review",

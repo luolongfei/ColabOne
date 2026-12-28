@@ -1,0 +1,271 @@
+import { expect, it, vi } from "vitest";
+import {
+  colabOneDramaProject,
+  colabOneDramaInsert,
+  colabOneDramaRemove,
+  colabOneDramaShot,
+  colabOneDramaPayload,
+  colabOneDramaMatches,
+  colabOneDramaSnapshot,
+} from "./colabOneShortDrama";
+import {
+  colabOneStageShots,
+  colabOneStageDefault,
+  colabOneStageInput,
+  colabOneStageDecision,
+  colabOneStageRead,
+} from "./colabOneDramaStage";
+import { colabOneDramaFile, colabOneOpenDramaFile } from "./colabOneDramaFile";
+import { colabOneDramaMotionIssue } from "./colabOneDramaMotion";
+import {
+  colabOneRunDramaDirector,
+  colabOneDirectorObservation,
+} from "./colabOneDramaDirectorRun";
+
+function setup() {
+  const plan = colabOneDramaProject();
+  plan.roles = ["林", "杜"].map((name, i) => ({
+    id: "r" + i,
+    name,
+    personality: "",
+    intro: i ? "在画面左侧" : "在画面右侧",
+    photos: ["private" + i],
+  }));
+  const shot = colabOneDramaShot();
+  Object.assign(shot, {
+    desc: "杜把礼盒递给林，她接稳后他才松手。",
+    frame: "双人全景",
+    scene: "候车厅",
+    camera: "缓慢推近",
+    cast: ["r0", "r1"],
+    setup: { blockingBeat: "道具交接", initiator: "杜", recipient: "林" },
+  });
+  plan.shots = [shot];
+  const ac = new AbortController();
+  const media: Record<string, string> = {
+    private0: "data:image/png;base64,YWJj",
+    private1: "data:image/png;base64,YWJj",
+  };
+  const render = vi.fn(async () => "data:video/mp4;base64,YWJj");
+  const host = {
+    plan,
+    signal: ac.signal,
+    checkpoint: vi.fn(),
+    status: vi.fn(),
+    render,
+    attach: (data: string) => {
+      const key = "render" + render.mock.calls.length;
+      media[key] = data;
+      return key;
+    },
+  };
+  const payload = () =>
+    colabOneDramaPayload(
+      plan,
+      "draft",
+      (k) => media[k],
+      () => "",
+    );
+  return { plan, host, shot, media, ac, payload };
+}
+it("classifies a storyboard without giving the model access to images or execution paths", () => {
+  const { shot, plan } = setup();
+  const base = colabOneStageDefault(shot, plan);
+  expect(base.layout).toMatchObject({
+    lead: 2,
+    partner: 1,
+    action: "handoff",
+    camera: "push",
+    framing: "full",
+    setting: "hall",
+    start: 47,
+    end: 58,
+  });
+  expect(JSON.stringify(colabOneStageInput(shot, plan))).not.toContain(
+    "private",
+  );
+  const ai = colabOneStageDecision(base, {
+    needed: true,
+    reason: "交接",
+    layout: {
+      side: "right",
+      move: 18,
+      path: "elsewhere",
+      seconds: 900,
+      portrait: false,
+      count: 4,
+    },
+  });
+  expect(ai.layout).toMatchObject({
+    side: "right",
+    move: 18,
+    seconds: 5,
+    count: 2,
+    portrait: true,
+  });
+  expect(ai.layout).not.toHaveProperty("path");
+  for (const layout of [
+    { action: "other" },
+    { partner: 2 },
+    { gap: 145 },
+    { start: 89 },
+    { move: 22.1 },
+    { end: null },
+    { side: "__proto__" },
+  ]) {
+    expect(() =>
+      colabOneStageDecision(base, { needed: true, reason: "test", layout }),
+    ).toThrow();
+    expect(() =>
+      colabOneStageRead({ ...base, layout: { ...base.layout, ...layout } }),
+    ).toThrow();
+  }
+});
+it("only renders selected shots, preserves other media and defers every new clip to approval", async () => {
+  const { shot, plan, host, payload, media } = setup();
+  const previous = colabOneDramaSnapshot(plan);
+  const other = {
+    ...shot,
+    id: "still",
+    desc: "她说“递给我”。",
+    setup: {},
+    camera: "固定",
+  };
+  const imported = {
+    ...shot,
+    id: "original",
+    motion: { key: "manual", enabled: false, label: "manual", source: "" },
+  };
+  plan.shots.push(
+    other,
+    { ...shot, id: "locked", locked: true },
+    imported,
+    colabOneDramaShot("card"),
+  );
+  expect(await colabOneStageShots(host)).toEqual({
+    generated: 1,
+    skipped: 4,
+    pending: [0],
+  });
+  expect(imported.motion.key).toBe("manual");
+  expect(host.render).toHaveBeenCalledTimes(1);
+  plan.shots = [shot];
+  expect(colabOneDramaMatches(plan, previous)).toBe(true);
+  expect(payload).toThrow("预览并确认");
+  shot.motion!.enabled = true;
+  expect(payload().shots[0].motion_video).toEqual(media.render1);
+  expect(colabOneDramaMatches(plan, previous)).toBe(false);
+  await colabOneStageShots(host);
+  expect(host.render).toHaveBeenCalledTimes(1);
+  const { project, photos } = await colabOneOpenDramaFile(
+    colabOneDramaFile(plan, media),
+    new Set(),
+    [],
+  );
+  expect(project.shots[0].stage).toEqual(shot.stage);
+  expect(colabOneDramaMotionIssue(project.shots[0], project)).toBe("");
+  expect(photos[project.shots[0].motion!.key]).toBe(media.render1);
+  shot.stage!.layout.move += 1;
+  expect(payload).toThrow("重新生成");
+  await colabOneStageShots(host, "render", 0);
+  expect(host.render).toHaveBeenCalledTimes(2);
+  expect(shot.motion?.enabled).toBe(false);
+  shot.stage!.use = false;
+  expect(payload().shots[0].motion_video).toBeUndefined();
+  await colabOneStageShots(host);
+  expect(host.render).toHaveBeenCalledTimes(2);
+});
+it("ignores results cancelled while planning or rendering, and refuses stale shots", async () => {
+  const { host, shot, ac } = setup();
+  host.render.mockImplementationOnce(async () => {
+    shot.camera = "拉远";
+    return "stale";
+  });
+  await expect(colabOneStageShots(host)).rejects.toThrow("分镜已变化");
+  expect(shot.motion).toBeUndefined();
+  await expect(
+    colabOneStageShots({
+      ...host,
+      request: async () => {
+        ac.abort();
+        return { needed: true };
+      },
+    }),
+  ).rejects.toThrow();
+  expect(host.render).toHaveBeenCalledTimes(1);
+});
+it("execution director pauses before shooting, including auto-retakes, until the user accepts", async () => {
+  const { plan, host } = setup();
+  const render = vi.fn();
+  const request = vi.fn(async () => ({
+    direction: {
+      action: "The giver hands the gift to the other performer.",
+      ambience: "Wind.",
+      voices: [],
+    },
+  }));
+  await colabOneRunDramaDirector(
+    {
+      project: plan,
+      signal: host.signal,
+      status: host.status,
+      request,
+      cast: vi.fn(),
+      commit: (p) => Object.assign(plan, p),
+      rehearse: () => colabOneStageShots(host),
+      existing: async () => undefined,
+      render,
+      media: vi.fn(),
+    },
+    "",
+    "draft",
+    true,
+  );
+  expect(render).not.toHaveBeenCalled();
+  expect(host.render).toHaveBeenCalledTimes(1);
+  expect(plan.director?.messages.at(-1)?.text).toContain("待确认");
+});
+
+it("restores an unsplit rehearsal and keeps independent edits on the second half", async () => {
+  const { plan, shot, host } = setup();
+  shot.lines = plan.roles.map(({ id }) => ({
+    id,
+    who: id,
+    text: "早。",
+    mood: "自然",
+    keep: true,
+  }));
+  await colabOneStageShots(host);
+  const clip = shot.motion?.key;
+  expect(clip).toBeTruthy();
+  colabOneDramaInsert(plan, 0, 1, "cutaway");
+  expect(plan.shots[2].stage).toBeUndefined();
+  colabOneDramaRemove(plan, 1);
+  expect(plan.shots).toHaveLength(1);
+  expect(shot.motion?.key).toBe(clip);
+  expect(shot.lines).toHaveLength(2);
+  colabOneDramaInsert(plan, 0, 1, "cutaway");
+  plan.shots[2].stage = colabOneStageDefault(plan.shots[2], plan);
+  colabOneDramaRemove(plan, 1);
+  expect(plan.shots).toHaveLength(2);
+});
+
+it("carries the director's contact and release times into review without changing the script", async () => {
+  const { shot, host, plan } = setup();
+  shot.desc = "她把纸袋放进对方手里。";
+  delete shot.setup;
+  await colabOneStageShots({
+    ...host,
+    request: async () => ({
+      needed: true,
+      reason: "纸袋转手",
+      layout: { action: "handoff", start: 43, end: 67 },
+    }),
+  });
+  delete shot.beatRange;
+  const observation = colabOneDirectorObservation(plan, 0, "", "", []);
+  expect(shot.setup).toBeUndefined();
+  expect(observation.shot.beat).toBe("道具交接");
+  expect(observation.shot.phases?.[1]).toBe("接稳后再松手");
+  expect(observation.shot.plannedActionSeconds).toEqual([2.15, 3.35]);
+});

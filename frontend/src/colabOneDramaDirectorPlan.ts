@@ -141,8 +141,12 @@ function bindShot(
     (proposal.cast?.length || proposal.lines?.length)
   )
     throw new Error(label + "是空镜或时间字幕，不能安排角色或台词。");
-  if (proposal.kind === "card" && old && colabOneDramaFrameCount(old))
-    throw new Error(label + "带有首尾帧或构图参考，不能改成时间字幕。");
+  if (
+    proposal.kind === "card" &&
+    old &&
+    (colabOneDramaFrameCount(old) || old.motion)
+  )
+    throw new Error(label + "带有首尾帧、构图或运动参考，不能改成时间字幕。");
   const [shot] = colabOneDramaArrange(
     [
       {
@@ -160,6 +164,10 @@ function bindShot(
     shot.image = old.image;
     shot.firstFrame = old.firstFrame;
     shot.lastFrame = old.lastFrame;
+    if (old.motion) shot.motion = { ...old.motion };
+    if (old.stage && shot.kind !== "card")
+      shot.stage = { ...old.stage, layout: { ...old.stage.layout } };
+    if (old.beatRange) shot.beatRange = [...old.beatRange];
     shot.excludeCast = old.excludeCast;
     shot.priority = old.priority;
     shot.views = old.views;

@@ -175,6 +175,15 @@ func colabOneDramaDelivery(raw string) (string, error) {
 		if delivery == "h3_1080" && !confirmed {
 			return "", errors.New("请先确认本次 MiniMax 官方高清再生成费用")
 		}
+		if delivery == "h3_1080" {
+			shots, _ := episode["shots"].([]any)
+			for _, rawShot := range shots {
+				shot := asMap(rawShot)
+				if sheets, _ := shot["motion_sheets"].([]any); len(sheets) > 0 || shot["motion_video"] != nil {
+					return "", errors.New("官方再生成不支持独立运动参考，请选用 Colab 正式版或超分")
+				}
+			}
+		}
 	default:
 		return "", errors.New("短剧成片方式无效")
 	}

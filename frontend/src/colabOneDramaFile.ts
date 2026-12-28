@@ -1,3 +1,5 @@
+import { colabOneStageRead } from "./colabOneDramaStage";
+import { colabOneDramaMotionData } from "./colabOneDramaMotion";
 import {
   colabOneDramaMusic,
   colabOneDramaMusicPlan,
@@ -58,7 +60,7 @@ export function colabOneDramaFile(
   const plan = colabOneDramaSnapshot(project);
   const keys = new Set(plan.roles.flatMap((r) => r.photos));
   for (const s of plan.shots)
-    for (const key of [s.firstFrame, s.lastFrame, s.image])
+    for (const key of [s.firstFrame, s.lastFrame, s.image, s.motion?.key])
       if (key) keys.add(key);
   const links: Record<string, string> = {};
   const mixes: ColabOneDramaLink[] = [];
@@ -152,6 +154,16 @@ export async function colabOneOpenDramaFile(
       photos[result] = url;
     }
     return result;
+  }
+  const videos = new Map<string, string>();
+  function motionKey(v: unknown) {
+    const key = id(v);
+    const url = source[key];
+    check(colabOneDramaMotionData(url));
+    const fresh = videos.get(key) ?? colabOneDramaId();
+    videos.set(key, fresh);
+    photos[fresh] = url;
+    return fresh;
   }
   const project = colabOneDramaProject();
   const original = id(raw.id);
@@ -259,6 +271,27 @@ export async function colabOneOpenDramaFile(
       seed: whole(s.seed, 0, 2147483647),
       take: whole(s.take, 1, 999),
     };
+    if (s.motion !== undefined) {
+      const motion = record(s.motion);
+      check(kind !== "card" && typeof motion.enabled === "boolean");
+      shot.motion = {
+        key: motionKey(motion.key),
+        label: text(motion.label, 160),
+        source: text(motion.source, 64000),
+        enabled: motion.enabled,
+        ...(motion.generated === true && { generated: true }),
+      };
+    }
+    if (s.stage !== undefined) {
+      check(kind !== "card");
+      shot.stage = colabOneStageRead(s.stage);
+    }
+    if (shot.motion?.generated) check(shot.stage);
+    if (s.beatRange !== undefined) {
+      const [a, b] = rows(s.beatRange, 2);
+      const start = whole(a, 10, 86);
+      shot.beatRange = [start, whole(b, start + 4, 90)];
+    }
     const music = colabOneDramaMusic(s.music);
     if (music) shot.music = music;
     if (s.views) {

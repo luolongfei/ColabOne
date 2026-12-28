@@ -105,9 +105,27 @@ All `/api/v1/comfyui/*` routes live on the private control service (`127.0.0.1:7
 
 ### Short Drama Studio
 
-The desktop keeps the editable shot list and photos in its own local project library. Saving a video in Colab does not register a new project. Use **Open Project** for a portable `*.colabone.json` file. A local producer can also place a completed file in the desktop configuration directory's `drama-inbox` folder. On Windows the default is `%LOCALAPPDATA%\ColabOne\drama-inbox`. Use an atomic rename after writing. The desktop checks each file when the host opens the studio, verifies its photos, and saves the project and import receipt together. It preserves existing project IDs and edits. Deleting a project does not trigger another automatic import of the same file. Exported video links resolve only when the associated videos are present in the local output library.
+The desktop keeps the editable shot list, photos and rehearsal clips in its own local project library. Saving a video in Colab does not register a new project. Use **Open Project** for a portable `*.colabone.json` file. A local producer can also place a completed file in the desktop configuration directory's `drama-inbox` folder. On Windows the default is `%LOCALAPPDATA%\ColabOne\drama-inbox`. Use an atomic rename after writing. The desktop checks each file when the host opens the studio, verifies its photos and rehearsal clips, and saves the project and import receipt together. It preserves existing project IDs and edits. Deleting a project does not trigger another automatic import of the same file. Exported video links resolve only when the associated videos are present in the local output library.
 
 For `workflow_id=short-drama-h3`, send the episode as JSON text in `overrides["pipeline.episode_json"]`. Preserve the project ID, shot plan, takes, seeds and ordered reference bytes across passes. A final with `reuse_draft_audio=true` requires the matching per-shot drafts in the current Colab runtime cache. The service reports missing takes before starting the render.
+
+### Optional motion reference
+
+The studio accepts a local MP4 or WebM rehearsal between 0.5 and 15 seconds, up to 12 MiB, with the shot's aspect ratio. The original clip stays in the project, including exported copies. Previewing and editing review timestamps require no GPU. When the operator enables motion for a shot, the client sends only the sampled pictures. Changing the blocking, camera, cast or shot length requires the operator to confirm the clip again.
+
+For runtimes advertising `comfyui_short_drama_motion`, non-card shots of 2 to 14 seconds may include `motion_sheets`. This ordered list uses existing `input:` or `input_id:` references and is separate from the nine picture slots. Each image contains 36 frames in a 6 by 6 grid, left to right then top to bottom. Portrait cells are 320 by 576 pixels. Landscape cells are 576 by 320. Sample the whole clip including both endpoints at the smallest frame count of the form `17k + 5` covering `24 * duration_seconds`. Pad unused cells in the last sheet with black. A five-second shot uses four sheets for 124 frames. The runtime reconstructs one silent 24 fps video for Ref2VA and trims padding before inference. The edit keeps the requested duration.
+
+Motion works with drafts, native final cuts and Colab super-resolution. Paid regeneration does not support a separate motion reference. For a controlled comparison, keep the approved direction, images, take and seed fixed and toggle motion on the same shot. A review interval changes the nine sampling times without invalidating a rendered take.
+
+#### Storyboard rehearsal on desktop
+
+The native studio can ask the configured text provider to decide which shots need rehearsal. The `short_drama.create` mode `blocking` takes scene text, cast descriptions, framing, timing and a suggested layout. It returns `needed`, `reason` and a layout with numbered actors, action, prop, camera, distance and two beat percentages. Without a configured writer, local rules supply a starting layout. Automatic planning skips locked shots, title cards, cutaways, offscreen shots and manual references. It supports 2 to 14 seconds with one to four visible actors, including up to two principal performers.
+
+Install Blender separately on the desktop. The client searches standard locations and PATH, or accepts an absolute executable path in `COLABONE_BLENDER_PATH` at startup. The native bridge validates the layout and runs a fixed scene script in background Blender using its bundled interpreter. The script receives only bounded numbers, switches and enumerated choices. There is no remote Blender endpoint. Local rendering needs no Colab GPU or cast images.
+
+Review the silent clip, edit the layout and render again as needed. New previews remain unapproved until the user confirms each one. A changed shot or layout requires a fresh preview and confirmation. Explicitly skipping the reference allows that shot to proceed without motion input. Rehearsal alone never starts an H3 job.
+
+### Delivery options
 
 | Episode quality | Delivery | Result |
 | --- | --- | --- |

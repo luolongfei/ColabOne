@@ -245,3 +245,27 @@ func TestColabOneShortDramaDialogueMusic(t *testing.T) {
 		t.Fatalf("dialogue delivery and scoring must remain independent: %v, %v", reply, err)
 	}
 }
+
+func TestColabOneBlockingTextOnly(t *testing.T) {
+	input := `{"seconds":4,"actors":[{"number":1,"name":"夏"}],"description":"迈步穿过大厅"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []struct{ Role, Content string }
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil || len(req.Messages) != 2 || req.Messages[1].Content != input || req.Messages[0].Content != colabOneDramaBlocking {
+			t.Error("blocking requires an isolated text-only prompt")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": `{"needed":true,"reason":"交错走位","layout":{"action":"cross"}}`}}}})
+	}))
+	defer srv.Close()
+	v := NewColabOneMemoryVault()
+	if err := v.Set(aiProvidersVaultKeyForScope(""), map[string]any{"openai": map[string]any{"base_url": srv.URL + "/v1", "text_model": "test"}}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := &ColabOneController{directory: t.TempDir(), vault: v}
+	res, err := ctrl.handleShortDramaCreate(context.Background(), map[string]any{"mode": "blocking", "provider": "openai", "input": input, "images": []any{"ignored"}})
+	if err != nil || asMap(res)["needed"] != true {
+		t.Fatalf("unexpected plan %v %v", res, err)
+	}
+}

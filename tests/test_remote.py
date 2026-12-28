@@ -127,6 +127,7 @@ def test_status_and_snapshot_report_protocol_7_and_comfyui_capabilities(
             "comfyui_short_drama_line_cue",
             "comfyui_short_drama_1080p",
             "comfyui_short_drama_score",
+            "comfyui_short_drama_motion",
             "comfyui_anime_gen",
             "comfyui_anime_gen_task_id",
             "comfyui_audio_extract",

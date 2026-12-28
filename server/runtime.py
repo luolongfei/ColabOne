@@ -1747,6 +1747,7 @@ class ColabOneRuntime:
                 "comfyui_short_drama_line_cue",
                 "comfyui_short_drama_1080p",
                 "comfyui_short_drama_score",
+                "comfyui_short_drama_motion",
                 "comfyui_anime_gen",
                 "comfyui_anime_gen_task_id",
                 "comfyui_audio_extract",

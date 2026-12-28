@@ -1473,8 +1473,14 @@ class ColabOneShortDramaShot(BaseModel):
     cast_images: list[str] = Field(default_factory=list, max_length=9)
     cast_image_names: list[str] = Field(default_factory=list, max_length=9)
     cast_image_views: list[str] = Field(default_factory=list, max_length=9)
+    # Each sheet carries 36 silent frames, independent of the nine picture slots.
+    motion_sheets: list[str] = Field(default_factory=list, max_length=10)
     line_cue: Literal["", "start", "after"] = ""
     dialogues: list[ColabOneShortDramaLine] = Field(default_factory=list, max_length=8)
+
+    def native_frames(self) -> int:
+        frames = self.duration_seconds * 24
+        return frames + (5 - frames) % 17
 
     def media(self) -> list[str]:
         # Keep this order consistent with the graph inputs and cache key.
@@ -1482,6 +1488,13 @@ class ColabOneShortDramaShot(BaseModel):
 
     @model_validator(mode="after")
     def check_references(self) -> ColabOneShortDramaShot:
+        if self.motion_sheets:
+            if self.kind == "card" or not 2 <= self.duration_seconds <= 14:
+                raise ValueError("运动参考只支持 2 至 14 秒的非字幕镜头")
+            if len(self.motion_sheets) != (self.native_frames() + 35) // 36 or any(
+                not ref or len(ref) > 128 for ref in self.motion_sheets
+            ):
+                raise ValueError("运动参考与本镜帧数不符，请重新同步")
         count = len(self.media())
         if count > 9 or any(not ref.strip() for ref in self.cast_images):
             raise ValueError("每个镜头最多使用 9 张有效参考图")
@@ -1556,6 +1569,8 @@ class ColabOneShortDramaSpec(BaseModel):
                 raise ValueError("仅混音不会提交官方付费再生成，请使用初剪或 Colab 正式版")
         if self.delivery and self.quality != "final":
             raise ValueError("仅正式版可输出 1080P")
+        if self.delivery == "h3_1080" and any(shot.motion_sheets for shot in self.shots):
+            raise ValueError("官方再生成不支持独立运动参考，请选择 Colab 正式版或超分")
         if self.h3_confirmed != (self.delivery == "h3_1080"):
             raise ValueError("MiniMax 官方再生成需要单独确认本次费用")
         if self.reuse_draft_audio and self.quality != "final":
@@ -1573,7 +1588,7 @@ def colabone_short_drama_request(req: WorkflowRunRequest) -> tuple[ColabOneShort
             raise ValueError("请由机主在短剧片场配置 MiniMax API Key 后确认本次再生成")
     elif req.minimax_api_key or req.minimax_region:
         raise ValueError("仅 MiniMax 官方再生成可使用专用凭据")
-    refs = [ref for shot in episode.shots for ref in shot.media()]
+    refs = [ref for shot in episode.shots for ref in (*shot.media(), *shot.motion_sheets)]
     return episode, _storyboard_input_ids(req, refs)
 
 

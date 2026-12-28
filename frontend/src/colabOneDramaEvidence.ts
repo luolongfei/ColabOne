@@ -1,3 +1,7 @@
+import {
+  colabOneDramaBeatTimes,
+  type ColabOneDramaBeatRange,
+} from "./colabOneDramaMotion";
 // All shots in a review share the caller's AbortSignal. Keep the decoder
 // private to that review so seeking never interrupts the visible player.
 type Decoder = {
@@ -63,7 +67,7 @@ function decoder(signal: AbortSignal) {
   return session;
 }
 
-function decoded(
+export function colabOneDramaDecoded(
   video: HTMLVideoElement,
   signal: AbortSignal,
   deadline: number,
@@ -105,7 +109,7 @@ function decoded(
   });
 }
 
-function sampleTimes(seconds: number, action: boolean) {
+export function colabOneDramaSampleTimes(seconds: number, action: boolean) {
   // Leave the cut itself out of both neighboring samples. Keep the 0.6 s
   // reaction checkpoint and also cover follow-through and the final pose.
   const first = Math.min(0.03, seconds / 10);
@@ -145,11 +149,12 @@ async function extract(
   duration: number,
   action: boolean,
   signal: AbortSignal,
+  range?: ColabOneDramaBeatRange,
 ) {
   if (signal.aborted) throw cancelled();
   const deadline = performance.now() + 30_000;
   if (video.src !== src || video.error || video.readyState < 2)
-    await decoded(video, signal, deadline, "loadeddata", () => {
+    await colabOneDramaDecoded(video, signal, deadline, "loadeddata", () => {
       video.src = src;
       video.load();
     });
@@ -162,7 +167,11 @@ async function extract(
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
-  const times = sampleTimes(seconds, action).map((t) => Number(t.toFixed(3)));
+  const times = (
+    range && seconds >= 0.95
+      ? colabOneDramaBeatTimes(seconds, range)
+      : colabOneDramaSampleTimes(seconds, action)
+  ).map((t) => Number(t.toFixed(3)));
   const images: string[] = [];
   let remaining = maxDataLength;
   try {
@@ -172,7 +181,7 @@ async function extract(
     const read = async (t: number, budget: number) => {
       const target = start + t;
       if (Math.abs(video.currentTime - target) > 0.0001 || video.seeking)
-        await decoded(video, signal, deadline, "seeked", () => {
+        await colabOneDramaDecoded(video, signal, deadline, "seeked", () => {
           video.currentTime = target;
         });
       if (signal.aborted) throw cancelled();
@@ -221,6 +230,7 @@ export async function colabOneDramaEvidence(
   duration: number,
   action: boolean,
   signal: AbortSignal,
+  range?: ColabOneDramaBeatRange,
 ): Promise<{ images: string[]; times: number[] }> {
   if (signal.aborted) throw cancelled();
   if (
@@ -235,7 +245,7 @@ export async function colabOneDramaEvidence(
   // A seek mutates the decoder. Serialize overlapping requests even if the
   // caller queues several shots before the previous one finishes.
   const job = session.tail.then(() =>
-    extract(session.video, src, start, duration, action, signal),
+    extract(session.video, src, start, duration, action, signal, range),
   );
   const tail = job.then(
     () => {},

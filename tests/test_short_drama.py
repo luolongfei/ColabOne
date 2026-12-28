@@ -564,3 +564,130 @@ def test_line_cue_requires_spoken_dialogue_and_known_cue():
     for cue in ("start", "after", "other"):
         with pytest.raises(ValueError):
             colabone_short_drama_request(request([scene(line_cue=cue)]))
+
+
+def test_motion_uses_video_slot_alongside_all_pictures_and_audio():
+    from server.short_drama import _variant
+
+    pictures = ["input_id:" + str(i) * 32 for i in range(9)]
+    sheets = ["input:pipeline.motion"] + ["input_id:" + c * 32 for c in "bcd"]
+    shot = scene(start_keyframe=pictures[0], end_keyframe=pictures[1], cast_images=pictures[2:],
+                 cast_image_names=["夏"] * 7, motion_sheets=sheets)
+    spec, ids = colabone_short_drama_request(request([shot], refs={"pipeline.motion": "a" * 32}))
+    s = spec.shots[0]
+    assert len(ids) == 13 and s.media() == pictures
+    with pytest.raises(ValueError, match="运动参考"):
+        colabone_h3_graph(spec, s, colabone_h3_models(81920), pictures)
+    graph = colabone_h3_graph(spec, s, colabone_h3_models(81920), pictures,
+                               motion_video="motion.mp4", audio_guide="track.wav")
+    params = graph["5"]["inputs"]
+    assert params["length"] == 124 and graph["6"]["inputs"]["noise_seed"] == shot["seed"]
+    assert params["ref_videos.ref_video_0"] == ["18", 0]
+    assert graph["18"] == {"class_type": "GetVideoComponents", "inputs": {"video": ["17", 0]}}
+    assert graph["17"] == {"class_type": "LoadVideo", "inputs": {"file": "motion.mp4"}}
+    assert not any("ref_video_audio" in k for k in params)
+    assert params["ref_images.ref_image_8"] == ["38", 0]
+    assert graph["16"]["inputs"]["positive"] == ["21", 0]
+    assert graph["16"]["inputs"]["audio"] == ["15", 0]
+    assert "<Video 1>" in params["prompt"] and "<Picture 9>" in params["prompt"]
+    only, _ = colabone_short_drama_request(request([scene(motion_sheets=["input_id:" + "e"*32]*4)]))
+    assert _variant(only.shots[0]) == "ref2va"
+    with pytest.raises(ValueError, match="独立运动参考"):
+        type(spec).model_validate({**spec.model_dump(), "quality": "final", "delivery": "h3_1080", "h3_confirmed": True})
+
+
+@pytest.mark.parametrize("seconds,ref,count", [
+    (1, "input_id:" + "a"*32, 2), (15, "input_id:" + "a"*32, 10),
+    (5, "input_id:" + "a"*32, 3), (5, "file:///input.mp4", 4), (5, "input:no_such_slot", 4),
+    (5, " ", 4), (5, "data:video/mp4;base64,AAAA", 4),
+])
+def test_motion_rejects_incomplete_or_external_media(seconds, ref, count):
+    with pytest.raises(ValueError):
+        colabone_short_drama_request(request([scene(duration_seconds=seconds, motion_sheets=[ref]*count)]))
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="offline ffmpeg binary required")
+def test_motion_tiles_native_timing_cache_and_cleanup(tmp_path):
+    store = ColabOneComfyWorkflowStore(tmp_path)
+    def upload(color):
+        data = io.BytesIO()
+        Image.new("RGB", (1920, 3456), color).save(data, "PNG")
+        return "input_id:" + store.save_input("page.png", base64.b64encode(data.getvalue()).decode())["id"]
+
+    first, last = upload("red"), upload("blue")
+    inputs = tmp_path / "stage"
+    inputs.mkdir()
+    def stage(name, data):
+        (inputs / name).write_bytes(data)
+        return name
+
+    seen = []
+    def execute(task, wf, graph, *, output_dir, **kw):
+        assert graph[kw["output_node_id"]]["class_type"] == "SaveVideo"
+        video = inputs / graph["17"]["inputs"]["file"]
+        assert video.is_file()
+        frames = subprocess.check_output([
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-vf", "fps=24,scale=1:1",
+            "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+        ])
+        assert len(frames) == 124*3 and frames[0] > 200
+        seen.append(frames[-3:])
+        if len(seen) == 2:
+            raise ValueError("sampling cancelled")
+        src = output_dir / "joint.mp4"
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-f", "lavfi", "-i", "anullsrc=r=48000",
+            "-shortest", "-c:v", "copy", "-c:a", "aac", str(src),
+        ], check=True)
+        return [{"path": str(src)}]
+
+    runner = ColabOneShortDramaRunner(SimpleNamespace(
+        store=store, runtime=SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 81920}),
+        ensure_template_ready=lambda *a, **kw: None, _stage_input_file=stage, io_in_dir=inputs,
+        _execute_single_prompt=execute,
+    ))
+    def run(sheets, aspect="9:16"):
+        req = request([scene(motion_sheets=sheets)], aspect=aspect)
+        runner.run(ColabOneTask("comfyui_run"), {"id": req.workflow_id, "name": "短剧片场"}, req)
+        assert not list(inputs.iterdir())
+
+    with pytest.raises(ValueError, match="画幅"):
+        run([first]*4, "16:9")
+    run([first, first, first, last])
+    run([first, first, first, upload("blue")])
+    assert len(seen) == 1 and seen[0][2] > 200
+    with pytest.raises(ValueError, match="sampling cancelled"):
+        run([first, first, last, first])
+    assert len(seen) == 2 and seen[1][0] > 200 and not list(inputs.iterdir())
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_short_drama_reads_saved_video_only(runtime, tmp_path, monkeypatch, saved):
+    from unittest.mock import Mock
+    from server import comfyui
+
+    # LoadVideo surfaces the silent input before the sampled audiovisual output.
+    outputs = {
+        "17": {"images": [{"filename": "rehearsal.mp4", "type": "input"}]},
+        "18": {"videos": [{"filename": "other.mp4", "type": "output"}]},
+        "14": {"images": [{"filename": "preview.mp4", "type": "temp"}]},
+    }
+    if saved:
+        outputs["14"]["images"].append({"filename": "film.mp4", "type": "output"})
+    http = Mock()
+    http.post.return_value.status_code = 200
+    http.post.return_value.json.return_value = {"prompt_id": "handoff"}
+    http.get.return_value.json.return_value = {"handoff": {"outputs": outputs}}
+    monkeypatch.setattr(runtime, "http", http)
+    monkeypatch.setattr(comfyui, "ColabOneComfyWsMonitor", Mock())
+    manager = comfyui.ColabOneComfyManager(runtime)
+    fetch = Mock()
+    monkeypatch.setattr(manager, "_fetch_output_to_path", fetch)
+    results = manager._execute_single_prompt(
+        ColabOneTask("comfyui_run"), {"id": "short-drama-h3", "name": "短剧片场"},
+        {"17": {"class_type": "LoadVideo"}, "14": {"class_type": "SaveVideo"}},
+        save_to_store=False, output_dir=tmp_path, output_node_id="14",
+    )
+    expected = ["film.mp4"] if saved else []
+    assert [item["filename"] for item in results] == expected
+    assert [call.args[1] for call in fetch.call_args_list] == expected

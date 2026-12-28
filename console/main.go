@@ -60,6 +60,7 @@ type ColabOneNavigateRequest struct {
 var ColabOneNavigateEvent = mygo.NewEvent[ColabOneNavigateRequest]("colabone-navigate")
 
 type ColabOneDesktop struct {
+	previs              colabOnePrevisJob
 	dramaLibrary     colabOneDramaLibrary
 	bridge           *colabOneBridge
 	winStore         *colabOneWindowStateStore

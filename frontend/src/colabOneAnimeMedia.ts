@@ -1,3 +1,5 @@
+import { colabOneDramaMotionSheets } from "./colabOneDramaMotionUpload";
+import { colabOneDramaMotionFrames } from "./colabOneDramaMotion";
 export class ColabOneAnimeRunScope {
   generation = 0;
   private prepared: {
@@ -51,6 +53,7 @@ export async function colabOneUploadAnimeEpisodeMedia(
   isCurrent: () => boolean,
   prefix: "anime" | "drama" = "anime",
   onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<{
   cleanPayload: Record<string, unknown>;
   extraInputs: Record<string, string>;
@@ -132,6 +135,20 @@ export async function colabOneUploadAnimeEpisodeMedia(
           unique.add(url.trim());
       }
     }
+    const videos = new Map<string, Map<number, string[]>>();
+    let total = unique.size;
+    for (const shot of cloned.shots) {
+      if (shot?.motion_video === undefined) continue;
+      const durations =
+        videos.get(shot.motion_video) ?? new Map<number, string[]>();
+      if (!durations.has(shot.duration_seconds)) {
+        durations.set(shot.duration_seconds, []);
+        total += Math.ceil(
+          colabOneDramaMotionFrames(shot.duration_seconds) / 36,
+        );
+      }
+      videos.set(shot.motion_video, durations);
+    }
     const queue = unique.values();
     let failed = false;
     let done = 0;
@@ -141,19 +158,44 @@ export async function colabOneUploadAnimeEpisodeMedia(
           const item = queue.next();
           if (item.done) return;
           await offloadIfDataUrl(item.value, "drama_reference", "png");
-          if (!failed) onProgress?.(++done, unique.size);
+          if (!failed) onProgress?.(++done, total);
         }
       } catch (e) {
         failed = true;
         throw e;
       }
     }
-    if (unique.size) onProgress?.(0, unique.size);
+    if (total) onProgress?.(0, total);
     const results = await Promise.allSettled(
       Array.from({ length: Math.min(3, unique.size) }, worker),
     );
     for (const result of results)
       if (result.status === "rejected") throw result.reason;
+
+    for (const shot of cloned.shots) {
+      if (shot?.motion_video === undefined) continue;
+      const source = shot.motion_video;
+      delete shot.motion_video;
+      const durations = videos.get(source)!;
+      const seconds = shot.duration_seconds;
+      let sheets = durations.get(seconds)!;
+      if (!sheets.length) {
+        sheets = await colabOneDramaMotionSheets(
+          source,
+          seconds,
+          cloned.aspect_ratio,
+          async (sheet) => {
+            const marker = await offloadIfDataUrl(sheet, "drama_motion", "png");
+            onProgress?.(++done, total);
+            return String(marker);
+          },
+          isCurrent,
+          signal,
+        );
+        durations.set(seconds, sheets);
+      }
+      shot.motion_sheets = sheets;
+    }
   }
 
   if (Array.isArray(cloned.scenes)) {

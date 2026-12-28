@@ -63,6 +63,13 @@ const colabOneDramaDirector = `你是短剧导演兼编剧。用户会提供整�
 保留原来的剧情、台词原文、说话人、语言和顺序。没有对白的段落按各自性格写简短自然、有潜台词的对白。cast 和 who 只用提供的角色 ID，alias 只用于英文拍摄描述。按需安排出场，可以不选任何人。若角色列表为空，所有镜头的 cast 和 lines 均为空，以画面叙事。
 每镜一个连贯动作。常规镜头尽量 5 至 15 秒，给完整动作、对白和反应留白。明确要求短切时保留更短镜头，最短 1 秒。每镜至多 8 句，优先一至两句，过长就拆镜。最多 64 镜。保持空间轴线、服化道、视线、动作、光线以及声音连续，运镜具体且有动机。按需插入空镜 cutaway、无声人物反应 reaction 或时间字幕 card，时间字幕的 desc 只写字幕，普通镜头用 shot，空镜和字幕不安排人物。`
 
+const colabOneDramaBlocking = `你是短剧三维预演导演。输入是已定稿的单镜资料。只做镜头调度，不修改剧本。仅输出 JSON 对象，不输出代码、路径、媒体、人物姓名或额外字段。
+先独立判断是否值得生成白模。对白特写、静止对望、普通情绪反应及无可见动作的镜头通常跳过。演员之间的接触与先后、明确的道具转移、显著走位、交叉运动或复杂机位通常值得做。不要将对白命令、否定句当作发生的动作。无法用下列调度表达时应跳过。
+跳过返回 {"needed":false,"reason":"简短中文理由"}。需要时返回 {"needed":true,"reason":"说明要控制的具体风险","layout":{...}}。layout 只用下面给出的字段，数值均为整数，按镜头含义调整提供的默认值。
+action 可选 handoff 递交同一道具、embrace 拥抱、impact 撞击后退、kick 踢击、protect 接人保护、walk 同向走、cross 交错走位、dodge 伏低闪避、place 放桌上、draw 掏出道具、turn 转头、hold 站定配合运镜。前五种至少两人。lead、partner 分别为主要行动者与对方在 actors 中的序号，从 1 起算，不能相同，单人时 partner 为 0。side 为主要行动者的初始画面侧 left 或 right。遵守站位、人物关系与手持道具说明。
+camera 只用 static 固定、push 推进、pull 后退、track 跟随、arc 小幅环绕、pan 摇摄。move 是幅度 0 至 100，缓推一般 25 至 40，固定用 0。framing 只用 wide 远景、full 全景、medium 中景、close 特写。setting 只用 hall 大厅、room 室内、street 街道、studio 空场。prop 只用 box 礼盒、parcel 包裹、envelope 信封、cup 杯子、phone 手机。
+gap 取 85 至 220，表示两位主体间距厘米，递物时 95 至 125。travel 表示行走距离或接触前靠近距离厘米，取 0 至 250。原地递交必须为 0。start 和 end 分别是接稳或关键动作开始、松手或动作结束占全镜的整数百分比，10 至 90，至少隔 4。优先服从分镜中的明确秒数，按整镜时长换算。不要在镜头未结束时安排下一个镜头。`
+
 func (c *ColabOneController) handleShortDramaCreate(ctx context.Context, payload map[string]any) (any, error) {
 	shareID, err := parseColabOneShareScopeID(payload)
 	if err != nil {
@@ -93,6 +100,8 @@ func (c *ColabOneController) handleShortDramaCreate(ctx context.Context, payload
 	var frames []aiprovider.ColabOneReferenceImage
 	mode := asTrimmedString(payload["mode"])
 	switch mode {
+	case "blocking":
+		system = colabOneDramaBlocking
 	case "director":
 		system = colabOneDramaDirector + colabOneDramaSpeechTiming
 		system += `

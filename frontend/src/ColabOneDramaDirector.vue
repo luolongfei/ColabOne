@@ -6,6 +6,7 @@ import {
   PhCheckCircle,
   PhEye,
   PhFilmSlate,
+  PhVideoCamera,
   PhGear,
   PhNotePencil,
   PhPlay,
@@ -36,11 +37,13 @@ const props = defineProps<{
   canReview: boolean;
   hasShots: boolean;
   hasCast: boolean;
+  previs?: boolean;
   active: boolean;
   open: boolean;
 }>();
 const emit = defineEmits<{
   toggle: [];
+  stage: [];
   settings: [];
   score: [mode: "off" | "auto"];
   run: [wish: string, mode: Mode, autoRetake: boolean];
@@ -251,6 +254,15 @@ function shortcut(event: KeyboardEvent) {
             <PhNotePencil />编排分镜
           </button>
           <button
+            v-if="previs"
+            class="co-btn co-small"
+            :disabled="blocked || !!wish.trim()"
+            title="检查现有分镜，按需在本机生成白模，不拍摄"
+            @click="emit('stage')"
+          >
+            <PhVideoCamera />分镜预演
+          </button>
+          <button
             class="co-btn co-small"
             :class="{ 'co-primary': primary === 'draft' }"
             :disabled="!canDraft"
@@ -271,6 +283,9 @@ function shortcut(event: KeyboardEvent) {
             <PhEye />只审当前初剪
           </button>
         </div>
+        <p v-if="previs" class="co-hint">
+          导演逐镜判断走位和运镜，需白模的镜头会先停下等你确认。
+        </p>
         <label
           v-if="canShoot && !active && scoreChoice"
           class="co-director-permission"

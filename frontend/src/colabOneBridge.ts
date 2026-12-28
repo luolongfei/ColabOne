@@ -291,6 +291,26 @@ export interface ColabOneOutputShareSummary {
   source_workflow_share_label?: string;
 }
 
+/** The only data that crosses into Blender. Actor numbers are one-based in cast order. */
+export interface ColabOnePrevisPlan {
+  seconds: number;
+  portrait: boolean;
+  count: number;
+  lead: number;
+  partner: number;
+  action: string;
+  side: string;
+  camera: string;
+  framing: string;
+  setting: string;
+  prop: string;
+  gap: number;
+  travel: number;
+  move: number;
+  start: number;
+  end: number;
+}
+
 /** ColabOneRollbackVersion describes a recent older release available for rollback. */
 export interface ColabOneRollbackVersion {
   version: string;
@@ -640,6 +660,7 @@ export const ColabOneDesktop = {
    * cached preview from memory.
    */
   applyMigrationPreview: bind<[ColabOneMigrationApplyRequest], ColabOneMigrationApplyResult>("ColabOneDesktop.ApplyMigrationPreview", (req: ColabOneMigrationApplyRequest) => [req]),
+  cancelDramaPrevis: bind<[string], void>("ColabOneDesktop.CancelDramaPrevis", (id: string) => [id]),
   /**
    * CancelMigrationSession discards any pending picked file or decrypted preview
    * held in desktop memory when the user closes or cancels the Migration modal.
@@ -680,6 +701,8 @@ export const ColabOneDesktop = {
    * reusing the image key across immutable shot versions.
    */
   dramaLibraryPhoto: bind<[string], string>("ColabOneDesktop.DramaLibraryPhoto", (id: string) => [id]),
+  /** DramaPrevis runs a single fixed renderer, exclusively from the native main page. */
+  dramaPrevis: bind<[string, ColabOnePrevisPlan], string>("ColabOneDesktop.DramaPrevis", (id: string, plan: ColabOnePrevisPlan) => [id, plan]),
   /**
    * ExportMigrationFile validates selections and password, opens the native Save
    * dialog, encrypts the selected modules in-process with Argon2id + AES-256-GCM,

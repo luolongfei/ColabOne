@@ -1,3 +1,4 @@
+import { colabOneDramaMotionIssue } from "./colabOneDramaMotion";
 import {
   colabOneDramaCast,
   colabOneDramaVisual,
@@ -153,6 +154,7 @@ function recordShot(
     shot.firstFrame && "首帧",
     shot.lastFrame && "尾帧",
     shot.image && "构图",
+    shot.motion?.enabled && "运动参考",
   ].filter(Boolean);
   const images = isCard ? 0 : colabOneDramaFrameCount(shot) + refs.length;
   const camera = colabOneDramaCameraFor(shot)?.name || shot.camera;
@@ -165,6 +167,8 @@ function recordShot(
   const description =
     shot.desc.trim() || (isCard ? "" : colabOneDramaFramePrompt(shot));
   const issues: string[] = [];
+  const motionIssue = colabOneDramaMotionIssue(shot, plan);
+  if (motionIssue) issues.push(motionIssue);
   if (!description) issues.push(isCard ? "缺少字幕" : "缺少画面描述");
   if (action.length > 4000) issues.push("画面说明太长，请拆镜");
   if (participants.some((id) => !role(id))) issues.push("请重新选择角色");

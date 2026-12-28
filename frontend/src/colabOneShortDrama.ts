@@ -1,4 +1,9 @@
 import {
+  colabOneDramaMotionIssue,
+  type ColabOneDramaMotion,
+  type ColabOneDramaBeatRange,
+} from "./colabOneDramaMotion";
+import {
   colabOneDramaMusic,
   type ColabOneDramaMusic,
   type ColabOneDramaMusicCue,
@@ -84,6 +89,9 @@ export interface ColabOneDramaShot {
   image: string;
   firstFrame?: string;
   lastFrame?: string;
+  motion?: ColabOneDramaMotion;
+  stage?: import("./colabOneDramaStage").ColabOneDramaStage;
+  beatRange?: ColabOneDramaBeatRange;
   excludeCast?: boolean;
   priority: Record<string, string>;
   views?: Record<string, string[]>;
@@ -251,12 +259,23 @@ export function colabOneDramaMatches(
         p.shots,
         p.shots.map((s) => colabOneDramaRefs(s, p.roles)),
       ],
-      (k, v) =>
-        ["locked", "split", "memo", "review", "photoLabels", "music"].includes(
-          k,
+      (k, v) => {
+        if (k === "motion") return v?.enabled ? v.key : undefined;
+        if (
+          [
+            "stage",
+            "beatRange",
+            "locked",
+            "split",
+            "memo",
+            "review",
+            "photoLabels",
+            "music",
+          ].includes(k)
         )
-          ? undefined
-          : v,
+          return undefined;
+        return v;
+      },
     );
   return edit(a) === edit(b);
 }
@@ -480,6 +499,10 @@ export function colabOneDramaInsert(
       split: undefined,
     };
     // An insert splits the timeline, not the meaning of its outer endpoints.
+    // The original rehearsal covers the unsplit shot.
+    delete right.motion;
+    delete right.stage;
+    delete right.beatRange;
     delete right.firstFrame;
     delete left.lastFrame;
     middle.split = { left: left.id, right: right.id, duration: left.seconds };
@@ -523,7 +546,14 @@ export function colabOneDramaRemove(p: ColabOneDramaProject, idx: number) {
     !b.firstFrame &&
     a.lines.length + b.lines.length <= 8 &&
     a.seconds + b.seconds === Math.max(2, s.split.duration) &&
-    template(a) === template(b)
+    // Only the left half retains the original rehearsal. A newly rehearsed
+    // right half is a separate edit and must survive removing the insert.
+    template({
+      ...a,
+      motion: undefined,
+      stage: undefined,
+      beatRange: undefined,
+    }) === template(b)
   ) {
     if (b.lastFrame) a.lastFrame = b.lastFrame;
     a.lines.push(...b.lines);
@@ -809,6 +839,8 @@ export function colabOneDramaPayload(
   const localized = directions.some(Boolean);
   const shots = plan.shots.map((s, i) => {
     const prefix = "第 " + (i + 1) + " 镜";
+    const motionIssue = colabOneDramaMotionIssue(s, plan);
+    if (motionIssue) throw new Error(prefix + motionIssue);
     const direction = s.desc.trim() || colabOneDramaFramePrompt(s);
     if (!direction)
       throw new Error(prefix + "请写画面描述，或加一张首帧、尾帧。");
@@ -864,6 +896,7 @@ export function colabOneDramaPayload(
             : "",
       end_keyframe: s.lastFrame ? photo(s.lastFrame) : undefined,
       scene_image: s.image ? photo(s.image) : undefined,
+      ...(s.motion?.enabled && { motion_video: photo(s.motion.key) }),
       offscreen: s.excludeCast || undefined,
       cast_images: refs.map((r) => photo(r.photo)),
       cast_image_names: refs.map((r) => alias(r.name)),

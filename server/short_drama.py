@@ -25,6 +25,7 @@ from server.short_drama_music import colabone_drama_score
 from server.short_drama_regen import colabone_drama_regenerate
 from server.short_drama_sr import COLABONE_DRAMA_SR_REVISION, colabone_drama_super_resolve
 
+COLABONE_H3_VIDEO_NODE = "14"
 COLABONE_H3_REVISION = "7361244d1a5a44bb6d1b3e72b9b2fe3d7bba968e"
 COLABONE_H3_WEIGHTS = {
     "diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors": (
@@ -63,7 +64,7 @@ COLABONE_H3_WEIGHTS = {
 def _variant(shot: ColabOneShortDramaShot) -> str:
     # The FL checkpoint also implements T2VA. Never send an empty set of
     # references to the reference-only checkpoint.
-    return "ref2va" if shot.scene_image or shot.cast_images else "fl2va"
+    return "ref2va" if shot.scene_image or shot.cast_images or shot.motion_sheets else "fl2va"
 
 
 def colabone_h3_models(vram_mib: int, variant: str = "ref2va") -> list[dict]:
@@ -216,12 +217,21 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
         tasks = []
         if anchors:
             tasks.append("keyframe completion")
-        if subjects:
+        if subjects or shot.motion_sheets:
             tasks.append("reference generation")
-        sources = ", ".join([*anchors.values(), *subjects.values()])
+        sources = [*anchors.values(), *subjects.values()]
+        if shot.motion_sheets:
+            sources.append("<Video 1>")
+            definitions.append("<Video 1> is a silent blocking rehearsal for [Shot 1].")
+            instruction = ("<Video 1>: follow only staging, movement timing, contact order and camera path. "
+                           "Replace the mannequins and scenery with the described people and setting.")
+            if subjects:
+                instruction += " Keep identities and costumes from the pictures."
+            retention.append(instruction)
+        source_text = ", ".join(sources)
         sections.extend([
             "subject_definitions:\n" + "\n".join(definitions),
-            f"summary: [{' + '.join(tasks)}] {duration} Follow the defined roles of {sources}.",
+            f"summary: [{' + '.join(tasks)}] {duration} Follow the defined roles of {source_text}.",
             "retention_analysis:\n" + "\n".join(retention),
         ])
         opening = style or "Keep the scene's lighting, color palette and spatial perspective consistent."
@@ -285,20 +295,21 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
 def _frames(shot: ColabOneShortDramaShot, delivery: str = "") -> int:
     # Both H3 nodes support 17k+5 frames. A five-second minimum for short
     # reference shots can put the punchline entirely outside the edited cut.
-    n = shot.duration_seconds * 24
     # Official regeneration needs the untouched H3 output, at least 107
     # frames. The editor maps both ends back to the requested shot length.
-    native = n + (5 - n) % 17
+    native = shot.native_frames()
     return max(107, native) if delivery == "h3_1080" else native
 
 
 def colabone_h3_graph(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot,
                       models: list[dict], images: list[str], *, audio_guide: str = "",
-                      ref_image_size: str = "match") -> dict:
+                      ref_image_size: str = "match", motion_video: str = "") -> dict:
     """Native ComfyUI audiovisual graph. Both decoders consume the joint latent."""
     dit, encoder, video_vae, audio_vae = [Path(m["path"]).name for m in models]
     w, h = _dimensions(spec)
     frames = _frames(shot, spec.delivery)
+    if bool(shot.motion_sheets) != bool(motion_video):
+        raise ValueError("本镜运动参考与预演文件不一致")
     if len(images) != len(shot.media()):
         raise ValueError("分镜参考图与上传素材数量不一致")
     graph: dict[str, dict] = {}
@@ -324,6 +335,9 @@ def colabone_h3_graph(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot
         # AddGuide pins a frame in time but is invisible to the text encoder.
         # Share the existing LoadImage nodes with the numbered reference slots.
         refs = {f"ref_images.ref_image_{i}": image for i, image in enumerate(loaders)}
+        if motion_video:
+            movie = node("17", "LoadVideo", file=motion_video)
+            refs["ref_videos.ref_video_0"] = node("18", "GetVideoComponents", video=movie)
         conditioning = node("5", "MiniMaxH3ReferenceToVideo", **params, audio_vae=audio,
                             ref_image_size=ref_image_size, **refs)
         # The edit maps the first and last sampled frames to the shot boundaries.
@@ -345,7 +359,7 @@ def colabone_h3_graph(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot
     pixels = node("11", "VAEDecode", samples=samples, vae=video)
     sound = node("12", "VAEDecodeAudio", samples=samples, vae=audio)
     movie = node("13", "CreateVideo", images=pixels, audio=sound, fps=24.0)
-    node("14", "SaveVideo", video=movie, format="mp4", filename_prefix="video/ColabOne_H3",
+    node(COLABONE_H3_VIDEO_NODE, "SaveVideo", video=movie, format="mp4", filename_prefix="video/ColabOne_H3",
          **{"format.codec": "auto"})
     return graph
 
@@ -357,6 +371,8 @@ def colabone_h3_progress(event: dict) -> dict:
     label, fraction = "准备拍摄", 0.02
     if phase == "done":
         label, fraction = "本镜拍摄完成", 1.0
+    elif node in ("LoadVideo", "GetVideoComponents"):
+        label, fraction = "读取运动参考", 0.07
     elif node == "LoadAudio":
         label, fraction = "读取初剪原声", 0.08
     elif node in ("MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "MiniMaxH3AddGuide"):
@@ -374,6 +390,24 @@ def colabone_h3_progress(event: dict) -> dict:
     elif node in ("CreateVideo", "SaveVideo"):
         label, fraction = "保存本镜", 0.97
     return {**event, "node_title": label, "fraction": fraction, "step": None, "max_steps": None}
+
+
+def _motion_video(task: Any, ffmpeg: str, sheets: list[Path], frames: int, work: Path) -> bytes:
+    # The desktop samples both endpoints into 6x6 sheets. Only normalized
+    # image assets reach this directory, never a client container or path.
+    with tempfile.TemporaryDirectory(dir=work) as name:
+        folder = Path(name)
+        for i, path in enumerate(sheets):
+            task.check()
+            shutil.copyfile(path, folder / f"page-{i:02d}.png")
+        dst = folder / "motion.mp4"
+        _run_ffmpeg_command([
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-framerate", "2/3", "-i", str(folder / "page-%02d.png"),
+            "-vf", "untile=6x6,setsar=1", "-frames:v", str(frames), "-an",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p", str(dst),
+        ], task, folder / "motion.log")
+        return dst.read_bytes()
 
 
 def _guide_audio(task: Any, ffmpeg: str, draft: Path, shot: ColabOneShortDramaShot, work: Path,
@@ -455,6 +489,9 @@ def _take_key(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot, models
         shot.take, shot.duration_seconds, bool(shot.start_keyframe), bool(shot.end_keyframe),
         bool(shot.scene_image), digests,
     ]
+    if shot.motion_sheets:
+        # Only v2 guarantees the sampled take came from SaveVideo.
+        key.append({"motion_v2": len(shot.motion_sheets)})
     if not legacy and shot.kind != "card":
         key.append({"fit_frames": _frames(shot, spec.delivery), "steps": _steps(quality, shot), "ref_image_size": ref_image_size})
     return key
@@ -466,7 +503,7 @@ def _approved_draft(cache: Path, spec: ColabOneShortDramaSpec, shot: ColabOneSho
     draft = _cached_clip(cache, _take_key(spec, shot, models, digests, "draft"))
     if draft.is_file() and not draft.is_symlink() and draft.stat().st_size:
         return draft
-    if shot.line_cue:
+    if shot.line_cue or shot.motion_sheets:
         # Earlier formats did not bind the first line to an action beat.
         return None
     # Older clients also sampled text-only shots with the reference checkpoint.
@@ -516,6 +553,7 @@ def _has_clip(path: Path) -> bool:
 class _Take:
     shot: ColabOneShortDramaShot
     media: list[str]
+    motion: list[Path]
     models: list[dict]
     base: Path
     output: Path
@@ -617,7 +655,7 @@ class ColabOneShortDramaRunner:
             raise RuntimeError("远端缺少 ffmpeg，无法剪辑短剧")
         files: dict[str, Path] = {}
         digests: dict[str, str] = {}
-        pixels: dict[str, int] = {}
+        sizes: dict[str, tuple[int, int]] = {}
         for uid in ids:
             task.check()
             _, path = self.comfy.store.input_file(uid)
@@ -625,7 +663,7 @@ class ColabOneShortDramaRunner:
                 raise ValueError("短剧参考素材必须为已上传的图片")
             files[uid] = path
             with Image.open(path) as image:
-                pixels[uid] = image.width * image.height
+                sizes[uid] = image.size
             with path.open("rb") as stream:
                 digests[uid] = hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -641,11 +679,19 @@ class ColabOneShortDramaRunner:
         pending: dict[int, str] = {}
         takes: list[_Take] = []
         native_spec = spec.model_copy(update={"delivery": "", "h3_confirmed": False})
+        sheet_size = (1920, 3456) if spec.aspect_ratio == "9:16" else (3456, 1920)
+
+        def resolve(ref: str) -> str:
+            return req.inputs[ref[6:]] if ref.startswith("input:") else ref[9:]
+
         for index, shot in enumerate(spec.shots, 1):
-            media = [req.inputs[r[6:]] if r.startswith("input:") else r[9:] for r in shot.media()]
+            media = [resolve(ref) for ref in shot.media()]
+            motion = [resolve(ref) for ref in shot.motion_sheets]
+            if any(sizes[mid] != sheet_size for mid in motion):
+                raise ValueError(f"第 {index} 镜运动参考画幅不匹配，请重新同步预演")
             models = colabone_h3_models(memory, _variant(shot)) if shot.kind != "card" else []
-            refs = [digests[mid] for mid in media]
-            size = _reference_size(spec.quality, shot, memory, [pixels[mid] for mid in media])
+            refs = [digests[mid] for mid in (*media, *motion)]
+            size = _reference_size(spec.quality, shot, memory, [sizes[m][0] * sizes[m][1] for m in media])
             fingerprint = _take_key(spec, shot, models, refs, spec.quality, size)
             draft = None
             if spec.reuse_draft_audio and shot.kind != "card":
@@ -679,7 +725,7 @@ class ColabOneShortDramaRunner:
                 # The official first/last frame mode excludes reference audio.
                 # The local edit still honors the approved soundtrack.
                 guide = None
-            takes.append(_Take(shot, media, models, base, output, draft, size, guide))
+            takes.append(_Take(shot, media, [files[m] for m in motion], models, base, output, draft, size, guide))
 
         with tempfile.TemporaryDirectory(dir=cache) as temp:
             work = Path(temp)
@@ -716,8 +762,15 @@ class ColabOneShortDramaRunner:
                         detail = f" · 参考尺寸 {size}" if _variant(shot) == "ref2va" else ""
                         task.note(f"{label} · H3 {_variant(shot).upper()} · {len(media)} 张图"
                                   f" · {_steps(spec.quality, shot)} 步{detail}")
-                        guide = ""
+                        guide = video = ""
                         try:
+                            if take.motion:
+                                task.update(message=f"{label} · 准备运动参考")
+                                video = self.comfy._stage_input_file(
+                                    f"drama-{uuid.uuid4().hex}.mp4",
+                                    _motion_video(task, ffmpeg, take.motion, _frames(shot), work),
+                                )
+                                task.note(f"{label} · 运动参考 {_frames(shot)} 帧 · 24 fps · 静音")
                             if take.guide:
                                 task.update(message=f"{label} · 准备初剪原声")
                                 guide = self.comfy._stage_input_file(
@@ -725,14 +778,16 @@ class ColabOneShortDramaRunner:
                                     _guide_audio(task, ffmpeg, take.guide, shot, work, spec.delivery),
                                 )
                             graph = colabone_h3_graph(spec, shot, models, [uploaded[m] for m in media],
-                                                       audio_guide=guide, ref_image_size=size)
+                                                       audio_guide=guide, ref_image_size=size, motion_video=video)
                             outputs = self.comfy._execute_single_prompt(
                                 task, wf, graph, segment_label=label, save_to_store=False, output_dir=work,
+                                output_node_id=COLABONE_H3_VIDEO_NODE,
                                 progress_range=(begin, end - 0.02 / count), progress_mapper=colabone_h3_progress,
                             )
                         finally:
-                            if guide:
-                                (self.comfy.io_in_dir / guide).unlink(missing_ok=True)
+                            for staged in (video, guide):
+                                if staged:
+                                    (self.comfy.io_in_dir / staged).unlink(missing_ok=True)
                         src = next((Path(o["path"]) for o in outputs if str(o["path"]).lower().endswith(".mp4")), None)
                         if not src:
                             raise RuntimeError(f"{label} 未返回视频")

@@ -1,3 +1,7 @@
+import {
+  colabOneDramaOpenMotion,
+  colabOneDramaCloseMotion,
+} from "./colabOneDramaMotionUpload";
 import { isColabOneDesktopRuntime } from "./api";
 import { ColabOneDesktop, type ColabOneDramaInboxFile } from "./colabOneBridge";
 import {
@@ -18,6 +22,12 @@ export async function colabOneCheckDramaPhotos(
   const urls = Object.values(photos);
   for (const [i, url] of urls.entries()) {
     if (cancelled()) return;
+    if (url.startsWith("data:video/")) {
+      progress?.("正在检查白模视频 · " + (i + 1) + "/" + urls.length);
+      const clip = await colabOneDramaOpenMotion(url);
+      colabOneDramaCloseMotion(clip);
+      continue;
+    }
     progress?.("正在检查工程图片 · " + (i + 1) + "/" + urls.length);
     const image = new Image();
     image.src = url;

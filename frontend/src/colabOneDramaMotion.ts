@@ -1,0 +1,175 @@
+import type {
+  ColabOneDramaPlan,
+  ColabOneDramaShot,
+} from "./colabOneShortDrama";
+import { colabOneDramaBeatFor, colabOneDramaBeats } from "./colabOneDramaBeats";
+
+export type ColabOneDramaBeatRange = [number, number];
+export type ColabOneDramaMotion = {
+  key: string;
+  label: string;
+  enabled: boolean;
+  generated?: boolean;
+  source: string;
+};
+
+export function colabOneDramaMotionSource(
+  s: ColabOneDramaShot,
+  p: ColabOneDramaPlan,
+) {
+  const cast = new Set([...s.cast, ...s.lines.map((l) => l.who)]);
+  const setup = s.setup;
+  return JSON.stringify([
+    p.format,
+    s.seconds,
+    s.kind,
+    s.scene,
+    s.desc,
+    s.camera,
+    s.frame,
+    s.continuity,
+    !!s.excludeCast,
+    p.roles.filter((r) => cast.has(r.id)).map((r) => r.name),
+    setup?.blockingBeat,
+    setup?.initiator,
+    setup?.recipient,
+    setup?.blocking,
+    setup?.props,
+    setup?.propContinuity,
+    setup?.cameraGuide,
+    setup?.lens,
+    setup?.angle,
+    setup?.composition,
+  ]);
+}
+
+export function colabOneDramaStageKey(
+  s: ColabOneDramaShot,
+  p: ColabOneDramaPlan,
+) {
+  const v = s.stage?.layout;
+  return JSON.stringify([
+    colabOneDramaMotionSource(s, p),
+    v && [
+      v.count,
+      v.seconds,
+      v.portrait,
+      v.lead,
+      v.partner,
+      v.action,
+      v.side,
+      v.camera,
+      v.framing,
+      v.setting,
+      v.prop,
+      v.gap,
+      v.travel,
+      v.move,
+      v.start,
+      v.end,
+    ],
+  ]);
+}
+export function colabOneDramaStageReady(
+  s: ColabOneDramaShot,
+  p: ColabOneDramaPlan,
+) {
+  return (
+    !!s.motion?.generated &&
+    !!s.stage &&
+    s.stage.source === colabOneDramaMotionSource(s, p) &&
+    s.motion.source === colabOneDramaStageKey(s, p)
+  );
+}
+export function colabOneDramaMotionIssue(
+  s: ColabOneDramaShot,
+  p: ColabOneDramaPlan,
+) {
+  if (s.stage?.use || (s.motion?.generated && s.motion.enabled)) {
+    if (!s.stage?.use || !colabOneDramaStageReady(s, p))
+      return "分镜或调度已变更，请重新生成白模或跳过本镜预演。";
+    if (!s.motion?.enabled) return "请先预览并确认本镜白模，或选择跳过。";
+    return "";
+  }
+  if (!s.motion?.enabled) return "";
+  if (s.kind === "card" || s.seconds < 2 || s.seconds > 14)
+    return "运动参考仅用于 2 至 14 秒的非字幕镜头。";
+  if (s.motion.source !== colabOneDramaMotionSource(s, p))
+    return "镜头已变更，请重新确认白模或关闭运动参考。";
+  return "";
+}
+
+export function colabOneDramaMotionData(url: unknown): url is string {
+  return (
+    typeof url === "string" &&
+    url.length <= 16 * 1024 * 1024 + 32 &&
+    /^data:video\/(?:mp4|webm);base64,[A-Za-z0-9+/]+={0,2}$/.test(url)
+  );
+}
+
+// The interval is an editorial target. Observed action still has to be verified.
+const windows: Record<string, ColabOneDramaBeatRange> = {
+  道具交接: [47, 58],
+  撞击脱身: [32, 45],
+  踢击解围: [33, 46],
+  接人保护: [43, 56],
+  视线反应: [25, 36],
+  拔出道具: [38, 57],
+  放下道具: [53, 63],
+};
+
+// A reviewed rehearsal can supply a prop beat even when the prose alone
+// did not match a pattern. Keep the original script and direction intact.
+export function colabOneDramaMotionBeat(shot: ColabOneDramaShot) {
+  if (shot.motion?.generated && shot.stage?.use) {
+    const action = shot.stage.layout.action;
+    const name =
+      action === "handoff"
+        ? "道具交接"
+        : action === "draw"
+          ? "拔出道具"
+          : action === "place"
+            ? "放下道具"
+            : "";
+    if (name) return colabOneDramaBeats.find((b) => b.name === name);
+  }
+  return colabOneDramaBeatFor(shot);
+}
+
+export function colabOneDramaBeatRange(
+  shot: ColabOneDramaShot,
+): ColabOneDramaBeatRange | undefined {
+  if (shot.beatRange) return shot.beatRange;
+  if (shot.motion?.generated && shot.stage?.use) {
+    const { start, end } = shot.stage.layout;
+    return [start, end];
+  }
+  const name = colabOneDramaBeatFor(shot)?.name;
+  if (name) return windows[name];
+  if (shot.motion) return [40, 60] as ColabOneDramaBeatRange;
+}
+
+export function colabOneDramaMotionFrames(seconds: number) {
+  const frames = seconds * 24;
+  return frames + ((5 - (frames % 17) + 17) % 17);
+}
+
+export function colabOneDramaBeatTimes(
+  seconds: number,
+  range: ColabOneDramaBeatRange,
+) {
+  const [a, b] = range.map((t) => (seconds * t) / 100);
+  const lead = Math.min(seconds * 0.046, a * 0.25);
+  const tail = Math.min(seconds * 0.06, (seconds - b) * 0.25);
+  return [
+    Math.min(0.03, a * 0.12),
+    a * 0.25,
+    a * 0.6,
+    a - lead,
+    a + (b - a) * 0.18,
+    b - (b - a) * 0.27,
+    b + tail,
+    b + (seconds - b) * 0.55,
+    seconds - Math.min(0.06, (seconds - b) * 0.15),
+  ].map((t) => Number(t.toFixed(2)));
+}

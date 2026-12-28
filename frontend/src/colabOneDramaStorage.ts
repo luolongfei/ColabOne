@@ -9,7 +9,12 @@ function photoKeys(desk: ColabOneDramaDesk) {
   function include(plan: ColabOneDramaPlan) {
     for (const role of plan.roles) for (const key of role.photos) keys.add(key);
     for (const shot of plan.shots) {
-      for (const key of [shot.image, shot.firstFrame, shot.lastFrame])
+      for (const key of [
+        shot.image,
+        shot.firstFrame,
+        shot.lastFrame,
+        shot.motion?.key,
+      ])
         if (key) keys.add(key);
     }
   }

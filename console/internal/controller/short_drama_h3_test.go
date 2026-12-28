@@ -265,3 +265,15 @@ func TestShortDramaHDWithoutCredentials(t *testing.T) {
 		t.Fatalf("got %d runs", runs)
 	}
 }
+
+func TestColabOneDramaOfficialRejectsIndependentMotionBeforeAuthorization(t *testing.T) {
+	for _, field := range []string{`"motion_sheets":["input:pipeline.motion"]`, `"motion_video":"local"`} {
+		raw := strings.TrimSuffix(dramaTestPaid, "}") + `,"shots":[{` + field + `}]}`
+		if _, err := colabOneDramaDelivery(raw); err == nil || !strings.Contains(err.Error(), "运动参考") {
+			t.Fatalf("unexpected result %v", err)
+		}
+		if _, err := colabOneDramaDelivery(strings.TrimSuffix(dramaTestSR, "}") + `,"shots":[{` + field + `}]}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

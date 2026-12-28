@@ -60,6 +60,18 @@ import {
 import ColabOneDramaDeliveryPanel from "./ColabOneDramaDelivery.vue";
 import ColabOneDramaProjects from "./ColabOneDramaProjects.vue";
 import ColabOneDramaFrames from "./ColabOneDramaFrames.vue";
+import ColabOneDramaBeatStrip from "./ColabOneDramaBeatStrip.vue";
+import ColabOneDramaMotion from "./ColabOneDramaMotion.vue";
+import {
+  colabOneDramaMotionSource,
+  colabOneDramaMotionIssue,
+} from "./colabOneDramaMotion";
+import { ColabOneDesktop } from "./colabOneBridge";
+import { colabOneStageShots } from "./colabOneDramaStage";
+import {
+  colabOneDramaOpenMotion,
+  colabOneDramaCloseMotion,
+} from "./colabOneDramaMotionUpload";
 import ColabOneDramaCastPreview from "./ColabOneDramaCastPreview.vue";
 import ColabOneDramaCameras from "./ColabOneDramaCameras.vue";
 import {
@@ -373,6 +385,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   disposed = true;
+  stageRun.value?.abort();
   directorRun.value?.abort();
   catalog.close();
   clearTimeout(toastTimer);
@@ -547,6 +560,20 @@ function exportProject() {
   } catch (e) {
     fail(e);
   }
+}
+function attachMotion(data: string, label: string) {
+  const shot = s.value;
+  if (!shot || shot.locked || shot.kind === "card") return;
+  checkpoint();
+  const key = colabOneDramaId();
+  photos[key] = data;
+  delete shot.stage;
+  shot.motion = {
+    key,
+    label,
+    enabled: false,
+    source: colabOneDramaMotionSource(shot, p.value),
+  };
 }
 function photo(id: string) {
   if (!photos[id]) throw new Error("找不到参考图，请重新上传。");
@@ -953,6 +980,7 @@ const roleOptions = computed(() =>
 async function create(
   mode:
     | "director"
+    | "blocking"
     | "direction"
     | "dialogue"
     | "profile"
@@ -1088,6 +1116,7 @@ async function arrange(useAI = true) {
         ? "已编排 " + shots.length + " 镜，可直接修改"
         : "已按原文整理，未调用 AI",
     );
+    if (useAI && nativeStage.value) await stageCurrent("auto");
   } catch (e) {
     fail(e);
   } finally {
@@ -1537,6 +1566,24 @@ function frameAt(sec: number, shots: ColabOneDramaShot[]) {
   };
 }
 const frame = computed(() => frameAt(previewTime.value, scenes.value));
+const rehearsal = ref<HTMLVideoElement>();
+function syncRehearsal() {
+  const clip = rehearsal.value;
+  if (!clip || !clip.readyState || !Number.isFinite(clip.duration)) return;
+  const { sh, progress } = frame.value;
+  const at = Math.min(
+    progress * clip.duration,
+    Math.max(0, clip.duration - 1 / 24),
+  );
+  if (!playing.value || Math.abs(at - clip.currentTime) > 0.15)
+    clip.currentTime = at;
+  if (!playing.value) clip.pause();
+  else if (clip.paused && progress < 1) {
+    clip.playbackRate = Math.min(8, Math.max(0.25, clip.duration / sh.seconds));
+    void clip.play().catch(() => {});
+  }
+}
+watch([previewTime, playing], syncRehearsal, { flush: "post" });
 let timer = 0;
 function stopPreview() {
   clearInterval(timer);
@@ -1587,6 +1634,16 @@ function toggleFrames() {
     pauseReview();
     playhead.value = video.value.currentTime;
   }
+}
+function seekBeat(seconds: number) {
+  const player = video.value;
+  if (!player?.readyState || compareAt) return;
+  pauseReview();
+  inspectFrames.value = !singleReview.value;
+  const start = singleReview.value
+    ? 0
+    : lengthOf(p.value.shots.slice(0, p.value.index));
+  playhead.value = player.currentTime = start + seconds;
 }
 function stepFrame(by: number) {
   const player = video.value;
@@ -1686,7 +1743,11 @@ const supportsHD = computed(
     !!props.state.runtime.capabilities?.includes("comfyui_short_drama_1080p"),
 );
 const officialAllowed = computed(
-  () => !props.share && props.allowExternal && isColabOneDesktopRuntime(),
+  () =>
+    !props.share &&
+    props.allowExternal &&
+    isColabOneDesktopRuntime() &&
+    !p.value.shots.some((sh) => sh.motion?.enabled),
 );
 const selectedDelivery = ref<ColabOneDramaDelivery>();
 const deliveryPanel = ref<InstanceType<typeof ColabOneDramaDeliveryPanel>>();
@@ -1962,11 +2023,20 @@ async function download() {
       fail(e);
     }
 }
+const supportsMotion = computed(
+  () =>
+    !!props.state.runtime.capabilities?.includes("comfyui_short_drama_motion"),
+);
+const motionOutdated = computed(
+  () => props.state.runtime.state === "ready" && !supportsMotion.value,
+);
 const needsUpgrade = computed(
   () =>
     props.state.runtime.state === "ready" &&
     props.state.runtime.capabilities?.length &&
     (!props.state.runtime.capabilities.includes("comfyui_short_drama_h3") ||
+      (!supportsMotion.value &&
+        p.value.shots.some((sh) => sh.motion?.enabled)) ||
       (p.value.shots.some(
         (sh) => sh.firstFrame || sh.lastFrame || sh.image || sh.excludeCast,
       ) &&
@@ -2135,6 +2205,13 @@ async function shoot(
   busy.value = "正在准备参考图";
   try {
     const plan = execution?.replacements?.plan ?? trialPlan(pass);
+    const motion = plan.shots.some((sh) => sh.motion?.enabled);
+    if (motion && !supportsMotion.value)
+      throw new Error("请先热更新远端服务，或关闭运动参考后拍摄。");
+    if (motion && paid)
+      throw new Error(
+        "官方再生成不支持独立运动参考，请选用 Colab 正式版或超分。",
+      );
     const score = colabOneDramaScore(plan, pass, musicSupported, !!remix);
     const retakes =
       execution?.replacements?.indices ??
@@ -2168,11 +2245,19 @@ async function shoot(
         if (response.id && isCurrent()) uploads.set(key, response.id);
         return response;
       },
-      () => isCurrent() && !execution?.signal.aborted,
+      () =>
+        isCurrent() &&
+        (!motion || supportsMotion.value) &&
+        !execution?.signal.aborted,
       "drama",
       (done, total) => {
-        busy.value = "正在同步参考图 · " + done + "/" + total;
+        busy.value =
+          (motion ? "正在同步参考图与白模 · " : "正在同步参考图 · ") +
+          done +
+          "/" +
+          total;
       },
+      execution?.signal,
     );
     execution?.signal.throwIfAborted();
     if (!isCurrent()) throw new Error("实例已切换，请重新提交。");
@@ -2247,6 +2332,111 @@ async function shoot(
     if (!execution) busy.value = "";
   }
 }
+const nativeStage = computed(
+  () => props.scope === "host" && !props.share && isColabOneDesktopRuntime(),
+);
+const stageRun = ref<AbortController>();
+const unconfirmed = computed(() =>
+  p.value.shots.flatMap((sh, i) =>
+    sh.stage?.use && colabOneDramaMotionIssue(sh, p.value) ? [i] : [],
+  ),
+);
+function showStage(index: number) {
+  go(1);
+  pick(index);
+  void nextTick(() => {
+    const panel = document.querySelector<HTMLDetailsElement>(
+      "#co-short-drama .co-motion",
+    );
+    if (panel) {
+      panel.open = true;
+      panel.scrollIntoView({ block: "center" });
+    }
+  });
+}
+async function stageShots(
+  signal: AbortSignal,
+  mode: "auto" | "render" | "decide",
+  only?: number,
+) {
+  const target = p.value;
+  const result = await colabOneStageShots(
+    {
+      plan: target,
+      signal,
+      checkpoint,
+      status: (text) => {
+        busy.value = text;
+      },
+      request: textProvider.value
+        ? (input) => create("blocking", input)
+        : undefined,
+      render: async (layout, signal) => {
+        const ticket = colabOneDramaId();
+        const cancel = () => {
+          void ColabOneDesktop.cancelDramaPrevis(ticket).catch(() => {});
+        };
+        signal.addEventListener("abort", cancel, { once: true });
+        try {
+          const data = await ColabOneDesktop.dramaPrevis(ticket, layout);
+          signal.throwIfAborted();
+          const clip = await colabOneDramaOpenMotion(
+            data,
+            target.format,
+            signal,
+          );
+          try {
+            if (Math.abs(clip.duration - layout.seconds) > 0.1)
+              throw new Error("白模时长不符，请重新生成。");
+          } finally {
+            colabOneDramaCloseMotion(clip);
+          }
+          return data;
+        } finally {
+          signal.removeEventListener("abort", cancel);
+        }
+      },
+      attach: (data) => {
+        const key = colabOneDramaId();
+        photos[key] = data;
+        return key;
+      },
+    },
+    mode,
+    only,
+  );
+  if (result.pending.length) showStage(only ?? result.pending[0]);
+  return result;
+}
+async function stageCurrent(mode: "auto" | "render" | "decide", only?: number) {
+  if (
+    !nativeStage.value ||
+    stageRun.value ||
+    directorRun.value ||
+    pendingCut.value
+  )
+    return;
+  const run = new AbortController();
+  stageRun.value = run;
+  error.value = "";
+  try {
+    const result = await stageShots(run.signal, mode, only);
+    if (!run.signal.aborted)
+      toast(
+        result.pending.length
+          ? "白模待确认 · " + result.pending.length + " 镜"
+          : "已检查分镜 · 跳过 " + result.skipped + " 镜",
+      );
+  } catch (e) {
+    if (!run.signal.aborted) {
+      if (unconfirmed.value.length) showStage(unconfirmed.value[0]);
+      fail(e);
+    }
+  } finally {
+    busy.value = "";
+    stageRun.value = undefined;
+  }
+}
 const directorOpen = ref(false);
 const directorRun = ref<AbortController>();
 const directorReports = computed(() => {
@@ -2257,6 +2447,7 @@ watch(
   () => p.value.id,
   () => {
     directorOpen.value = false;
+    stageRun.value?.abort();
     directorRun.value?.abort();
   },
 );
@@ -2437,6 +2628,7 @@ async function runDirector(
   const host: ColabOneDirectorRun = {
     project: target,
     signal,
+    rehearse: nativeStage.value ? () => stageShots(signal, "auto") : undefined,
     status: (text) => {
       current();
       busy.value = text;
@@ -2454,6 +2646,7 @@ async function runDirector(
       return create(mode, input, images);
     },
     existing: async () => {
+      if (mode === "draft" && unconfirmed.value.length) return;
       const take = draft.value;
       if (!take) return;
       if (
@@ -2639,6 +2832,8 @@ const clock = (time: number) =>
             :can-review="!!draft"
             :has-shots="!!count || !!p.story.trim()"
             :has-cast="!!p.roles.length"
+            :previs="nativeStage && !!count && !pendingCut"
+            @stage="stageCurrent('auto')"
             @toggle="directorOpen = !directorOpen"
             @score="setScore"
             @settings="open('settings')"
@@ -2652,6 +2847,13 @@ const clock = (time: number) =>
             role="status"
           >
             <PhArrowsClockwise />{{ busy }}…
+            <button
+              v-if="stageRun"
+              class="co-btn co-small"
+              @click="stageRun?.abort()"
+            >
+              停止预演
+            </button>
             <button
               v-if="batch"
               class="co-btn co-small"
@@ -3811,6 +4013,18 @@ const clock = (time: number) =>
                     @upgrade="emit('upgrade')"
                     @change="setScore"
                   />
+                  <div v-if="unconfirmed.length" class="co-row co-gap">
+                    <strong>白模待确认</strong>
+                    <button
+                      v-for="index in unconfirmed"
+                      :key="index"
+                      class="co-btn co-small"
+                      :disabled="!!busy"
+                      @click="showStage(index)"
+                    >
+                      第 {{ index + 1 }} 镜
+                    </button>
+                  </div>
                   <ColabOneDramaCameras
                     v-if="camerasOpen"
                     :key="s.id"
@@ -3936,6 +4150,19 @@ const clock = (time: number) =>
                             清除本镜首尾帧
                           </button>
                         </details>
+                        <ColabOneDramaMotion
+                          v-if="s.kind !== 'card'"
+                          :key="s.id"
+                          :shot="s"
+                          :plan="p"
+                          :photos="photos"
+                          :outdated="motionOutdated"
+                          :native="nativeStage && !pendingCut"
+                          :ai="!!textProvider"
+                          @stage="stageCurrent($event, p.index)"
+                          @attach="attachMotion"
+                          @checkpoint="checkpoint"
+                        />
                         <div
                           v-if="s.kind === 'shot' && p.roles.length"
                           class="co-row co-gap co-frame-cast"
@@ -4324,11 +4551,13 @@ const clock = (time: number) =>
                       <div class="co-h3-check" v-if="s.kind !== 'card'">
                         <div class="co-row co-between">
                           <b>{{
-                            refs.length || s.image
-                              ? "H3 · 多参考"
-                              : s.firstFrame || s.lastFrame
-                                ? "H3 · 关键帧"
-                                : "H3 · 文生视频"
+                            s.motion?.enabled
+                              ? "H3 · 运动参考"
+                              : refs.length || s.image
+                                ? "H3 · 多参考"
+                                : s.firstFrame || s.lastFrame
+                                  ? "H3 · 关键帧"
+                                  : "H3 · 文生视频"
                           }}</b>
                           <button
                             class="co-btn co-quiet co-small"
@@ -4394,7 +4623,11 @@ const clock = (time: number) =>
                       </div>
                       <p
                         class="co-hint"
-                        v-if="s.kind !== 'card' && !selectedImageCount"
+                        v-if="
+                          s.kind !== 'card' &&
+                          !s.motion?.enabled &&
+                          !selectedImageCount
+                        "
                       >
                         当前按文字拍摄。人物照片或场景构图能帮助保持画面一致。
                       </p>
@@ -4519,6 +4752,16 @@ const clock = (time: number) =>
                             class="co-title-frame"
                             >{{ frame.sh.desc }}</span
                           >
+                          <video
+                            v-else-if="frame.sh.motion"
+                            ref="rehearsal"
+                            :key="frame.sh.id"
+                            :src="photos[frame.sh.motion.key]"
+                            playsinline
+                            muted
+                            preload="auto"
+                            @loadeddata="syncRehearsal"
+                          />
                           <ColabOneDramaCastPreview
                             v-else-if="ensemble(frame.sh)"
                             :shot="frame.sh"
@@ -4534,12 +4777,15 @@ const clock = (time: number) =>
                             frame.sh.desc || frame.sh.title
                           }}</span>
                           <span class="co-film-tag"
-                            >参考图预演{{
-                              frame.sh.lastFrame && frame.progress >= 0.5
-                                ? " · 尾帧"
-                                : frame.sh.firstFrame && frame.progress < 0.5
-                                  ? " · 首帧"
-                                  : ""
+                            >{{ frame.sh.motion ? "白模预演" : "参考图预演"
+                            }}{{
+                              frame.sh.motion
+                                ? ""
+                                : frame.sh.lastFrame && frame.progress >= 0.5
+                                  ? " · 尾帧"
+                                  : frame.sh.firstFrame && frame.progress < 0.5
+                                    ? " · 首帧"
+                                    : ""
                             }}</span
                           ><span class="co-staticline">{{
                             frame.caption
@@ -4641,6 +4887,17 @@ const clock = (time: number) =>
                         后一帧
                       </button>
                     </div>
+                    <ColabOneDramaBeatStrip
+                      v-if="
+                        movieUrl &&
+                        reviewing &&
+                        !showingOldTake &&
+                        (s || singleReview)
+                      "
+                      :shot="singleReview ? frame.sh : s"
+                      :enabled="true"
+                      @seek="seekBeat"
+                    />
                     <div
                       class="co-row co-between"
                       v-if="reviewing && displayedOutput"
@@ -4667,7 +4924,7 @@ const clock = (time: number) =>
                       </button>
                     </div>
                     <p v-if="!movieUrl" class="co-meta">
-                      参考图和字幕仅用于检查节奏，不占用 GPU。
+                      白模、参考图和字幕仅用于检查节奏，不占用 GPU。
                     </p>
                   </div>
                   <div v-if="panel === 'audition'" class="co-stack">

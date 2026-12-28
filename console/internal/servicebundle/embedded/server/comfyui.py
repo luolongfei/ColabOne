@@ -2504,6 +2504,7 @@ class ColabOneComfyManager:
         segment_label: str = "",
         save_to_store: bool = True,
         output_dir: Path | None = None,
+        output_node_id: str | None = None,
         progress_mapper: Callable[[dict], dict] | None = None,
     ) -> list[dict]:
         from server.runtime import ColabOneCancelledError
@@ -2786,7 +2787,11 @@ class ColabOneComfyManager:
 
                         output_items: list[tuple[str, dict[str, Any]]] = []
                         seen: set[tuple[str, str, str]] = set()
-                        for node_out in (entry.get("outputs") or {}).values():
+                        # History also lists previews from input and intermediate nodes.
+                        # An edit targeting a save node must never download those as takes.
+                        for node_id, node_out in (entry.get("outputs") or {}).items():
+                            if output_node_id is not None and str(node_id) != output_node_id:
+                                continue
                             if not isinstance(node_out, dict):
                                 continue
                             for media_key in ("images", "gifs", "videos", "audio"):
@@ -2803,6 +2808,8 @@ class ColabOneComfyManager:
                                         str(item.get("subfolder") or ""),
                                         str(item.get("type") or "output"),
                                     )
+                                    if output_node_id is not None and key[2] != "output":
+                                        continue
                                     if key in seen:
                                         continue
                                     seen.add(key)

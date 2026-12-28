@@ -15388,6 +15388,8 @@ async function openShortDramaStudio(
         req.action === "short_drama.create"
       ) {
         w.__calls.push(req);
+        if (req.payload.mode === "blocking")
+          return JSON.stringify({ needed:false, reason:"保持原有表演" });
         if (req.payload.mode === "direction") {
           const input = JSON.parse(req.payload.input);
           return JSON.stringify({
@@ -15491,6 +15493,50 @@ async function shootShortDramaSample(
     submit: studio.getByRole("button", { name: /确认初剪，制作正式版/ }),
   };
 }
+
+test("Short Drama Studio previews silent motion locally and submits just its ordered sheets", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  await click("剧本对白");
+  await click("手动写分镜");
+  await studio.getByLabel("本镜画面").fill("左侧递出礼盒，右侧接稳后再松手。");
+  await studio.getByText(/白模预演与分拍审片/).click();
+  await click("礼盒交接示例");
+  const player = studio.getByLabel("本镜白模预演");
+  await expect(player).toBeVisible();
+  await expect(studio.getByLabel("接稳秒数")).toHaveValue("2.35");
+  await click("定位到 2.45 秒");
+  await expect.poll(() => player.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeCloseTo(2.45);
+  const motion = studio.getByLabel("用作 H3 运动参考");
+  await expect(motion).not.toBeChecked();
+  await motion.check();
+  await expect(studio.getByText("请热更新远端服务后再提交运动参考。")).toBeVisible();
+  await expect(studio.getByRole("button", { name: "预演全片" })).toBeVisible();
+  await expect(studio.getByText("H3 · 运动参考")).toBeVisible();
+  await page.evaluate(() =>
+    (window as any).__state.runtime.capabilities.push("comfyui_short_drama_motion"),
+  );
+  const uploads = () => page.evaluate(() =>
+    (window as any).__calls.filter((c: any) => c.action === "comfyui.input.upload").map((c: any) => c.payload.filename),
+  );
+  expect(await uploads()).toEqual([]);
+  await studio.getByLabel("本镜画面").fill("左侧伸手递出礼盒，右侧接稳后再松手。");
+  await click("确认沿用");
+  await click("生成初剪");
+  await expect(antSelect(studio, "成品规格")).toBeVisible({timeout:30000});
+  const raw = await page.evaluate(() =>
+    (window as any).__calls.find((c: any) => c.action === "comfyui.run").payload.overrides["pipeline.episode_json"],
+  );
+  expect(raw).not.toContain("base64");
+  expect(raw).not.toContain("motion_video");
+  const shot = JSON.parse(raw).shots[0];
+  expect(shot.motion_sheets).toHaveLength(4);
+  expect(shot.cast_images).toEqual([]);
+  expect(await uploads()).toHaveLength(4);
+});
 
 test("Short Drama Studio requires a capable runtime for 1080P and keeps legacy final payloads unchanged", async ({
   page,
@@ -17176,4 +17222,112 @@ test("Short Drama Studio applies camera choices to the render, suggests a whole 
   expect(episode.shots[0].camera_motion).toContain("关键物件边缘");
   expect(episode.shots[0].visual_prompt).toContain(story.split("\n")[0]);
   expect(episode.shots[1].camera_motion).toContain("焦点");
+});
+test("Short Drama Studio pauses a directed Blender shot and cancels without uploading", async ({
+  page,
+}) => {
+  const { studio } = await openShortDramaStudio(page, false);
+  const input = {
+    format: "colabone.short-drama.v1",
+    plan: {
+      id: "preview-1",
+      title: "交接",
+      story: "快递员递交信封。",
+      style: "",
+      format: "9:16",
+      roles: ["甲", "乙"].map((name, i) => ({
+        id: "role" + i,
+        name,
+        intro: "",
+        personality: "",
+        photos: [],
+      })),
+      shots: [
+        {
+          id: "one",
+          title: "信封",
+          kind: "shot",
+          desc: "甲把信封递给乙，乙接稳。",
+          seconds: 5,
+          frame: "全景",
+          camera: "缓慢推近",
+          scene: "室内",
+          continuity: "",
+          sound: "",
+          cast: ["role0", "role1"],
+          lines: [],
+          image: "",
+          priority: {},
+          seed: 101,
+          take: 1,
+        },
+      ],
+    },
+    media: {},
+  };
+  const choose = page.waitForEvent("filechooser");
+  await studio.getByText("打开工程").click();
+  await (
+    await choose
+  ).setFiles({
+    name: "stage.colabone.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(input)),
+  });
+  await page.evaluate(() => {
+    const w = window as any,
+      previous = w.mygo.call;
+    w.mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.DramaPrevis") {
+        w.stagePlan = args[1];
+        return new Promise(
+          (_, reject) => (w.stopPrevis = () => reject(new Error("stopped"))),
+        );
+      }
+      if (method === "ColabOneDesktop.CancelDramaPrevis") {
+        w.stopped = true;
+        w.stopPrevis();
+        return;
+      }
+      if (
+        method === "ColabOneDesktop.Command" &&
+        args[0].payload?.mode === "blocking"
+      ) {
+        return JSON.stringify({
+          needed: true,
+          reason: "先接后放",
+          layout: { action: "handoff", move: 38 },
+        });
+      }
+      return previous(method, ...args);
+    };
+  });
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  await studio.getByText(/白模预演与分拍审片/).click();
+  await click("判断并预演本镜");
+  await expect
+    .poll(() => page.evaluate(() => (window as any).stagePlan))
+    .toMatchObject({
+      action: "handoff",
+      camera: "push",
+      prop: "envelope",
+      move: 38,
+      count: 2,
+    });
+  await click("停止预演");
+  await expect
+    .poll(() => page.evaluate(() => (window as any).stopped))
+    .toBe(true);
+  await expect(studio.getByText("白模待确认", { exact: true })).toBeVisible();
+  await expect(studio.getByText("确认白模用于 H3")).toHaveCount(0);
+  await click("跳过本镜白模");
+  await expect(studio.getByText("白模待确认", { exact: true })).toHaveCount(0);
+  expect(
+    await page.evaluate(() =>
+      (window as any).__calls.filter((x: any) =>
+        ["comfyui.input.upload", "comfyui.run"].includes(x.action),
+      ),
+    ),
+  ).toEqual([]);
 });
