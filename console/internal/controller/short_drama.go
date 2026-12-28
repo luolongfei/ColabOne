@@ -26,7 +26,7 @@ action 写成一段按放映顺序展开的单镜头描述，最多 3000 个字�
 踢击解围时明确谁踢、谁受力、谁获救。接触与松手必须在同一镜内连续可见，受力者在接触后才松手，被救者随后脱身。若上一镜有人被抓住，起幅写明哪只手还抓住什么位置，让受力前的抓握和受力后的松开都看得见。
 避险时按机位和已有遮挡物的实物尺寸安排起幅与落幅。若要求躲到物后，写清遮挡物相对高度、能遮几人、谁在后方、谁仍在侧边，优先让人物在起幅就位。保证机位能看清动作和最终遮挡关系，不新增道具，不让跟拍无意中露出应被遮挡的人。
 落实 setup.propContinuity。只跟踪本镜已有道具，交代谁用哪只手持有什么、何时接触和松开、末尾道具在哪里。交接先接稳再松手，遮挡后仍是原物原手，除非明确写了换手、放下或转交。定妆照里无关物品不入戏。将 setup.retakeIssues 的补拍要求化为具体动作，不复述问题或标签。
-说话与可见动作同步，依台词顺序用别名交代谁何时起声和收声，其他人自然倾听，不抢词。画外音不让人物出镜或对口型。ambience 用一至四句写持续环境声以及动作对应的同步声，最多 500 个字符。明确完全无声用 N/A。配乐交由后期处理，sound 和 direction 仅记录现场声音与拍摄安排。
+对白与可见动作同步，依台词顺序用别名交代谁何时起声和收声，其他人自然倾听，不抢词。画外音不让人物出镜或对口型。ambience 用一至四句写持续环境声以及动作对应的同步声，最多 500 个字符。明确完全无声用 N/A。配乐交由后期处理，sound 和 direction 仅记录现场声音与拍摄安排。
 voices 与 lines 或 dialogue 数组等长，按顺序每项一个英文短语，各不超过 100 个字符。用音高、音色、语速、气息和情绪区分说话人，同人保持声线。空白台词占位填 Silent，不发声。无台词时为 []，不加旁白。`
 
 const colabOneDramaSingleDirection = `
@@ -37,8 +37,19 @@ references 逐一说明素材用途。定妆只约束人物，构图只约束空
 按动作和同框人数分配信息量。全参考镜头的 action 通常写 350 至 500 个英文单词，仍需遵守字符上限。对白密集时先确保每次开口、应答、停顿和收声均可实现。没有依据的细节不要硬凑。`
 
 const colabOneDramaSpeechTiming = `
-setup.lineCue 只控制第一句非空台词。起幅即说时第一帧开口，不留前置停顿。动作后说时先完成主要动作再开口，预留说完全部对白的时间。自动时，若首句为紧急口令且人物迅速反应，第一帧起声并与动作同步。后续台词中的口令不能提前触发第一句，其他情况按剧情安排。手动设置优先。
-有对白时，按镜头秒数和句长，在画面描述中简短标明每位说话人何时开口、何时收声，以及说完后的表情或动作。每句只说一次，除非原文要求重复。不要在画面、运镜、场记或环境声中复述、改写台词或加入填充词。给笑声和反应留出时间，避免抢词或截断句尾。无对白的镜头无需安排开口。`
+setup.lineCue 只控制第一句非空台词。以下开口规则只适用于镜内对白，旁白、内心独白或画外音只控制起声时间，镜内人物保持安静。起幅即说时第一帧开口，不留前置停顿。动作后说时先完成主要动作再开口，预留说完全部对白的时间。自动时，若首句为紧急口令且人物迅速反应，第一帧起声并与动作同步。后续台词中的口令不能提前触发第一句，其他情况按剧情安排。手动设置优先。
+有对白时，按镜头秒数和句长，在画面描述中简短标明每位出镜对白说话人何时开口、何时收声，以及说完后的表情或动作。每句只说一次，除非原文要求重复。不要在画面、运镜、场记或环境声中复述、改写台词或加入填充词。给笑声和反应留出时间，避免抢词或截断句尾。无对白的镜头无需安排开口。`
+
+const colabOneDramaSpeechDirection = `
+lines 或 dialogue 数组按实际发声顺序逐句区分 delivery。dialogue 是角色对白，who 填角色 ID。narration 是独立讲述者的画外旁白，who 填空字符串。inner 是指定角色的内心独白，who 填该角色 ID。原有类型和归属必须保留，省略类型表示对白。旁白、内心独白不添加出镜人，不要求口型，镜内角色仅以神态回应。空镜可有旁白或独白，字幕卡无声。voices 仍按每句提供表演语气。保留原文视角，第三人称叙事归旁白，不要擅改为第一人称。为情节所需的叙述和心理活动预留足够发声时间，不能只靠字幕交代。每句只录一次，画外音也计入时长。所有人声由 H3 随画面生成。旁白或内心独白期间，用眼神、手或相关物件表现反应，不切去讲述者，不让镜内演员跟读。已经确定机位或有参考帧时，保持原有构图并让嘴唇自然静止。说话方式和音色写在 voices，不能加进台词正文。`
+
+const colabOneDramaContinuityDirection = `
+每镜从上一镜已达成的状态起拍。continuity 明写起幅和落幅的人物位置、朝向、姿态、手位、衣着、重要道具归属及开合状态，空镜后回到上一场的实际进度。在 direction.action 第一行先用英文交代已成立的画面状态，再写本镜新增动作。不要重演已完成的动作，不要从定妆照的背景或姿势开始。对话尽量同机位连续完成多轮问答，只在动作、反应或信息需要时切镜。
+同一场景、相同机位景别、相同出镜人物、时间连续且没有指定首帧或构图图时，在后一镜填 "continue_previous":true，用上镜实际落幅接拍。换场、正反打、换景别、空镜、时间跳跃和首镜均填 false。切换角度只改变观看位置，人物及道具保持上镜落幅状态。只有实际接触、复杂动作或走位才需要运动参考。白模中的颜色只标记角色身份，真实肤色与服装由角色参考和剧本决定。`
+
+const colabOneDramaSubtitleDirection = `
+上屏字幕硬性约束。对白字幕、旁白、内心字幕和时间字幕卡的 desc 均只允许在句中保留必要的逗号。行首行尾不留标点，不得出现句号、问号、感叹号、省略号、引号、顿号、冒号或其他标点和符号。需要停顿时优先分行或分条。
+仅对字幕显示文本应用此规则。保留剧本原文和 lines 中台词的原始标点，供配音和口型同步使用。字幕由后期添加，不让视频模型在画面中生成字幕，不在 direction 内写入字幕文本。`
 
 // The score is an edit decision shared across cuts. Keep it outside H3
 // production notes so approved dialogue and effects can be mixed again.
@@ -60,7 +71,7 @@ const colabOneDramaDirector = `你是短剧导演兼编剧。用户会提供整�
 有对白的镜头仅在剧本指定首句起声时机时填 setup.lineCue，允许值为自动、起幅即说、动作后说。未指定按自动处理。
 仅在动作完全符合时加 setup.blockingBeat，允许值为紧急避险、道具交接、撞击脱身、踢击解围、接人保护、视线反应、拔出道具、放下道具、对切交火。只有台词命令不代表已经执行动作。setup.initiator 和 setup.recipient 填本镜相应角色的原名，特殊主体仅允许画外人物、画外来物、无名角色、现场全员。无承受者不填 recipient。空镜和字幕不加分拍。
 按场次和剧情节拍切分。scene 写内外景、具体地点及日夜，同一场次逐字沿用场景名称。首次进入新场景时先交代人物关系和站位。多人对话安排全景主镜头、双人或多人镜头、过肩正反打、反应镜头，cast 包含画面里没有台词的角色。交代入画、出画、视线匹配与动作接点，不要将对话全部拆成单人镜头。
-保留原来的剧情、台词原文、说话人、语言和顺序。没有对白的段落按各自性格写简短自然、有潜台词的对白。cast 和 who 只用提供的角色 ID，alias 只用于英文拍摄描述。按需安排出场，可以不选任何人。若角色列表为空，所有镜头的 cast 和 lines 均为空，以画面叙事。
+保留原来的剧情、台词原文、说话人、语言和顺序。用户指定严格按剧本时，不增删台词，不把叙述改为人物对白。cast 和 who 只用提供的角色 ID，alias 只用于英文拍摄描述。按需安排出场，可以不选任何人。若角色列表为空，cast 为空，可用旁白配合空镜。
 每镜一个连贯动作。常规镜头尽量 5 至 15 秒，给完整动作、对白和反应留白。明确要求短切时保留更短镜头，最短 1 秒。每镜至多 8 句，优先一至两句，过长就拆镜。最多 64 镜。保持空间轴线、服化道、视线、动作、光线以及声音连续，运镜具体且有动机。按需插入空镜 cutaway、无声人物反应 reaction 或时间字幕 card，时间字幕的 desc 只写字幕，普通镜头用 shot，空镜和字幕不安排人物。`
 
 const colabOneDramaBlocking = `你是短剧三维预演导演。输入是已定稿的单镜资料。只做镜头调度，不修改剧本。仅输出 JSON 对象，不输出代码、路径、媒体、人物姓名或额外字段。
@@ -105,7 +116,7 @@ func (c *ColabOneController) handleShortDramaCreate(ctx context.Context, payload
 	case "blocking":
 		system = colabOneDramaBlocking
 	case "director":
-		system = colabOneDramaDirector + colabOneDramaSpeechTiming
+		system = colabOneDramaDirector + colabOneDramaContinuityDirection + colabOneDramaSpeechTiming
 		system += `
 如果提供了 camera_choices，为每个非字幕镜头增加 camera_name 字段，只填列表中的一个名称。按场面调度和叙事动机选择技法，保留原作风格。允许连续固定机位，优先满足用户指定的拍摄要求。物件主观镜头只使用已有道具，延时摄影只用于无对白的空镜。景别写入 frame，运动轨迹、构图和焦点变化写入 camera，人物调度与动作写入 desc。`
 		system += "\n保留全部中文编辑字段，在每个非字幕镜头对象上" + colabOneDramaModelDirection
@@ -142,7 +153,7 @@ func (c *ColabOneController) handleShortDramaCreate(ctx context.Context, payload
 			return nil, errors.New("请先添加首帧或尾帧")
 		}
 	case "dialogue":
-		system = `为提供的单镜按人设改写台词，忠于情节和语言，只引用已给出的角色 ID。原文和手动标记为 keep 的台词必须保留。只输出包含 lines 和可选 music 的 JSON 对象。lines 格式为 [{"who":"角色ID","text":"台词","mood":"语气"}]，不超过 8 句，时长足够说完。`
+		system = `为提供的单镜按人设改写台词，忠于情节和语言，角色只引用已给出的角色 ID，旁白不指定角色。原文和手动标记为 keep 的台词必须保留。只输出包含 lines 和可选 music 的 JSON 对象。lines 格式为 [{"who":"角色ID","text":"台词","mood":"语气"}]，不超过 8 句，时长足够说完。`
 	case "profile":
 		system = `根据现有角色资料和画风补全人设。保留用户指定的特征。只输出 JSON {"intro":"简洁的小传和外貌妆造细节","personality":"鲜明的性格、说话方式和习惯"}。`
 	case "portrait":
@@ -167,7 +178,7 @@ func (c *ColabOneController) handleShortDramaCreate(ctx context.Context, payload
 	}
 	switch mode {
 	case "director", "direction", "frames", "dialogue":
-		system += colabOneDramaScoreDirection
+		system += colabOneDramaSpeechDirection + colabOneDramaScoreDirection + colabOneDramaSubtitleDirection
 	}
 	var body string
 	if len(frames) > 0 {

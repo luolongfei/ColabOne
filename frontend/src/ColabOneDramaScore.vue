@@ -75,33 +75,35 @@ const segments = computed(() => {
       <span>{{ enabled ? "AI 配乐" : "仅原声" }}</span>
     </label>
     <div class="co-score-ribbon-track" aria-label="配乐分段">
-      <button
-        v-for="s in segments"
-        :key="s.start"
-        type="button"
-        class="co-score-ribbon-seg"
-        :data-level="enabled ? s.level : 0"
-        :style="{ flex: s.duration + ' 1 0' }"
-        :title="
-          s.time +
-          ' · ' +
-          s.shots +
-          ' · ' +
-          (enabled
-            ? colabOneDramaMusicLabels[s.mood] +
-              (s.mood === 'silence' ? '' : '（' + intensity[s.intensity] + '）')
-            : '仅原声')
-        "
-        @click="emit('seek', s.shotIndex)"
-      >
-        <span>{{
-          enabled
-            ? s.mood === "silence"
-              ? "仅原声"
-              : colabOneDramaMusicLabels[s.mood]
-            : "仅原声"
-        }}</span>
-      </button>
+      <div v-if="enabled && outdated" class="co-score-ribbon-seg" data-level="0" style="flex: 1 1 0">
+        <span>当前实例仅出原声，热更新后可配乐</span>
+      </div>
+      <template v-else-if="enabled">
+        <button
+          v-for="s in segments"
+          :key="s.start"
+          type="button"
+          class="co-score-ribbon-seg"
+          :data-level="s.level"
+          :style="{ flex: s.duration + ' 1 0' }"
+          :title="
+            s.time +
+            ' · ' +
+            s.shots +
+            ' · ' +
+            colabOneDramaMusicLabels[s.mood] +
+            (s.mood === 'silence' ? '' : '（' + intensity[s.intensity] + '）')
+          "
+          @click="emit('seek', s.shotIndex)"
+        >
+          <span>{{
+            s.mood === "silence" ? "仅原声" : colabOneDramaMusicLabels[s.mood]
+          }}</span>
+        </button>
+      </template>
+      <div v-else class="co-score-ribbon-seg" data-level="0" style="flex: 1 1 0">
+        <span>已关闭自动配乐 · 仅保留对白与环境声</span>
+      </div>
     </div>
     <button
       v-if="outdated && enabled && upgrade"

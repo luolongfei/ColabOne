@@ -225,7 +225,7 @@ def test_real_assembly_cache_and_retake(tmp_path):
         req = request(shots, refs={"pipeline.image": uid})
         out = runner.run(task, {"id": req.workflow_id, "name": "短剧片场"}, req)
         assert task.outputs == out and out[0]["task_id"] == task.id
-        assert task.message == "480P 短剧制作完成 · 共 3 镜"
+        assert task.message == "480P 短剧制作完成 · 共 3 镜 · 仅原声"
         rendered = store.outputs_dir / (out[0]["id"]+".mp4")
         check = subprocess.run([
             "ffmpeg", "-i", str(rendered), "-map", "0:v:0", "-map", "0:a:0",
@@ -691,3 +691,33 @@ def test_short_drama_reads_saved_video_only(runtime, tmp_path, monkeypatch, save
     expected = ["film.mp4"] if saved else []
     assert [item["filename"] for item in results] == expected
     assert [call.args[1] for call in fetch.call_args_list] == expected
+
+
+@pytest.mark.parametrize("delivery", ["", "sr1080", "h3_1080"])
+def test_final_preflights_every_uncached_shot_even_without_draft_audio(tmp_path, monkeypatch, delivery):
+    """A stale shot anywhere in a cut must stop all sampling, downloads and paid calls."""
+    from server.short_drama import _cached_clip, _take_key, _variant
+    monkeypatch.setattr(shutil, "which", lambda _name: "ffmpeg")
+    runner = ColabOneShortDramaRunner(SimpleNamespace(
+        runtime=SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 81920}),
+        ensure_template_ready=lambda *_a, **_kw: pytest.fail("started GPU work before draft preflight"),
+    ))
+    req = request([scene(), scene(2)], "final")
+    data = json.loads(req.overrides["pipeline.episode_json"])
+    data.update(delivery=delivery, h3_confirmed=delivery == "h3_1080")
+    if delivery == "h3_1080":
+        req.minimax_region = "global"
+        req.minimax_api_key = "offline-test"
+    req.overrides["pipeline.episode_json"] = json.dumps(data)
+    wf = {"id": req.workflow_id, "name": "短剧片场"}
+    task = ColabOneTask("comfyui_run")
+    with pytest.raises(ValueError, match="第 1 镜.*480P 初剪"):
+        runner.run(task, wf, req)
+    # One valid draft, and one nonempty but stale take in the same project.
+    spec, _ = colabone_short_drama_request(request([scene(), scene(2, seed=33)]))
+    for shot in spec.shots:
+        models = colabone_h3_models(81920, _variant(shot))
+        path = _cached_clip(tmp_path / "short-drama-clips", _take_key(spec, shot, models, [], "draft"))
+        path.write_bytes(b"draft")
+    with pytest.raises(ValueError, match="第 2 镜.*480P 初剪"):
+        runner.run(task, wf, req)

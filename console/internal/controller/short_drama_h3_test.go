@@ -278,6 +278,16 @@ func TestColabOneDramaOfficialRejectsIndependentMotionBeforeAuthorization(t *tes
 	}
 }
 
+func TestColabOneDramaOfficialRejectsContinuationBeforeAuthorization(t *testing.T) {
+	const shots = `,"shots":[{},{"continue_previous":true}]}`
+	if _, err := colabOneDramaDelivery(strings.TrimSuffix(dramaTestPaid, "}") + shots); err == nil || !strings.Contains(err.Error(), "接续上镜") {
+		t.Fatalf("expected local-only continuation, got %v", err)
+	}
+	if _, err := colabOneDramaDelivery(strings.TrimSuffix(dramaTestSR, "}") + shots); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestColabOneDramaOfficialRejectsSubtitleRepackageOnly(t *testing.T) {
 	rawPaid := strings.TrimSuffix(dramaTestPaid, "}") + `,"subtitles":{"mode":"auto","repackage_only":true}}`
 	if _, err := colabOneDramaDelivery(rawPaid); err == nil || !strings.Contains(err.Error(), "仅重压字幕") {

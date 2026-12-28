@@ -1,5 +1,10 @@
 import type { ColabOneDramaShot } from "./colabOneShortDrama";
 import {
+  colabOneDramaCast,
+  colabOneDramaVoiceOnly,
+  colabOneDramaIsDialogue,
+} from "./colabOneDramaSpeech";
+import {
   colabOneDramaCameraFor,
   colabOneDramaCameras,
 } from "./colabOneDramaCameras";
@@ -172,10 +177,9 @@ function syncSound(sound: string) {
 export function colabOneDramaCraft(s: ColabOneDramaShot, limit = 540): string {
   if (s.kind === "card" || !(limit > 0)) return "";
   const setup = s.setup || {};
-  const empty = s.kind === "cutaway" || !!s.excludeCast;
-  const actors = empty
-    ? 0
-    : new Set([...s.cast, ...s.lines.map((l) => l.who)].filter(Boolean)).size;
+  const empty =
+    s.kind === "cutaway" || !!s.excludeCast || colabOneDramaVoiceOnly(s);
+  const actors = empty ? 0 : colabOneDramaCast(s).length;
   const kick = colabOneDramaBeatFor(s)?.name === "踢击解围";
   const camera =
     colabOneDramaCameraFor(s) ??
@@ -186,7 +190,8 @@ export function colabOneDramaCraft(s: ColabOneDramaShot, limit = 540): string {
     (camera?.needs === "face" && !actors) ||
     (camera?.needs === "two" && actors < 2) ||
     (camera?.needs === "empty" && !!actors) ||
-    (camera?.needs === "silent" && s.lines.some((l) => l.text.trim()));
+    (camera?.needs === "silent" &&
+      s.lines.some((l) => colabOneDramaIsDialogue(l) && l.text.trim()));
   const move = invalid ? "" : camera?.english || "";
   const reverse = /后景.*前景/.test(setup.focus || "");
   const silent = /^(?:静音|无声|消音|静默|无音效|silent|mute)[。.]?$/i.test(

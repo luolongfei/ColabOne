@@ -5,6 +5,7 @@ import {
 } from "./colabOneShortDrama";
 import {
   colabOneDramaResolveCssFont,
+  colabOneDramaSubtitleText,
   type ColabOneDramaCardStyle,
   type ColabOneDramaSubtitleStyle,
 } from "./colabOneDramaSubtitles";
@@ -203,6 +204,8 @@ export function colabOneDramaCard(
       }
       lines.push(line);
     }
+    // A manual or automatic line break can put an internal comma at an edge.
+    lines = lines.map(colabOneDramaSubtitleText).filter(Boolean);
     if (lines.length * size * 1.6 < h * 0.86) break;
     size -= 2;
   } while (size > 12);

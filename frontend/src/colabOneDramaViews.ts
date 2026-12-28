@@ -2,6 +2,7 @@ import type {
   ColabOneDramaShot,
   ColabOneDramaRole,
 } from "./colabOneShortDrama";
+import { colabOneDramaIsDialogue } from "./colabOneDramaSpeech";
 import {
   colabOneDramaAction,
   colabOneDramaActionIssues,
@@ -46,7 +47,7 @@ export function colabOneDramaViewHint(label = "") {
 
 // These are label hints, not image recognition. An original pose may carry
 // its own props, even if the label only says it is the selected portrait.
-export function colabOneDramaPhotoRisk(label = "") {
+function originalPhotoRisk(label = "") {
   const text = label.replace(
     /(?:无|没有|未)(?:手持)?(?:道具|持物|遮挡)|(?:no|without)[-_ ]+props?|empty[-_ ]handed/gi,
     "",
@@ -56,13 +57,23 @@ export function colabOneDramaPhotoRisk(label = "") {
   );
 }
 
-function standardView(label = "") {
+export function colabOneDramaPhotoRisk(label = "") {
   return (
-    !colabOneDramaPhotoRisk(label) &&
-    !/五官|身体细节|配件|表情|局部/.test(label) &&
-    /头部|全身|半身|正面|侧面|侧脸|前45|侧90|转台|环绕|headshot|full[-_ ]body|frontal|profile|turntable/i.test(
+    originalPhotoRisk(label) ||
+    /手扶|扶着|倚靠|倚着|车门|车旁|车内|剧组照|场景定妆|片场照|scene[-_ ]+still|car[-_ ]+door|leaning[-_ ]+(?:on|against)/i.test(
       label,
     )
+  );
+}
+
+function standardView(label = "", original = false) {
+  return (
+    !(original ? originalPhotoRisk : colabOneDramaPhotoRisk)(label) &&
+    !/五官|身体细节|配件|表情|局部/.test(label) &&
+    ((!original && /证件照|头像|人像|肖像|portrait/i.test(label)) ||
+      /头部|全身|半身|正面|侧面|侧脸|前45|侧90|转台|环绕|headshot|full[-_ ]body|frontal|profile|turntable/i.test(
+        label,
+      ))
   );
 }
 
@@ -108,11 +119,11 @@ function rankedViews(
     /背影|背面|背对|背身|from behind/i.test(context) ||
     personal.includes("越过" + r.name + "的肩") ||
     personal.includes("从" + r.name + "肩后");
-  const talking = s.lines.some((l) => l.who === r.id && l.text.trim());
-  const moods = [
-    s.desc,
-    ...s.lines.filter((l) => l.who === r.id).map((l) => l.mood),
-  ].join(" ");
+  const dialogue = s.lines.filter(
+    (l) => colabOneDramaIsDialogue(l) && l.who === r.id,
+  );
+  const talking = dialogue.some((l) => l.text.trim());
+  const moods = [s.desc, ...dialogue.map((l) => l.mood)].join(" ");
   function rank(k: string) {
     if (k === first) return 1000;
     const label = r.photoLabels?.[k] || "";
@@ -185,20 +196,50 @@ export function colabOneDramaNeutralViews(
   );
 }
 
+// Use face references for identity. Do not let a posed full-body still set
+// the starting location, wardrobe props or a repeated opening action.
+export function colabOneDramaPortraits(
+  s: ColabOneDramaShot,
+  r: ColabOneDramaRole,
+) {
+  return colabOneDramaNeutralViews(s, r)
+    .filter((key) => {
+      const label = r.photoLabels?.[key] || "";
+      return (
+        !/全身|背|后45|仰视|俯视|full[-_ ]body|rear|back/i.test(label) &&
+        /头部|证件照|头像|人像|肖像|侧脸|headshot|portrait|profile/i.test(label)
+      );
+    })
+    .slice(0, 3);
+}
+
 export function colabOneDramaAutoViews(
   s: ColabOneDramaShot,
   r: ColabOneDramaRole,
 ) {
   // Opening an already directed episode must not change a cached take.
   const legacy =
+    !s.autoPortraits &&
     s.direction?.source &&
     !s.setup?.pace &&
     !s.setup?.propContinuity &&
     !s.setup?.retakeIssues;
-  if (!r.photoLabels || legacy || !colabOneDramaPreferNeutral(s))
+  const action = colabOneDramaPreferNeutral(s);
+  if (!r.photoLabels || legacy || (!s.autoPortraits && !action))
     return rankedViews(s, r, false);
   const priority = s.priority[r.id];
-  const neutral = colabOneDramaNeutralViews(s, r);
+  const faces =
+    s.autoPortraits &&
+    (!action || s.motion?.enabled || s.continuity.trim() || s.firstFrame || s.continueFrom)
+      ? colabOneDramaPortraits(s, r)
+      : [];
+  const neutral = faces.length
+    ? faces
+    : rankedViews(s, r, true).filter(
+        (key) =>
+          !reserved(s, key) &&
+          standardView(r.photoLabels?.[key], !s.autoPortraits),
+      );
   if (neutral.length) {
     if (
       r.photos.includes(priority) &&
@@ -211,12 +252,16 @@ export function colabOneDramaAutoViews(
 
   // Sparse or custom galleries should never lose the only available likeness.
   const fallback = rankedViews(s, r, false).filter((k) => !reserved(s, k));
+  const risk = s.autoPortraits ? colabOneDramaPhotoRisk : originalPhotoRisk;
   const ordinary = fallback.filter(
-    (k) => k === priority || !colabOneDramaPhotoRisk(r.photoLabels?.[k]),
+    (k) => k === priority || !risk(r.photoLabels?.[k]),
   );
   if (ordinary.length) return ordinary;
   const only =
     fallback[0] ??
-    r.photos.find((k) => !reserved(s, k) && standardView(r.photoLabels?.[k]));
+    r.photos.find(
+      (k) =>
+        !reserved(s, k) && standardView(r.photoLabels?.[k], !s.autoPortraits),
+    );
   return only ? [only] : [];
 }

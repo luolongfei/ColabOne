@@ -18,6 +18,10 @@ import {
   colabOneDramaViewHint,
 } from "./colabOneDramaViews";
 import {
+  colabOneDramaRepeatedStills,
+  colabOneDramaUsePortraits,
+} from "./colabOneDramaStills";
+import {
   colabOneDramaPhotoLabel,
   colabOneDramaReplaceCostume,
 } from "./colabOneDramaFolders";
@@ -108,10 +112,12 @@ describe("Director photo selection and continuity", () => {
     expect(shot.views).toBeUndefined();
     expect(shot.priority).toEqual({});
   });
-  it("keeps the original order for ordinary shots and existing directed takes until an action or retake is requested", () => {
+  it("defaults to neutral portraits on new dialogue but preserves older take allocations", () => {
     const { p, shot } = example();
     const first = () => colabOneDramaRefs(shot, p.roles)[0]?.photo;
     shot.desc = "林安在门前等人。";
+    expect(first()).toBe("pic02");
+    delete shot.autoPortraits;
     expect(first()).toBe("pic00");
     shot.lines[0].text = "快趴下！";
     expect(first()).toBe("pic02");
@@ -135,6 +141,105 @@ describe("Director photo selection and continuity", () => {
     expect(first()).toBe("pic02");
     shot.setup = { pace: "舒缓" };
     expect(first()).toBe("pic00");
+  });
+  it("separates a rainy street still from identity in dialogue, rehearsals and returning shots", async () => {
+    const { p, shot, render } = example();
+    const r = p.roles[0];
+    shot.cast = [r.id];
+    shot.desc = "后排座位上，他侧过脸询问。";
+    shot.lines[0].text = "一直在看什么？";
+    r.photoLabels!.pic00 = "00-原始定妆/01-顾砚舟-雨夜短寸-选定肖像.png";
+    r.photoLabels!.pic02 = "02-头部环绕/01-正面.png";
+    r.photoLabels!.pic03 = "02-头部环绕/02-左前45度.png";
+    expect(colabOneDramaPhotoRisk("正面全身 手扶车门.png")).toBe(true);
+    expect(render().cast_images).toEqual(["pic02", "pic03"]);
+    shot.continuity = "保持坐姿";
+    shot.setup = { propContinuity: "车门已经关好" };
+    expect(render().cast_images).toEqual(["pic02", "pic03"]);
+    shot.continuity = "";
+    shot.motion = { key: "mock", label: "预演", enabled: true, source: "mock" };
+    expect(colabOneDramaRefs(shot, p.roles).map((r) => r.photo)).toEqual([
+      "pic02",
+      "pic03",
+    ]);
+    delete shot.motion;
+    delete shot.setup;
+    const old = { ...shot, id: "legacy" };
+    delete old.autoPortraits;
+    p.shots.push(old);
+    const photos = Object.fromEntries(
+      p.roles.flatMap((r) =>
+        r.photos.map((k) => [k, "data:image/png;base64,AA=="]),
+      ),
+    );
+    const { project } = await colabOneOpenDramaFile(
+      colabOneDramaFile(p, photos),
+      new Set(),
+      [],
+    );
+    expect(project.shots.map((s) => s.autoPortraits)).toEqual([
+      true,
+      undefined,
+    ]);
+    const [first, second] = project.shots.map(
+      (s) => colabOneDramaRefs(s, project.roles)[0].photo,
+    );
+    expect(first).toBe(project.roles[0].photos[2]);
+    expect(second).toBe(project.roles[0].photos[0]);
+  });
+  it("flags only repeated actual cast inputs and swaps just the selected still on eligible shots", () => {
+    const { p, shot } = example();
+    const [r, r2] = p.roles;
+    delete shot.autoPortraits;
+    const make = () => ({
+      ...colabOneDramaShot(),
+      cast: [r.id, r2.id],
+      views: { r0: ["pic00", "pic02", "pic03"], r1: ["pic12"] },
+      priority: { r0: "pic00" },
+      firstFrame: "key",
+    });
+    p.shots = [
+      make(),
+      make(),
+      { ...make(), locked: true },
+      { ...make(), review: "retain" },
+      { ...make(), excludeCast: true },
+      { ...make(), firstFrame: "pic00" },
+    ];
+    for (const sh of p.shots) delete sh.autoPortraits;
+    const before = colabOneDramaSnapshot(p);
+    const [issue] = colabOneDramaRepeatedStills(p);
+    expect(issue.indices).toEqual([0, 1, 2, 3]);
+    expect(issue.manual).toEqual(issue.indices);
+    expect(issue.changes.map((c) => c.index)).toEqual([0, 1]);
+    expect(p.shots).toEqual(before.shots);
+    colabOneDramaUsePortraits(p, issue);
+    expect(p.shots.slice(2)).toEqual(before.shots.slice(2));
+    expect(p.roles).toEqual(before.roles);
+    for (const s of p.shots.slice(0, 2)) {
+      expect(s.firstFrame).toBe("key");
+      expect(s.priority.r0).toBeUndefined();
+      expect(s.views).toEqual({ r0: ["pic02", "pic03"], r1: ["pic12"] });
+    }
+    expect(colabOneDramaRepeatedStills(p)[0].changes).toEqual([]);
+  });
+  it("replaces repeated automatic defaults without taking slots from pinned actors", () => {
+    const { p, shot } = example();
+    shot.desc = "两人聊着天。";
+    shot.cast = ["r0", "r1"];
+    shot.firstFrame = "pic02";
+    shot.image = "scene";
+    delete shot.autoPortraits;
+    shot.views = { r1: ["pic12", "pic13", "pic11", "pic14", "pic16", "pic17"] };
+    p.shots = [shot, structuredClone(shot)];
+    const [issue] = colabOneDramaRepeatedStills(p);
+    expect(issue.manual).toEqual([]);
+    colabOneDramaUsePortraits(p, issue);
+    for (const s of p.shots) {
+      expect(s.views?.r0).toEqual(["pic03"]);
+      expect(colabOneDramaMinimumRefs(s, p.roles)).toBe(9);
+    }
+    expect(colabOneDramaRepeatedStills(p)).toEqual([]);
   });
   it("honors even an original pinned pose, while automatic additions avoid props and reserved frames", () => {
     const { p, shot, render } = example();

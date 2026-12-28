@@ -2,7 +2,12 @@ import type {
   ColabOneDramaPlan,
   ColabOneDramaShot,
 } from "./colabOneShortDrama";
-import { colabOneDramaBeatFor, colabOneDramaBeats } from "./colabOneDramaBeats";
+import {
+  colabOneDramaBeatCast,
+  colabOneDramaBeatFor,
+  colabOneDramaBeats,
+} from "./colabOneDramaBeats";
+import { colabOneDramaCast } from "./colabOneDramaSpeech";
 
 export type ColabOneDramaBeatRange = [number, number];
 export type ColabOneDramaMotion = {
@@ -17,7 +22,7 @@ export function colabOneDramaMotionSource(
   s: ColabOneDramaShot,
   p: ColabOneDramaPlan,
 ) {
-  const cast = new Set([...s.cast, ...s.lines.map((l) => l.who)]);
+  const cast = new Set(colabOneDramaCast(s));
   const setup = s.setup;
   return JSON.stringify([
     p.format,
@@ -43,11 +48,26 @@ export function colabOneDramaMotionSource(
   ]);
 }
 
-export function colabOneDramaStageKey(
+export function colabOneDramaActorSlots(
   s: ColabOneDramaShot,
   p: ColabOneDramaPlan,
 ) {
+  return s.excludeCast
+    ? []
+    : colabOneDramaBeatCast(s, p.roles).map(
+        (role) => p.roles.indexOf(role) + 1,
+      );
+}
+
+export function colabOneDramaStageKey(
+  s: ColabOneDramaShot,
+  p: ColabOneDramaPlan,
+  legacy = false,
+) {
   const v = s.stage?.layout;
+  // Preserve previously approved monochrome clips. New renders must become
+  // stale if editing the cast changes the colour assigned to an actor.
+  const slots = legacy ? [] : [colabOneDramaActorSlots(s, p)];
   if (v?.script !== undefined)
     return JSON.stringify([
       colabOneDramaMotionSource(s, p),
@@ -58,6 +78,7 @@ export function colabOneDramaStageKey(
       v.start,
       v.end,
       v.script,
+      ...slots,
     ]);
   return JSON.stringify([
     colabOneDramaMotionSource(s, p),
@@ -79,6 +100,7 @@ export function colabOneDramaStageKey(
       v.start,
       v.end,
     ],
+    ...slots,
   ]);
 }
 export function colabOneDramaStageReady(
@@ -89,7 +111,8 @@ export function colabOneDramaStageReady(
     !!s.motion?.generated &&
     !!s.stage &&
     s.stage.source === colabOneDramaMotionSource(s, p) &&
-    s.motion.source === colabOneDramaStageKey(s, p)
+    (s.motion.source === colabOneDramaStageKey(s, p) ||
+      s.motion.source === colabOneDramaStageKey(s, p, true))
   );
 }
 // Navigate in shot order and wrap once. Stale scripts must be regenerated,

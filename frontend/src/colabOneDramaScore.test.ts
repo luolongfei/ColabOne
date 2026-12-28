@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { colabOneUploadAnimeEpisodeMedia } from "./colabOneAnimeMedia";
 import {
   colabOneDramaScore,
   colabOneDramaMixMatches,
@@ -63,8 +64,46 @@ it("scores complete cuts by default and leaves H3 shots unchanged", () => {
     remix_only: true,
   });
   expect(colabOneDramaMatches(plan, before)).toBe(true);
-  expect(payload()).toEqual(h3);
-  expect(JSON.stringify(h3)).not.toContain("Muted strings");
+  expect(payload()).toEqual({ ...h3, score: { mode: "off" } });
+  expect(JSON.stringify(h3.shots)).not.toContain("Muted strings");
+});
+
+it("includes a score for programmatic cuts and keeps auditions and trial clips dry", async () => {
+  const plan = production();
+  expect(plan.scoreMode).toBe("auto");
+  delete plan.scoreMode;
+  for (const pass of ["draft", "final", "trial", "audition"] as const) {
+    const payload = colabOneDramaPayload(plan, pass, String, String);
+    expect(payload.quality).toBe(pass === "final" ? "final" : "draft");
+    expect(payload.score).toEqual(colabOneDramaScore(plan, pass, true));
+    const { cleanPayload } = await colabOneUploadAnimeEpisodeMedia(
+      payload, async () => ({ id: "image" }), () => true, "drama",
+    );
+    expect(cleanPayload.score).toEqual(payload.score);
+  }
+  const warnings: string[] = [];
+  const legacy = { scoreSupported: false };
+  expect(() => colabOneDramaPayload(plan, "draft", String, String, legacy)).toThrow(/仅出原声/);
+  const dry = colabOneDramaPayload(plan, "draft", String, String, {
+    ...legacy, warn: (message) => warnings.push(message),
+  });
+  expect(dry).not.toHaveProperty("score");
+  expect(warnings[0]).toContain("仅出原声");
+});
+
+it("preserves the chosen take's mix when only burning subtitles", () => {
+  const plan = production();
+  const take: ColabOneDramaVersion = { task: "old", pass: "draft", plan: colabOneDramaSnapshot(plan) };
+  const options = { repackage: take };
+  const send = () => colabOneDramaPayload(plan, "draft", String, String, options);
+  expect(send().score).toEqual({ mode: "off" });
+  take.scoreMode = "auto";
+  take.scoreCues = [{ start: 1, mood: "tender", intensity: 3 }];
+  plan.scoreMode = "off";
+  expect(send().score).toEqual({ mode: "auto", cues: take.scoreCues });
+  expect(() => colabOneDramaPayload(plan, "draft", String, String, {
+    ...options, scoreSupported: false,
+  })).toThrow(/保留原版本的配乐/);
 });
 
 it("matches visual takes across new score choices and never relabels an old dry cut", () => {

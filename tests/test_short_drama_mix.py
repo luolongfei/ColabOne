@@ -132,11 +132,11 @@ def runner(tmp_path):
     mock._execute_single_prompt = execute
     r = drama.ColabOneShortDramaRunner(mock)
 
-    def render(**updates):
+    def render(*, task=None, **updates):
         spec = _episode(**updates)
         req = WorkflowRunRequest(workflow_id="short-drama-h3",
                                  overrides={"pipeline.episode_json": json.dumps(spec)})
-        task = ColabOneTask("comfyui_run")
+        task = task or ColabOneTask("comfyui_run")
         record, = r.run(task, {"id": req.workflow_id, "name": "片场"}, req)
         return store.outputs_dir / (record["id"] + ".mp4"), record
 
@@ -146,8 +146,12 @@ def runner(tmp_path):
 @needs_ffmpeg
 def test_entire_score_pipeline_mix_is_audible_ducked_and_reversible(runner):
     render, calls = runner
-    dry, _ = render(score=None)
+    legacy = ColabOneTask("comfyui_run")
+    dry, dry_meta = render(score=None, task=legacy)
     assert calls == ["camera"] * 3
+    assert dry_meta["run_config"]["score_mode"] == dry_meta["run_config"]["params"]["score_mode"] == "off"
+    assert "原声版" in dry_meta["filename"] and "仅原声" in legacy.message
+    assert any("未收到配乐设置" in log["message"] and log["level"] == "warning" for log in legacy.logs)
     score = dict(_episode()["score"], remix_only=True)
     movie, metadata = render(score=score)
     assert metadata["run_config"]["score_mode"] == "auto"

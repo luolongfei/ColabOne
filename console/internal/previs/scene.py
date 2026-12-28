@@ -189,12 +189,7 @@ class Actor(Mannequin):
                 reach = .51 if action in ("embrace","protect") else (.42 if action=="impact" and first else .25)
                 free = free.lerp(shoulder+Vector((d*reach,side*.065,-.08+side*.04)),hold)
                 grip = hold
-            mid = joint(shoulder,free,.321,.303,Vector((-d*.5,side*.29,-1)))
-            segment(arm,shoulder,mid)
-            segment(sleeve,mid,free)
-            key(elbow,"location",mid)
-            pose(palm,free,d*1.23*(1-grip))
-            pose(thumb,free+Vector((d*.013,-.041,.022*grip)),d*1.23*(1-grip))
+            self.hands.append(ColabOneHand(self, side, shoulder, free, grip))
 
 
 players = [Actor(i) for i in range(1, n+1)]
@@ -218,6 +213,7 @@ for frame in range(1,scene.frame_end+1):
     key(prop,"location",center)
     for player in players:
         player.animate(t,center)
+    pose_arms(players)
     progress = ease(t,0,1)
     field = base
     target = Vector((0,0,{"wide":.94,"full":.94,"medium":1.25,"close":1.40}[plan["framing"]]))

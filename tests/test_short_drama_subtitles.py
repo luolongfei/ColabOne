@@ -31,9 +31,11 @@ from server.short_drama_align import (
     colabone_drama_segment_shot_cues,
 )
 from server.short_drama_subtitles import (
+    COLABONE_ASS_TIMELINE_PREFIX,
     COLABONE_SUBTITLE_FONTS,
     colabone_build_drama_ass,
     colabone_build_drama_srt,
+    colabone_drama_subtitle_text,
     colabone_extract_font_family_name,
     colabone_parse_drama_ass_timeline,
     colabone_stage_subtitle_font,
@@ -177,6 +179,111 @@ def test_subtitle_schema_validates_custom_font_and_rejects_paid_repackage():
         )
 
 
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("“我不是故意的。”", "我不是故意的"),
+        ("《顾先生》……您能不能，买一束花？", "顾先生您能不能，买一束花"),
+        ("，我全要， ,，快走！, \n！？\n 命只有一条。", "我全要，快走\n命只有一条"),
+        ("… Wait ,  don’t go! \r\n«Oui, José.»", "Wait, dont go\nOui, José"),
+        ("「ずっと、ここにいるよ！」", "ずっとここにいるよ"),
+        ("♪♡️！ …，。\n+*#:；", ""),
+    ],
+)
+def test_subtitle_only_allows_internal_commas(raw, expected):
+    assert colabone_drama_subtitle_text(raw) == expected
+    assert colabone_drama_subtitle_text(expected) == expected
+
+
+@pytest.mark.parametrize("width,height,ass_size", [(480, 832, 54), (768, 1344, 86), (1080, 1920, 122)])
+def test_portrait_default_scales_and_wraps_only_the_screen_copy(width, height, ass_size):
+    ep = _base_episode(subtitles={"mode": "auto"})
+    spec, _ = colabone_short_drama_request(
+        WorkflowRunRequest(workflow_id="short-drama-h3", overrides={"pipeline.episode_json": json.dumps(ep)})
+    )
+    style = spec.subtitles.style
+    assert style.font_id == "noto_sans_cjk"
+    assert style.font_size == 84 and style.max_chars_per_line == 11 and style.margin_v_pct == 19
+    cue = ColabOneDramaSubtitleCue(
+        id="long", text="阿棠看着窗外，钟楼上的人已经走了。", start_ms=80, end_ms=3600,
+        words=[
+            ColabOneDramaSubtitleWord(text="阿棠看着窗外，", start_ms=80, end_ms=1400),
+            ColabOneDramaSubtitleWord(text="钟楼上的人已经走了。", start_ms=1600, end_ms=3600, emphasis=True),
+        ],
+    )
+    ass = colabone_build_drama_ass(
+        [cue], style, width=width, height=height, font_family="Noto Sans CJK SC",
+    )
+    assert f"Style: ColabOneDrama,Noto Sans CJK SC,{ass_size}," in ass
+    event = next(row for row in ass.splitlines() if row.startswith("Dialogue:"))
+    assert r"阿棠看着窗外\N{\1c" in event and "钟楼上的人已经走了" in event
+    parsed = colabone_parse_drama_ass_timeline(ass)
+    assert parsed["cues"][0]["text"] == "阿棠看着窗外，钟楼上的人已经走了"
+    assert parsed["cues"][0]["words"][1]["start_ms"] == 1600
+    assert parsed["style"]["font_size"] == 84
+
+
+def test_portrait_style_preserves_custom_size_and_landscape_defaults():
+    def get_style(aspect, style):
+        ep = _base_episode(subtitles={"mode": "auto", "style": style})
+        ep["aspect_ratio"] = aspect
+        spec, _ = colabone_short_drama_request(
+            WorkflowRunRequest(workflow_id="short-drama-h3", overrides={"pipeline.episode_json": json.dumps(ep)})
+        )
+        return spec.subtitles.style
+
+    assert get_style("16:9", {}) == ColabOneDramaSubtitleStyle()
+    assert get_style("9:16", {"preset": "custom", "font_size": 76}).font_size == 76
+    assert get_style("9:16", {"max_chars_per_line": 7}).max_chars_per_line == 7
+
+
+def test_portrait_tail_counts_only_display_characters():
+    words = [
+        {"text": text, "start_ms": i * 180, "end_ms": (i + 1) * 180}
+        for i, text in enumerate("阿棠你一直盯着外面在做什么？")
+    ]
+    cues = colabone_drama_segment_shot_cues("s1", 0, 3000, [{"words": words}], max_chars_per_line=11)
+    assert [cue.text for cue in cues] == ["阿棠你一直盯着外面在做什么"]
+
+
+def test_legacy_cue_words_follow_clean_text_without_retiming():
+    cue = ColabOneDramaSubtitleCue(
+        id="old", text="“雨会冷……”，，走！", start_ms=100, end_ms=2200,
+        words=[
+            ColabOneDramaSubtitleWord(text="雨会冷！", start_ms=100, end_ms=1350, emphasis=True),
+            ColabOneDramaSubtitleWord(text="，", start_ms=1350, end_ms=1400),
+            ColabOneDramaSubtitleWord(text="走……", start_ms=1490, end_ms=2200),
+        ],
+    )
+    blank = cue.model_copy(update={"id": "blank", "text": "？！，"})
+    stale = cue.model_copy(update={"id": "stale", "text": "阿棠。", "start_ms": 2400, "end_ms": 2800})
+    cues = [blank, cue, stale]
+    assert colabone_build_drama_srt(cues) == (
+        "1\n00:00:00,100 --> 00:00:02,200\n雨会冷，走\n\n"
+        "2\n00:00:02,400 --> 00:00:02,800\n阿棠\n"
+    )
+    ass = colabone_build_drama_ass(
+        cues, ColabOneDramaSubtitleStyle(highlight_mode="karaoke_fill"),
+        width=768, height=1344, font_family="Studio",
+    )
+    events = [line for line in ass.splitlines() if line.startswith("Dialogue:")]
+    assert len(events) == 2
+    assert "雨会冷，" in events[0] and "走" in events[0] and r"{\k14}" in events[0]
+    assert events[1].endswith(",,阿棠")
+    assert all(c not in ass for c in "。？！…“”")
+    parsed = colabone_parse_drama_ass_timeline(ass)
+    first, second = parsed["cues"]
+    assert first["text"] == "雨会冷，走"
+    assert first["words"] == [
+        {"text": "雨会冷，", "start_ms": 100, "end_ms": 1350, "emphasis": True},
+        {"text": "走", "start_ms": 1490, "end_ms": 2200, "emphasis": False},
+    ]
+    assert second["words"] == []
+    legacy = COLABONE_ASS_TIMELINE_PREFIX + json.dumps({"cues": [c.model_dump() for c in cues]})
+    assert colabone_parse_drama_ass_timeline(legacy)["cues"] == [first, second]
+    assert cue.text == "“雨会冷……”，，走！" and cue.words[0].text == "雨会冷！"
+
+
 def test_srt_and_ass_compile_escape_karaoke_and_roundtrip():
     cues = [
         ColabOneDramaSubtitleCue(
@@ -197,7 +304,7 @@ def test_srt_and_ass_compile_escape_karaoke_and_roundtrip():
 
     srt = colabone_build_drama_srt(cues)
     assert "00:00:00,250 --> 00:00:02,450" in srt
-    assert r"别怕 {测试}\继续走" in srt
+    assert "别怕 测试继续走" in srt
 
     for mode in ("none", "karaoke_fill", "karaoke_pop", "keyword"):
         style = ColabOneDramaSubtitleStyle(
@@ -223,9 +330,9 @@ def test_srt_and_ass_compile_escape_karaoke_and_roundtrip():
         )
         assert "PlayResX: 1080" in ass
         assert "PlayResY: 1920" in ass
-        # Escaped user braces must never turn into raw ASS override commands.
-        assert r"\{测试\}" in ass
-        assert r"\\继续走" in ass
+        # Display punctuation is removed before adding generated ASS commands.
+        assert "{测试}" not in ass and r"\继续走" not in ass
+        assert "别怕 测试继续走" in ass
         if mode == "karaoke_fill":
             assert r"\kf" in ass
         elif mode == "karaoke_pop":
@@ -292,6 +399,9 @@ def test_aligner_caching_segmentation_and_fallback(tmp_path, monkeypatch):
     assert src1 == "qwen3_forced_aligner"
     assert calls == 1
     assert len(cues1) >= 2
+    assert "".join(c.text for c in cues1).replace("，", "") == "今晚别回头快往前面跑"
+    assert all("".join(w.text for w in c.words) == c.text for c in cues1)
+    assert spec.shots[0].dialogues[0].text_primary == "今晚别回头，快往前面跑！"
     assert all(0 <= c.start_ms < c.end_ms <= 4000 for c in cues1)
     assert all(cues1[i - 1].end_ms <= cues1[i].start_ms for i in range(1, len(cues1)))
 
@@ -315,7 +425,7 @@ def test_aligner_caching_segmentation_and_fallback(tmp_path, monkeypatch):
     )
     assert src3 == "fallback"
     assert len(cues3) >= 1
-    assert all(c.words for c in cues3)
+    assert all(c.words and c.text == colabone_drama_subtitle_text(c.text) for c in cues3)
 
 
 def test_store_custom_font_upload_and_stage_font(tmp_path):
@@ -507,7 +617,10 @@ def test_runner_draft_final_and_repackage_multi_artifact_delivery(tmp_path, monk
     assert h3_calls == 2  # Zero GPU reshoot!
     ass_rec = next(r for r in repack_records if r["extension"] == "ass")
     ass_text = (tmp_path / "root" / "comfyui-outputs" / f"{ass_rec['id']}.ass").read_text(encoding="utf-8")
-    assert "手工修改后的台词！" in ass_text
+    assert "手工修改后的台词" in ass_text and "！" not in ass_text
+    srt_rec = next(r for r in repack_records if r["extension"] == "srt")
+    srt_text = (tmp_path / "root" / "comfyui-outputs" / f"{srt_rec['id']}.srt").read_text(encoding="utf-8")
+    assert srt_text.endswith("\n手工修改后的台词\n")
     assert "Brand Serif" in ass_text
     parsed = colabone_parse_drama_ass_timeline(ass_text)
     assert parsed is not None and parsed["alignment_source"] == "manual"
@@ -626,7 +739,17 @@ def test_repackage_only_reencodes_changed_title_card_without_gpu_reshoot(tmp_pat
         {**ep["shots"][0], "start_keyframe": f"input_id:{r1['id']}"},
     ]
 
-    # Initial final render shoots H3 once and encodes card1.
+    # First prove the video take on the draft pass. The final must shoot it once.
+    runner.run(
+        _FakeTask("draft"),
+        wf,
+        WorkflowRunRequest(
+            workflow_id="short-drama-h3",
+            overrides={"pipeline.episode_json": json.dumps({**ep, "quality": "draft"}, ensure_ascii=False)},
+        ),
+    )
+    assert h3_calls == 1
+    h3_calls = 0
     runner.run(
         _FakeTask("t1"),
         wf,
@@ -653,7 +776,7 @@ def test_repackage_only_reencodes_changed_title_card_without_gpu_reshoot(tmp_pat
     assert any((r.get("run_config") or {}).get("artifact_role") == "subtitled_master" for r in recs)
 
 
-def test_aligner_preserves_heavy_cjk_punctuation_and_silent_cutaway_emits_no_empty_subs(tmp_path, monkeypatch):
+def test_aligner_handles_heavy_cjk_punctuation_and_silent_cutaway_emits_no_empty_subs(tmp_path, monkeypatch):
     clip = tmp_path / "punct.mp4"
     clip.write_bytes(b"punct-clip")
     ep = _base_episode(
@@ -704,14 +827,14 @@ def test_aligner_preserves_heavy_cjk_punctuation_and_silent_cutaway_emits_no_emp
     # Must stay on qwen3_forced_aligner (never false-fallback due to CJK punctuation!).
     assert src == "qwen3_forced_aligner"
     combined = "".join(c.text for c in cues)
-    assert "啊" in combined and "快走" in combined
+    assert combined == "啊别怕快走"
 
     # Silent cutaway-only film must not emit empty .srt/.ass files.
     store = ColabOneComfyWorkflowStore(tmp_path / "silent_root", builtin_templates=[])
     img_path = tmp_path / "bg.png"
     Image.new("RGB", (64, 64), (10, 20, 30)).save(img_path)
     img_rec = store.save_input("bg.png", base64.b64encode(img_path.read_bytes()).decode("ascii"))
-    silent_ep = _base_episode(quality="final", subtitles={"mode": "auto"}, dialogues=[])
+    silent_ep = _base_episode(quality="draft", subtitles={"mode": "auto"}, dialogues=[])
     silent_ep["shots"][0]["kind"] = "cutaway"
     silent_ep["shots"][0]["start_keyframe"] = f"input_id:{img_rec['id']}"
 

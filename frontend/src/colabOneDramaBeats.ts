@@ -2,6 +2,10 @@ import type {
   ColabOneDramaShot,
   ColabOneDramaRole,
 } from "./colabOneShortDrama";
+import {
+  colabOneDramaCast,
+  colabOneDramaVoiceOnly,
+} from "./colabOneDramaSpeech";
 
 // One continuous shot, not a request for the model to invent more cuts.
 export const colabOneDramaBeats = [
@@ -43,7 +47,8 @@ export const colabOneDramaBeats = [
     parts: ["同框交代双方位置", "看清一脚踢中", "受击者松手退开，人质脱身"],
     a: "出脚者",
     b: "受击者",
-    match: /(?:一脚踢中|踢退|踢开|踢倒).{0,30}(?:人质|松手|脱身|挣脱|救下|救出|解救)/,
+    match:
+      /(?:一脚踢中|踢退|踢开|踢倒).{0,30}(?:人质|松手|脱身|挣脱|救下|救出|解救)/,
     cue: (a: string, b: string) =>
       `Keep both bodies and feet in one clear side view. ${a || "The rescuer"} kicks ${b || "the captor"} once. Show contact before recoil. The captor alone reels back and lets go. The captive escapes. No cutaway or other rescuers.`,
   },
@@ -125,7 +130,13 @@ export function colabOneDramaBeatExtras(
   });
 }
 export function colabOneDramaBeatFor(s: ColabOneDramaShot) {
-  if (s.kind === "card" || s.kind === "cutaway" || s.excludeCast) return;
+  if (
+    s.kind === "card" ||
+    s.kind === "cutaway" ||
+    s.excludeCast ||
+    colabOneDramaVoiceOnly(s)
+  )
+    return;
   const chosen = s.setup?.blockingBeat;
   if (chosen) return colabOneDramaBeats.find((b) => b.name === chosen);
   if (
@@ -150,7 +161,7 @@ export function colabOneDramaBeatCast(
   s: ColabOneDramaShot,
   roles: ColabOneDramaRole[],
 ) {
-  const ids = new Set([...s.cast, ...s.lines.map((l) => l.who)]);
+  const ids = new Set(colabOneDramaCast(s));
   return roles.filter((r) => ids.has(r.id) && r.name.trim());
 }
 export function colabOneDramaBeatNotes(

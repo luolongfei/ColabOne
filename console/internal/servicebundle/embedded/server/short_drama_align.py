@@ -16,11 +16,13 @@ import requests
 from common.comfyui import (
     ColabOneDramaSubtitleCue,
     ColabOneDramaSubtitleWord,
+    ColabOneShortDramaLine,
     ColabOneShortDramaShot,
     ColabOneShortDramaSpec,
 )
 from common.files import atomic_json, colabone_sanitized_subprocess_env
 from server.digital_human import _run_ffmpeg_command
+from server.short_drama_subtitles import colabone_drama_subtitle_cues, colabone_drama_subtitle_text
 from server.tts_engines import _ensure_parent_venv_pth
 
 COLABONE_ALIGNER_REPO = "Qwen/Qwen3-ForcedAligner-0.6B"
@@ -67,7 +69,7 @@ COLABONE_ALIGNER_FILES: dict[str, tuple[int, str]] = {
 _LANG_TO_QWEN = {"zh": "Chinese", "en": "English", "ja": "Japanese"}
 _HARD_BREAK_PUNCT = frozenset("。！？!?；;\n")
 _SOFT_BREAK_PUNCT = frozenset("，、,:：")
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|[\u3040-\u30ff\u3400-\u9fff]|[^\s]")
+_TOKEN_RE = re.compile(r"(?:[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|\S)\s*")
 
 _ALIGNER_WORKER_SCRIPT = textwrap.dedent(
     """\
@@ -240,6 +242,16 @@ def _token_visual_weight(token: str) -> float:
     return max(0.5, weight)
 
 
+def _subtitle_speaker(line: ColabOneShortDramaLine) -> str:
+    # Keep voice direction in ASS speaker metadata, outside the spoken text.
+    if line.delivery == "narration":
+        return "旁白"
+    if line.delivery == "inner":
+        suffix = "（内心独白）"
+        return line.speaker_name[:120 - len(suffix)] + suffix
+    return line.speaker_name
+
+
 def colabone_drama_estimate_shot_words(
     shot: ColabOneShortDramaShot,
 ) -> list[dict[str, Any]]:
@@ -275,7 +287,7 @@ def colabone_drama_estimate_shot_words(
             w_cursor = w_end
         grouped.append(
             {
-                "speaker": line.speaker_name,
+                "speaker": _subtitle_speaker(line),
                 "language": line.language,
                 "text": line.text_primary,
                 "words": words,
@@ -360,7 +372,7 @@ def _map_aligned_tokens_to_lines(
             last_end = tok_end
         grouped.append(
             {
-                "speaker": line.speaker_name,
+                "speaker": _subtitle_speaker(line),
                 "language": line.language,
                 "text": line.text_primary,
                 "words": words,
@@ -528,9 +540,10 @@ def colabone_drama_segment_shot_cues(
 
         if current:
             # Merge orphan tiny trailing token (<= 2 CJK chars) into previous chunk if it fits lightly.
+            tail = colabone_drama_subtitle_text("".join(str(w.get("text") or "") for w in current))
             if (
                 chunks
-                and sum(_token_visual_weight(str(w.get("text") or "")) for w in current) <= 2.2
+                and _token_visual_weight(tail) <= 2.2
                 and sum(_token_visual_weight(str(w.get("text") or "")) for w in chunks[-1]) <= budget * 1.15
             ):
                 chunks[-1].extend(current)
@@ -571,6 +584,9 @@ def colabone_drama_segment_shot_cues(
                     words=word_models,
                 )
             )
+
+    # Preserve punctuation until after segmentation so pauses and boundaries survive.
+    cues = colabone_drama_subtitle_cues(cues)
 
     # Enforce strict monotonic non-overlapping cue spans.
     for i in range(1, len(cues)):
@@ -617,7 +633,8 @@ def colabone_drama_align_shots(
             task.check()
         _, clip_sha = _sha256_file(clip_path)
         dialogue_sig = [
-            {"speaker": d.speaker_name, "text": d.text_primary, "language": d.language}
+            {"speaker": d.speaker_name, "text": d.text_primary, "language": d.language,
+             **({"delivery": d.delivery} if d.delivery != "dialogue" else {})}
             for d in shot.dialogues
         ]
         key_payload = json.dumps(

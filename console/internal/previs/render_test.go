@@ -74,3 +74,19 @@ func TestColabOneCustomTimelineIsData(t *testing.T) {
 		}
 	}
 }
+
+func TestColabOneActorSlots(t *testing.T) {
+	p := ColabOnePrevisPlan{Seconds: 3, Count: 2, Start: 25, End: 65, Script: "camera((0,-3,1),(0,0,1),48)"}
+	for _, slots := range [][]int{nil, {1, 2}, {256, 11}} {
+		p.ActorSlots = slots
+		if !p.Valid() {
+			t.Errorf("unexpected invalid cast mapping %v", slots)
+		}
+	}
+	for _, slots := range [][]int{{}, {1}, {2, 2}, {0, 1}, {1, -2}, {1, 2, 3}, {1, 257}} {
+		p.ActorSlots = slots
+		if p.Valid() {
+			t.Errorf("accepted invalid cast mapping %v", slots)
+		}
+	}
+}

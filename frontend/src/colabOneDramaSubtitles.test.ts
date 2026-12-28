@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  COLABONE_ASS_TIMELINE_PREFIX,
   COLABONE_DRAMA_SUBTITLE_FONTS,
   COLABONE_DRAMA_SUBTITLE_PRESETS,
   colabOneBuildDramaASS,
   colabOneBuildDramaSRT,
+  colabOneCleanDramaCues,
   colabOneDramaDefaultCardStyle,
   colabOneDramaDefaultSubtitles,
   colabOneDramaSubtitlePlanSignature,
+  colabOneDramaSubtitleText,
   colabOneDramaSubtitlesPayload,
   colabOneEstimateDramaCues,
   colabOneExtractFontFamilyName,
@@ -25,10 +28,12 @@ import {
 } from "./colabOneOutputGallery";
 import {
   colabOneDramaMatches,
+  colabOneDramaPayload,
   colabOneDramaProject,
   colabOneDramaShot,
 } from "./colabOneShortDrama";
 import { colabOneDramaFile, colabOneOpenDramaFile } from "./colabOneDramaFile";
+import { colabOneLayoutDramaCue } from "./colabOneDramaSubtitleText";
 
 function buildSyntheticSfnt(family: string, otf = false): Uint8Array {
   const utf16: number[] = [];
@@ -88,6 +93,42 @@ describe("colabOneDramaSubtitles", () => {
     expect(colabOneExtractFontFamilyName(otf)).toBe("Cinema Title OTF");
   });
 
+  it("sizes portrait presets for a phone and wraps a copy of long captions without clipping", () => {
+    const { style } = colabOneDramaDefaultSubtitles("9:16");
+    expect(style).toMatchObject({
+      fontId: "noto_sans_cjk", fontSize: 84, marginVPct: 19, maxCharsPerLine: 11,
+    });
+    const text = "民国二十年，上海滩的雨总下个不停";
+    const cue = {
+      id: "cue", shotId: "s", speaker: "", text,
+      language: "zh" as const, startMs: 0, endMs: 2400,
+      words: Array.from(text).map((w, i) => ({
+        text: w, startMs: 120 * i, endMs: 120 * (i + 1),
+      })),
+    };
+    const [clean] = colabOneCleanDramaCues([cue]);
+    const wrapped = colabOneLayoutDramaCue(clean, style, "9:16");
+    expect(wrapped.text).toBe("民国二十年\n上海滩的雨总下个不停");
+    expect(wrapped.words.map((w) => w.text).join("")).toBe(wrapped.text);
+    expect(wrapped.words.map((w) => w.startMs)).toEqual(clean.words.map((w) => w.startMs));
+    const ass = colabOneBuildDramaASS([cue], style, "9:16");
+    expect(ass).toContain("Style: ColabOneDrama,Noto Sans CJK SC,122,");
+    expect(ass).toContain("民国二十年\\N上海滩的雨总下个不停");
+    expect(colabOneParseDramaASSTimeline(ass)?.cues[0].text).toBe(text);
+    expect(colabOneLayoutDramaCue(clean, style, "16:9")).toBe(clean);
+    const long = { ...clean, words: [], text: "雨夜里的海棠花".repeat(6) };
+    for (const preset of COLABONE_DRAMA_SUBTITLE_PRESETS) {
+      const st = preset.build("9:16");
+      const rendered = colabOneLayoutDramaCue(long, st, "9:16").text.split("\n");
+      expect(st.fontSize).toBeGreaterThanOrEqual(76);
+      expect(rendered.join("")).toBe(long.text);
+      for (const row of rendered) {
+        expect(row.length).toBeLessThanOrEqual(st.maxCharsPerLine);
+        expect(row.length * (st.fontSize + st.letterSpacing)).toBeLessThanOrEqual(950);
+      }
+    }
+  });
+
   it("estimates cues, supports split/merge/nudge/emphasis, and exports SRT & ASS round-trip", () => {
     const p = colabOneDramaProject();
     p.format = "9:16";
@@ -144,14 +185,86 @@ describe("colabOneDramaSubtitles", () => {
       projectId: p.id,
       alignmentSource: "manual",
     });
-    expect(ass).toContain("\\{");
-    expect(ass).toContain("\\}");
-    expect(ass).toContain("\\\\");
+    expect(ass).not.toContain("\\{");
+    expect(ass).not.toContain("\\}");
+    expect(ass).not.toContain("\\\\");
+    expect(srt).toContain("测试 防注入台词");
     expect(ass).toContain("\\kf");
     const parsed = colabOneParseDramaASSTimeline(ass);
     expect(parsed?.alignmentSource).toBe("manual");
     expect(parsed?.cues[0].startMs).toBe(500);
     expect(parsed?.cues[0].words[0].emphasis).toBe(true);
+  });
+
+  it("allows only interior commas per subtitle line without changing the script or speech", () => {
+    expect(colabOneDramaSubtitleText(
+      "，, “下雨了！” ，,快走……。，\r\n ,！？\n‘Hello,  world.’\n❤️‍🔥",
+    )).toBe("下雨了，快走\nHello, world");
+    const plan = colabOneDramaProject();
+    plan.roles = [{ id: "r1", name: "阿棠", intro: "", personality: "", photos: [] }];
+    const shot = colabOneDramaShot("shot");
+    const original = "“对、对不起……”我不是故意的。";
+    shot.desc = "湿漉漉的街口";
+    shot.lines = [{ id: "l1", who: "r1", text: original, mood: "", keep: true }];
+    const card = colabOneDramaShot("card");
+    card.desc = "民国二十年，雨夜。";
+    plan.shots = [shot, card];
+    const cues = colabOneEstimateDramaCues(plan, 20);
+    expect(cues.map((c) => c.text)).toEqual(["对对不起我不是故意的"]);
+    const payload = () => colabOneDramaPayload(plan, "final", () => "", (txt) => txt);
+    expect(payload().shots[0].dialogues[0].text_primary).toBe(original);
+    expect(payload().shots[1].start_keyframe).toBe("民国二十年，雨夜");
+    expect(card.desc).toBe("民国二十年，雨夜。");
+    card.desc = "……";
+    expect(payload).toThrow("时间字幕");
+  });
+
+  it("cleans legacy, manually edited and aligned cues in all rendered and exported forms", () => {
+    const cue = {
+      id: "c1", shotId: "s1", speaker: "顾砚舟", language: "zh" as const,
+      startMs: 10, endMs: 1500, text: "「别看了，雨会冷！」",
+      words: [
+        { text: "别看了", startMs: 15, endMs: 450 },
+        { text: "，", startMs: 450, endMs: 460 },
+        { text: "雨会冷！", startMs: 950, endMs: 1450, emphasis: true },
+      ],
+    };
+    const cues = [{ ...cue, id: "empty", text: " ，…。" }, cue];
+    const clean = colabOneCleanDramaCues(cues);
+    expect(clean).toHaveLength(1);
+    expect(clean[0].words).toEqual([
+      { ...cue.words[0], text: "别看了，" },
+      { ...cue.words[2], text: "雨会冷" },
+    ]);
+    expect(colabOneFindActiveSubtitleCue(clean, 1000)?.activeWordIndex).toBe(1);
+    expect(colabOneBuildDramaSRT(cues)).toBe(
+      "1\n00:00:00,010 --> 00:00:01,500\n别看了，雨会冷\n",
+    );
+    const plan = colabOneDramaProject();
+    plan.subtitles = {
+      ...colabOneDramaDefaultSubtitles("9:16"), cues, cuesEdited: true,
+    };
+    const wire = colabOneDramaSubtitlesPayload(plan, () => "");
+    expect(wire.cues).toHaveLength(1);
+    expect(wire.cues[0].text).toBe(clean[0].text);
+    expect(wire.cues[0].words[1]).toMatchObject({ text: "雨会冷", start_ms: 950 });
+    const style = plan.subtitles.style;
+    for (const highlightMode of ["karaoke_fill", "karaoke_pop", "keyword", "none"] as const) {
+      const ass = colabOneBuildDramaASS(cues, { ...style, highlightMode }, "9:16");
+      const events = ass.split("\n").filter((s) => s.startsWith("Dialogue:"));
+      expect(events).toHaveLength(1);
+      expect(events[0].replace(/\{[^}]*\}/g, "")).toMatch(/,,别看了，雨会冷$/);
+      const meta = ass.split("\n").find((s) => s.startsWith(COLABONE_ASS_TIMELINE_PREFIX))!;
+      expect(JSON.parse(meta.slice(COLABONE_ASS_TIMELINE_PREFIX.length)).cues).toEqual(wire.cues);
+    }
+    const legacy = COLABONE_ASS_TIMELINE_PREFIX + JSON.stringify({ cues });
+    expect(colabOneParseDramaASSTimeline(legacy)?.cues).toEqual(clean);
+    const split = colabOneSplitSubtitleCue(clean, cue.id);
+    expect(split.map((c) => c.text)).toEqual(["别看了", "雨会冷"]);
+    expect(colabOneUpdateSubtitleCueText(clean, cue.id, "别看了，雨会冷？")).toEqual(clean);
+    expect(colabOneUpdateSubtitleCueText(clean, cue.id, "……")).toEqual(clean);
+    expect(colabOneCleanDramaCues([{ ...cue, text: "看看雨。" }])[0].words).toEqual([]);
+    expect(cue.words[2].text).toBe("雨会冷！");
   });
 
   it("excludes subtitle edits from visual take matching and round-trips .colabone.json with custom fonts", async () => {

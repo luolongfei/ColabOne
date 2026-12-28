@@ -65,20 +65,51 @@ export type ColabOneDirectorRun = {
   media: (task: string) => Promise<{ url: string; release: () => void }>;
 };
 
+// Compare against the preceding performance, even when an insert briefly
+// leaves the scene. A title card or a new scene breaks this dependency.
+function previousPerformance(shots: ColabOneDramaShot[], i: number) {
+  const current = shots[i];
+  if (current.kind === "card" || current.kind === "cutaway") return;
+  const scene = current.scene.trim();
+  let before = i - 1;
+  while (before >= 0 && shots[before].kind === "cutaway") before--;
+  if (
+    before < 0 ||
+    shots[before].kind === "card" ||
+    shots[before].scene.trim() !== scene ||
+    (!scene && before !== i - 1)
+  )
+    return;
+  return before;
+}
+
 export function colabOneDirectorObservation(
   plan: ColabOneDramaPlan,
   i: number,
   criteria: string,
   wish: string,
   times: number[],
+  comparison?: { index: number; side: "left" | "top" },
 ) {
   const shot = plan.shots[i];
   const cast = colabOneDramaCast(shot);
   const range = colabOneDramaBeatRange(shot);
+  const prior = comparison && plan.shots[comparison.index];
   return {
     wish,
     times,
     criteria,
+    ...(comparison &&
+      prior && {
+        previousShot: {
+          number: comparison.index + 1,
+          side: comparison.side,
+          scene: prior.scene,
+          description: prior.desc,
+          continuity: prior.continuity,
+          props: prior.setup?.propContinuity || prior.setup?.props,
+        },
+      }),
     shot: {
       number: i + 1,
       title: shot.title,
@@ -105,7 +136,10 @@ export function colabOneDirectorObservation(
             .filter((r) => cast.includes(r.id))
             .map((r) => ({ name: r.name, appearance: r.intro.slice(0, 350) })),
       lines: shot.lines.map((l) => ({
-        speaker: plan.roles.find((r) => r.id === l.who)?.name,
+        ...(l.delivery && l.delivery !== "dialogue" && { delivery: l.delivery }),
+        speaker: l.delivery === "narration"
+          ? "Narrator"
+          : plan.roles.find((r) => r.id === l.who)?.name,
         text: l.text,
       })),
     },
@@ -282,9 +316,24 @@ export async function colabOneRunDramaDirector(
   }
   const review = async (id: string, changed?: number[]) => {
     const plan = colabOneDramaSnapshot(project);
-    const indices = plan.shots.flatMap((s, i) =>
-      s.kind !== "card" && (!changed || changed.includes(i)) ? [i] : [],
+    const previous = plan.shots.map((_, i) =>
+      previousPerformance(plan.shots, i),
     );
+    const ends: number[] = [];
+    const indices: number[] = [];
+    for (const [i, shot] of plan.shots.entries()) {
+      ends.push((ends[i - 1] ?? 0) + shot.seconds);
+      const before = previous[i];
+      // A new take invalidates its own report and only the comparisons
+      // that used its closing frame. Never add these neighbours to render().
+      if (
+        shot.kind !== "card" &&
+        (!changed ||
+          changed.includes(i) ||
+          (before !== undefined && changed.includes(before)))
+      )
+        indices.push(i);
+    }
     status("正在读取初剪画面");
     const media = await host.media(id);
     try {
@@ -292,15 +341,14 @@ export async function colabOneRunDramaDirector(
       if (!changed) session.reports = [];
       else
         session.reports = session.reports.filter(
-          (r) => !changed.includes(r.index),
+          (r) => !indices.includes(r.index),
         );
       session.task = id;
       for (const [n, index] of indices.entries()) {
         check();
         const shot = plan.shots[index];
-        const start = plan.shots
-          .slice(0, index)
-          .reduce((t, s) => t + s.seconds, 0);
+        const start = ends[index - 1] ?? 0;
+        const before = previous[index];
         status(
           (changed ? "复审" : "审片") +
             " · 第 " +
@@ -311,13 +359,14 @@ export async function colabOneRunDramaDirector(
             indices.length,
         );
         const action = colabOneDramaAction(shot);
-        const { images, times } = await colabOneDramaEvidence(
+        const { images, times, previousSide } = await colabOneDramaEvidence(
           media.url,
           start,
           shot.seconds,
           action.pace === "迅速" || !!colabOneDramaMotionBeat(shot),
           signal,
           colabOneDramaBeatRange(shot),
+          before === undefined ? undefined : ends[before],
         );
         const result = await request(
           "review",
@@ -327,6 +376,9 @@ export async function colabOneRunDramaDirector(
             session.criteria[shot.id] || "",
             target,
             times,
+            before !== undefined && previousSide
+              ? { index: before, side: previousSide }
+              : undefined,
           ),
           images,
         );

@@ -33,6 +33,7 @@ from server.short_drama_subtitles import (
     colabone_build_drama_ass,
     colabone_build_drama_srt,
     colabone_burn_drama_subtitles,
+    colabone_drama_subtitle_cues,
     colabone_extract_font_family_name,
     colabone_stage_subtitle_font,
     sanitize_colabone_font_family,
@@ -196,11 +197,11 @@ def _alignment(shot: ColabOneShortDramaShot, delivery: str = "") -> str:
 
 
 def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
-    """Compile one independent H3 timeline. Picture order must match shot.media()."""
+    """Match the graph's picture order, including any previous shot's closing frame."""
     reference = _variant(shot) == "ref2va"
     anchors = {}
     definitions, retention = [], []
-    for slot, key in (("first frame", shot.start_keyframe), ("last frame", shot.end_keyframe),
+    for slot, key in (("first frame", shot.has_first_frame), ("last frame", shot.end_keyframe),
                       ("composition", shot.scene_image)):
         if not key:
             continue
@@ -256,6 +257,10 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
 
     if first := anchors.get("first frame"):
         body.append(f"Begin precisely at {first}, preserving the opening composition and light.")
+        if shot.continue_previous:
+            body.append("This is the preceding take's actual closing frame. Continue in the same camera setup "
+                        "from these exact poses, eyelines, wardrobe, hand positions and prop states. "
+                        "Perform only the new beat. Never reset to a reference portrait or repeat a completed action.")
     if scene := anchors.get("composition"):
         body.append(f"Stage the action within the setting and spatial layout of {scene}.")
     if subjects:
@@ -275,18 +280,34 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
     body.append(re.sub(r"\bperformer [0-9]+\b", lambda m: aliases.get(m[0].lower(), m[0]), action, flags=re.I))
     if not shot.dialogues:
         body.append("No speech or narration.")
+    elif any(line.delivery != "dialogue" for line in shot.dialogues):
+        body.append("Deliver the lines once, in order. Voiceovers are audio only. Never add a person, "
+                    "cut to a speaker or animate lips for a voiceover.")
+        if not shot.offscreen and any(line.delivery == "dialogue" for line in shot.dialogues):
+            body.append("Only the actor speaking an on-camera line moves their lips during that line.")
     else:
         body.append("Deliver the lines once, in order. Only the current speaker articulates the words.")
-    speakers: dict[str, int] = {}
+    speakers: dict[tuple[bool, str], int] = {}
     for index, line in enumerate(shot.dialogues):
         name = line.speaker_name
-        speaker_id = speakers.setdefault(name, len(speakers) + 1)
+        # An actor's thoughts and dialogue share a voice. A narrator is never a cast member,
+        # even if an actor happens to have the same name.
+        narrator = line.delivery == "narration"
+        speaker_id = speakers.setdefault((narrator, name), len(speakers) + 1)
         language = {"zh": "Chinese", "en": "English", "ja": "Japanese"}[line.language]
         voice = f" ({line.emotion_prompt})" if line.emotion_prompt else ""
         who = f"{subjects.get(name, name)} (S{speaker_id})"
         spoken = f"<d>[{language}] {line.text_primary}</d>"
-        speech = (f"{who}{voice} says in an off-screen voiceover: {spoken} while all visible lips remain closed."
-                  if shot.offscreen else f"{who} speaks{voice}, {spoken}")
+        if narrator:
+            speech = (f"An unseen external narrator (S{speaker_id}){voice} delivers a voiceover, {spoken} "
+                      "while all visible lips remain closed.")
+        elif line.delivery == "inner":
+            speech = (f"Inner monologue in the voice of {who}{voice}, heard only as a private voiceover, "
+                      f"{spoken} while all visible lips remain closed.")
+        elif shot.offscreen:
+            speech = f"{who}{voice} says in an off-screen voiceover: {spoken} while all visible lips remain closed."
+        else:
+            speech = f"{who} speaks{voice}, {spoken}"
         # Ref2VA and base both read in playback order. A warning delivered
         # after the description of the reaction can land after everyone ducks.
         if index == 0 and shot.line_cue == "start":
@@ -323,7 +344,7 @@ def colabone_h3_graph(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot
     frames = _frames(shot, spec.delivery)
     if bool(shot.motion_sheets) != bool(motion_video):
         raise ValueError("本镜运动参考与预演文件不一致")
-    if len(images) != len(shot.media()):
+    if len(images) != len(shot.media()) + int(shot.continue_previous):
         raise ValueError("分镜参考图与上传素材数量不一致")
     graph: dict[str, dict] = {}
 
@@ -337,7 +358,7 @@ def colabone_h3_graph(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot
     audio = node("4", "VAELoader", vae_name=audio_vae)
     loaders = [node(str(30 + i), "LoadImage", image=name) for i, name in enumerate(images)]
     anchors = {}
-    if shot.start_keyframe:
+    if shot.has_first_frame:
         anchors["first_frame"] = loaders[0]
     if shot.end_keyframe:
         anchors["last_frame"] = loaders[len(anchors)]
@@ -499,7 +520,7 @@ def _take_key(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot, models
     key = [
         COLABONE_H3_REVISION, spec.project_id, quality, spec.aspect_ratio,
         [m["sha256"] for m in models], prompt(spec, shot), shot.kind, shot.seed,
-        shot.take, shot.duration_seconds, bool(shot.start_keyframe), bool(shot.end_keyframe),
+        shot.take, shot.duration_seconds, shot.has_first_frame, bool(shot.end_keyframe),
         bool(shot.scene_image), digests,
     ]
     if shot.motion_sheets:
@@ -516,8 +537,9 @@ def _approved_draft(cache: Path, spec: ColabOneShortDramaSpec, shot: ColabOneSho
     draft = _cached_clip(cache, _take_key(spec, shot, models, digests, "draft"))
     if draft.is_file() and not draft.is_symlink() and draft.stat().st_size:
         return draft
-    if shot.line_cue or shot.motion_sheets:
-        # Earlier formats did not bind the first line to an action beat.
+    if (shot.line_cue or shot.motion_sheets or shot.continue_previous
+            or any(line.delivery != "dialogue" for line in shot.dialogues)):
+        # Legacy keys omit timing, motion, continuity and per-line voiceover direction.
         return None
     # Older clients also sampled text-only shots with the reference checkpoint.
     # Legacy clips may supply approved sound, never replace a new render.
@@ -573,6 +595,25 @@ class _Take:
     draft: Path | None
     size: str
     guide: Path | None
+
+
+def _closing_frame(task: Any, ffmpeg: str, take: _Take, work: Path) -> bytes:
+    """Read the last *edited* 24 fps frame, before subtitles, score or upscaling."""
+    if not _has_clip(take.base):
+        raise ValueError("上镜的原始素材已失效，无法接续，请重新生成上镜")
+    # An early EOF can return success with no image. Never reuse an earlier
+    # boundary's still in that case, or take the last frame of a truncated clip.
+    frame = take.shot.duration_seconds * 24 - 1
+    dst = work / "closing.png"
+    dst.unlink(missing_ok=True)
+    _run_ffmpeg_command([
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-y",
+        "-i", str(take.base), "-map", "0:v:0", "-an", "-vf", f"select='eq(n,{frame})'",
+        "-frames:v", "1", "-update", "1", str(dst),
+    ], task, work / "closing.log")
+    if not _has_clip(dst):
+        raise ValueError("上镜帧数不完整，无法接续，请重新生成上镜")
+    return dst.read_bytes()
 
 
 class ColabOneShortDramaRunner:
@@ -663,6 +704,10 @@ class ColabOneShortDramaRunner:
         spec, ids = colabone_short_drama_request(req)
         scoring = bool(spec.score and spec.score.mode == "auto")
         remix = bool(spec.score and spec.score.remix_only)
+        # Older clients and dry auditions did not send a score. Never opt them
+        # into model loading or generation implicitly.
+        if spec.score is None and len(spec.shots) > 1:
+            task.note("未收到配乐设置，本次仅输出原声。需要配乐可使用分镜缓存单独混音。", "warning")
         subtitles_enabled = bool(spec.subtitles and spec.subtitles.mode == "auto")
         repackage = bool(remix or (spec.subtitles and spec.subtitles.repackage_only))
         ffmpeg = shutil.which("ffmpeg")
@@ -710,6 +755,8 @@ class ColabOneShortDramaRunner:
         pending: dict[int, str] = {}
         takes: list[_Take] = []
         native_spec = spec.model_copy(update={"delivery": "", "h3_confirmed": False})
+        draft_spec = native_spec.model_copy(update={"quality": "draft"})
+        previous_draft = ""
         sheet_size = (1920, 3456) if spec.aspect_ratio == "9:16" else (3456, 1920)
 
         for index, shot in enumerate(spec.shots, 1):
@@ -719,15 +766,24 @@ class ColabOneShortDramaRunner:
                 raise ValueError(f"第 {index} 镜运动参考画幅不匹配，请重新同步预演")
             models = colabone_h3_models(memory, _variant(shot)) if shot.kind != "card" else []
             refs = [digests[mid] for mid in (*media, *motion)]
+            # Use the preceding native take's fingerprint as the first picture's
+            # identity. It already covers the full dependency chain. For draft
+            # approval derive the parallel 480P chain, independent of HD audio/SR.
+            draft_refs = refs
+            if shot.continue_previous:
+                draft_refs = ["closing-v1:" + previous_draft, *refs]
+                refs = ["closing-v1:" + takes[-1].base.name, *refs]
+            if index < count and spec.shots[index].continue_previous:
+                previous_draft = _cached_clip(cache, _take_key(draft_spec, shot, models, draft_refs, "draft")).name
             size = _reference_size(spec.quality, shot, memory, [sizes[m][0] * sizes[m][1] for m in media])
             fingerprint = _take_key(spec, shot, models, refs, spec.quality, size)
             draft = None
             if spec.reuse_draft_audio and shot.kind != "card":
                 # No client-supplied file paths or output IDs. Match the project,
                 # approved take, prompt and actual input bytes, even after reupload.
-                draft = _approved_draft(cache, spec, shot, models, refs, memory)
+                draft = _approved_draft(cache, spec, shot, models, draft_refs, memory)
                 if draft is None:
-                    raise ValueError(f"第 {index} 镜的初剪原声已不在这台设备。请重新生成初剪，或关闭沿用初剪原声。")
+                    raise ValueError(f"第 {index} 镜的初剪原声已不在这台设备。请在当前实例重新生成并审看 480P 初剪。")
                 with draft.open("rb") as stream:
                     fingerprint.append({"draft_audio": hashlib.file_digest(stream, "sha256").hexdigest()})
             base = output = _cached_clip(cache, fingerprint)
@@ -749,6 +805,16 @@ class ColabOneShortDramaRunner:
                 action_label = "单独重压字幕" if (spec.subtitles and spec.subtitles.repackage_only and not remix) else "单独混音"
                 raise ValueError(f"第 {index} 镜的原始素材不在当前实例，无法{action_label}。已保留原版，未重拍。")
             if models and not _has_clip(output) and not _has_clip(base):
+                if shot.continue_previous and index - 2 not in pending and not _has_clip(takes[-1].base):
+                    raise ValueError(f"第 {index} 镜需要上镜的原始素材，请先恢复上镜，无法从超分成片接续。")
+                # Refuse first-pass HD sampling even for clients that bypass the studio.
+                # Checking the same inputs as the audio guide does not enable that guide.
+                if spec.quality == "final" and draft is None and _approved_draft(
+                    cache, spec, shot, models, draft_refs, memory
+                ) is None:
+                    raise ValueError(
+                        f"第 {index} 镜在当前实例没有匹配的 480P 初剪。请先生成并审看当前分镜的初剪，再制作正式版。"
+                    )
                 pending[index - 1] = _variant(shot)
                 needed.update((m["path"], m) for m in models)
             guide = draft
@@ -761,6 +827,8 @@ class ColabOneShortDramaRunner:
         with tempfile.TemporaryDirectory(dir=cache) as temp:
             work = Path(temp)
             # Each H3 checkpoint can exceed 40 GB. Only the sampling order changes.
+            # Both ends of every continuation require cast references. They share
+            # the stable Ref2VA batch, so every pending predecessor renders first.
             # A remix only links preflighted takes. If a cache entry vanishes
             # between preflight and linking, never enter the generation path.
             # During repackage, never enter GPU sampling; only re-encode uncached static title cards.
@@ -787,6 +855,8 @@ class ColabOneShortDramaRunner:
                     if shot.kind == "card":
                         src = files[media[0]]
                     else:
+                        if idx not in pending:
+                            raise ValueError(f"第 {idx+1} 镜的缓存已失效，请重新检查初剪后再提交。")
                         if not prepared:
                             self.ensure_ready(task, req.hf_token, (0.01, 0.14), models=list(needed.values()))
                             prepared = True
@@ -796,10 +866,17 @@ class ColabOneShortDramaRunner:
                                 task.check()
                                 uploaded[mid] = self.comfy._upload_input_file(files[mid].name, files[mid])
                         detail = f" · 参考尺寸 {size}" if _variant(shot) == "ref2va" else ""
-                        task.note(f"{label} · H3 {_variant(shot).upper()} · {len(media)} 张图"
+                        task.note(f"{label} · H3 {_variant(shot).upper()} · {len(media) + int(shot.continue_previous)} 张图"
                                   f" · {_steps(spec.quality, shot)} 步{detail}")
-                        guide = video = ""
+                        images = [uploaded[m] for m in media]
+                        guide = video = opening = ""
                         try:
+                            if shot.continue_previous:
+                                task.update(message=f"{label} · 接续上镜实拍尾帧")
+                                opening = self.comfy._stage_input_file(
+                                    f"drama-{uuid.uuid4().hex}.png", _closing_frame(task, ffmpeg, takes[idx - 1], work),
+                                )
+                                images.insert(0, opening)
                             if take.motion:
                                 task.update(message=f"{label} · 准备运动参考")
                                 video = self.comfy._stage_input_file(
@@ -813,7 +890,7 @@ class ColabOneShortDramaRunner:
                                     f"drama-{uuid.uuid4().hex}.wav",
                                     _guide_audio(task, ffmpeg, take.guide, shot, work, spec.delivery),
                                 )
-                            graph = colabone_h3_graph(spec, shot, models, [uploaded[m] for m in media],
+                            graph = colabone_h3_graph(spec, shot, models, images,
                                                        audio_guide=guide, ref_image_size=size, motion_video=video)
                             outputs = self.comfy._execute_single_prompt(
                                 task, wf, graph, segment_label=label, save_to_store=False, output_dir=work,
@@ -821,7 +898,7 @@ class ColabOneShortDramaRunner:
                                 progress_range=(begin, end - 0.02 / count), progress_mapper=colabone_h3_progress,
                             )
                         finally:
-                            for staged in (video, guide):
+                            for staged in (video, guide, opening):
                                 if staged:
                                     (self.comfy.io_in_dir / staged).unlink(missing_ok=True)
                         src = next((Path(o["path"]) for o in outputs if str(o["path"]).lower().endswith(".mp4")), None)
@@ -855,7 +932,7 @@ class ColabOneShortDramaRunner:
             alignment_source = "none"
             if subtitles_enabled and spec.subtitles is not None:
                 if spec.subtitles.cues:
-                    subtitle_cues = list(spec.subtitles.cues)
+                    subtitle_cues = colabone_drama_subtitle_cues(spec.subtitles.cues)
                     alignment_source = "manual"
                 elif any(s.kind != "card" and s.dialogues for s in spec.shots):
                     free = getattr(self.comfy, "free_memory", None)
@@ -921,7 +998,7 @@ class ColabOneShortDramaRunner:
 
             quality = "1080P" if spec.delivery else ("480P" if spec.quality == "draft" else "768P")
             title = "".join(ch for ch in spec.title if ch.isalnum() or ch in " _-")[:48] or "短剧"
-            audio_tag = "_配乐版" if scoring else ("_原声版" if remix else "")
+            audio_tag = "_配乐版" if scoring else ("_原声版" if remix or count > 1 else "")
             base_run_config: dict[str, Any] = {
                 "pipeline": "short_drama",
                 "project_id": spec.project_id,
@@ -930,11 +1007,12 @@ class ColabOneShortDramaRunner:
                 "shots": count,
             }
             params_meta: dict[str, Any] = {}
-            if spec.score:
-                base_run_config["score_mode"] = spec.score.mode
+            if spec.score or count > 1:
+                score_mode = "auto" if scoring else "off"
+                base_run_config["score_mode"] = score_mode
                 base_run_config["reuse_draft_audio"] = spec.reuse_draft_audio
                 base_run_config["remix_only"] = remix
-                params_meta["score_mode"] = spec.score.mode
+                params_meta["score_mode"] = score_mode
                 params_meta["reuse_draft_audio"] = spec.reuse_draft_audio
             if spec.delivery:
                 base_run_config["delivery"] = spec.delivery
@@ -1090,6 +1168,8 @@ class ColabOneShortDramaRunner:
             message = f"{quality} 短剧制作完成 · 共 {count} 镜"
             if scoring:
                 message += " · 已配乐与混音"
+            elif count > 1:
+                message += " · 仅原声"
             if subtitles_enabled and subtitle_cues:
                 message += " · 已烧录字幕并附带净版与字幕轨" if any(
                     (r.get("run_config") or {}).get("artifact_role") == "subtitled_master" for r in records

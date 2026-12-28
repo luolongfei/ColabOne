@@ -3,6 +3,23 @@ import {
   type ColabOneDramaPlan,
   type ColabOneDramaShot,
 } from "./colabOneShortDrama";
+import {
+  colabOneCleanDramaCues,
+  colabOneDramaSubtitleText,
+  colabOneLayoutDramaCue,
+} from "./colabOneDramaSubtitleText";
+
+import { colabOneDramaIsDialogue, colabOneDramaSpeaker } from "./colabOneDramaSpeech";
+export { colabOneCleanDramaCues, colabOneDramaSubtitleText };
+
+// The bundled SC Bold font's winAscent + winDescent total 1448 per 1000
+// units/em. libass uses that height for Fontsize, whereas CSS uses the em.
+export function colabOneDramaSubtitleHeight(
+  style: ColabOneDramaSubtitleStyle,
+  format: "9:16" | "16:9",
+) {
+  return format === "9:16" && style.fontId === "noto_sans_cjk" ? 1.448 : 1;
+}
 
 export type ColabOneDramaSubtitleFontId =
   | "noto_sans_cjk"
@@ -57,9 +74,9 @@ export const COLABONE_DRAMA_SUBTITLE_FONTS: readonly ColabOneDramaSubtitleFontMe
     {
       id: "smiley_sans",
       label: "得意黑",
-      family: "Smiley Sans",
+      family: "Smiley Sans Oblique",
       cssStack:
-        '"Smiley Sans", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif',
+        '"Smiley Sans Oblique", "Smiley Sans", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif',
       license: "SIL OFL 1.1",
       tag: "竖屏爆款",
     },
@@ -160,7 +177,11 @@ export function colabOneDramaSubtitlePlanSignature(
       sh.take,
       sh.lines
         .filter((l) => l.text.trim())
-        .map((l) => [l.who, l.text.trim()]),
+        .map((l) => [
+          l.who,
+          l.text.trim(),
+          ...(colabOneDramaIsDialogue(l) ? [] : [l.delivery]),
+        ]),
     ]),
   );
 }
@@ -181,7 +202,7 @@ export const COLABONE_DRAMA_SUBTITLE_PRESETS: readonly ColabOneDramaSubtitlePres
       build: (format) => ({
         preset: "cinema",
         fontId: "noto_sans_cjk",
-        fontSize: format === "9:16" ? 50 : 52,
+        fontSize: format === "9:16" ? 76 : 52,
         bold: true,
         italic: false,
         letterSpacing: 1.5,
@@ -194,7 +215,7 @@ export const COLABONE_DRAMA_SUBTITLE_PRESETS: readonly ColabOneDramaSubtitlePres
         bgColor: "#0B0D14",
         bgOpacity: 0.68,
         marginVPct: format === "9:16" ? 18 : 7,
-        maxCharsPerLine: format === "9:16" ? 13 : 22,
+        maxCharsPerLine: format === "9:16" ? 12 : 22,
         highlightMode: "none",
       }),
     },
@@ -204,20 +225,20 @@ export const COLABONE_DRAMA_SUBTITLE_PRESETS: readonly ColabOneDramaSubtitlePres
       desc: "高对比大字粗边，自动安全区",
       build: (format) => ({
         preset: "vertical_viral",
-        fontId: "smiley_sans",
-        fontSize: format === "9:16" ? 64 : 58,
+        fontId: format === "9:16" ? "noto_sans_cjk" : "smiley_sans",
+        fontSize: format === "9:16" ? 84 : 58,
         bold: true,
         italic: false,
         letterSpacing: 1.0,
         primaryColor: "#FFFFFF",
         highlightColor: "#FFE047",
         outlineColor: "#090B10",
-        outlineWidth: 4.8,
-        shadowDepth: 2.4,
+        outlineWidth: format === "9:16" ? 4 : 4.8,
+        shadowDepth: format === "9:16" ? 2 : 2.4,
         bgEnabled: false,
         bgColor: "#0B0D14",
         bgOpacity: 0.72,
-        marginVPct: format === "9:16" ? 21 : 9,
+        marginVPct: format === "9:16" ? 19 : 9,
         maxCharsPerLine: format === "9:16" ? 11 : 18,
         highlightMode: "keyword",
       }),
@@ -229,7 +250,7 @@ export const COLABONE_DRAMA_SUBTITLE_PRESETS: readonly ColabOneDramaSubtitlePres
       build: (format) => ({
         preset: "karaoke_pop",
         fontId: "noto_sans_cjk",
-        fontSize: format === "9:16" ? 60 : 56,
+        fontSize: format === "9:16" ? 82 : 56,
         bold: true,
         italic: false,
         letterSpacing: 1.0,
@@ -253,7 +274,7 @@ export const COLABONE_DRAMA_SUBTITLE_PRESETS: readonly ColabOneDramaSubtitlePres
       build: (format) => ({
         preset: "capsule",
         fontId: "noto_sans_cjk",
-        fontSize: format === "9:16" ? 48 : 50,
+        fontSize: format === "9:16" ? 76 : 50,
         bold: true,
         italic: false,
         letterSpacing: 1.0,
@@ -266,7 +287,7 @@ export const COLABONE_DRAMA_SUBTITLE_PRESETS: readonly ColabOneDramaSubtitlePres
         bgColor: "#0B0D14",
         bgOpacity: 0.72,
         marginVPct: format === "9:16" ? 19 : 7,
-        maxCharsPerLine: format === "9:16" ? 13 : 22,
+        maxCharsPerLine: format === "9:16" ? 12 : 22,
         highlightMode: "none",
       }),
     },
@@ -499,7 +520,7 @@ export function colabOneDramaFontDataValid(url: unknown): url is string {
 }
 
 const TOKEN_RE =
-  /[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|[\u3040-\u30ff\u3400-\u9fff]|[^\s]/g;
+  /(?:[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|\S)\s*/gu;
 
 function detectLanguage(text: string): "zh" | "en" | "ja" {
   if (/[ぁ-ヿ]/.test(text)) return "ja";
@@ -564,8 +585,7 @@ export function colabOneEstimateDramaCues(
   const limit =
     maxCharsPerLine ??
     plan.subtitles?.style.maxCharsPerLine ??
-    (plan.format === "9:16" ? 12 : 20);
-  const roleById = new Map(plan.roles.map((r) => [r.id, r.name]));
+    colabOneDramaDefaultSubtitleStyle(plan.format).maxCharsPerLine;
   const out: ColabOneDramaSubtitleCue[] = [];
   let offsetMs = 0;
 
@@ -590,7 +610,7 @@ export function colabOneEstimateDramaCues(
         const chunks: ColabOneDramaSubtitleWord[][] = [];
         let buf: ColabOneDramaSubtitleWord[] = [];
         let bufW = 0;
-        for (const w of allWords) {
+        for (const [index, w] of allWords.entries()) {
           const ww = visualWeight(w.text);
           if (buf.length && bufW + ww > limit) {
             chunks.push(buf);
@@ -600,13 +620,23 @@ export function colabOneEstimateDramaCues(
           buf.push(w);
           bufW += ww;
           const tail = w.text.trim().slice(-1);
-          if ("。！？!?；;".includes(tail)) {
+          if (index < allWords.length - 1 && (
+            "。！？!?；;".includes(tail) ||
+            ("，、,:：".includes(tail) && bufW >= limit * 0.65)
+          )) {
             chunks.push(buf);
             buf = [];
             bufW = 0;
           }
         }
-        if (buf.length) chunks.push(buf);
+        // Keep a tiny final fragment with its phrase. The portrait layout
+        // will balance it over two rows instead of flashing a lone glyph.
+        const prev = chunks.at(-1);
+        if (prev && buf.length && visualWeight(colabOneDramaSubtitleText(
+          buf.map((w) => w.text).join(""),
+        )) <= 2.2 && visualWeight(prev.map((w) => w.text).join("")) <= limit * 1.15) {
+          prev.push(...buf);
+        } else if (buf.length) chunks.push(buf);
 
         for (const chunk of chunks) {
           shotCueIdx += 1;
@@ -617,7 +647,7 @@ export function colabOneEstimateDramaCues(
           out.push({
             id: `${shot.id}_e${String(shotCueIdx).padStart(2, "0")}`,
             shotId: shot.id,
-            speaker: roleById.get(line.who) || "",
+            speaker: colabOneDramaSpeaker(line, plan.roles),
             text,
             startMs: cStart,
             endMs: cEnd,
@@ -630,7 +660,8 @@ export function colabOneEstimateDramaCues(
     }
     offsetMs += durMs;
   }
-  return out;
+  // Punctuation still informs segmentation and timing, then leaves the screen text.
+  return colabOneCleanDramaCues(out);
 }
 
 export function colabOneFindActiveSubtitleCue(
@@ -669,10 +700,10 @@ export function colabOneUpdateSubtitleCueText(
   cueId: string,
   newText: string,
 ): ColabOneDramaSubtitleCue[] {
-  return cues.map((cue) => {
+  return colabOneCleanDramaCues(cues).map((cue) => {
     if (cue.id !== cueId) return cue;
-    const clean = newText.replace(/\r\n/g, "\n").trim();
-    if (!clean) return cue;
+    const clean = colabOneDramaSubtitleText(newText);
+    if (!clean || clean === cue.text) return cue;
     const lang = detectLanguage(clean);
     return {
       ...cue,
@@ -729,8 +760,8 @@ export function colabOneSplitSubtitleCue(
   const splitAt = Math.max(1, Math.floor(words.length / 2));
   const leftWords = words.slice(0, splitAt);
   const rightWords = words.slice(splitAt);
-  const leftText = leftWords.map((w) => w.text).join("").trim();
-  const rightText = rightWords.map((w) => w.text).join("").trim();
+  const leftText = colabOneDramaSubtitleText(leftWords.map((w) => w.text).join(""));
+  const rightText = colabOneDramaSubtitleText(rightWords.map((w) => w.text).join(""));
   if (!leftText || !rightText) return cues;
   const midMs = Math.max(
     target.startMs + 80,
@@ -761,7 +792,9 @@ export function colabOneSplitSubtitleCue(
       rightWords,
     ),
   };
-  return [...cues.slice(0, idx), leftCue, rightCue, ...cues.slice(idx + 1)];
+  return colabOneCleanDramaCues([
+    ...cues.slice(0, idx), leftCue, rightCue, ...cues.slice(idx + 1),
+  ]);
 }
 
 export function colabOneMergeSubtitleCues(
@@ -780,7 +813,9 @@ export function colabOneMergeSubtitleCues(
     endMs: Math.max(a.endMs, b.endMs),
     words: [...a.words, ...b.words],
   };
-  return [...cues.slice(0, idx), merged, ...cues.slice(idx + 2)];
+  return colabOneCleanDramaCues([
+    ...cues.slice(0, idx), merged, ...cues.slice(idx + 2),
+  ]);
 }
 
 export function colabOneToggleWordEmphasis(
@@ -843,12 +878,7 @@ export function colabOneBuildDramaSRT(cues: ColabOneDramaSubtitleCue[]): string 
   const blocks: string[] = [];
   let n = 0;
   for (const cue of cues) {
-    const clean = cue.text
-      .replace(/\r\n/g, "\n")
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .join("\n");
+    const clean = colabOneDramaSubtitleText(cue.text);
     if (!clean || cue.endMs <= cue.startMs) continue;
     n += 1;
     blocks.push(`${n}\n${formatSrtMs(cue.startMs)} --> ${formatSrtMs(cue.endMs)}\n${clean}`);
@@ -867,6 +897,7 @@ export function colabOneBuildDramaASS(
   const marginLR = Math.round(w * (w < h ? 0.06 : 0.055));
   const marginV = Math.round(h * (style.marginVPct / 100));
   const family = colabOneDramaResolveFontFamily(style);
+  const fontSize = Math.round(style.fontSize * colabOneDramaSubtitleHeight(style, format));
 
   const primaryAss = hexToAssColor(style.primaryColor, 0);
   const highlightAss = hexToAssColor(style.highlightColor, 0);
@@ -886,12 +917,13 @@ export function colabOneBuildDramaASS(
   const outlineVal = style.bgEnabled ? 10 : style.outlineWidth;
   const shadowVal = style.bgEnabled ? 0 : style.shadowDepth;
 
+  const displayCues = colabOneCleanDramaCues(cues);
   const embedMeta = {
     version: 1,
     project_id: meta?.projectId ?? "",
     alignment_source: meta?.alignmentSource ?? "manual",
     style: colabOneDramaSubtitleStyleToWire(style),
-    cues: cues.map(colabOneDramaSubtitleCueToWire),
+    cues: displayCues.map(colabOneDramaSubtitleCueToWire),
   };
 
   const lines = [
@@ -905,14 +937,14 @@ export function colabOneBuildDramaASS(
     "",
     "[V4+ Styles]",
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    `Style: ColabOneDrama,${family},${style.fontSize},${stylePrimary},${styleSecondary},${outlineCol},${backCol},${style.bold ? -1 : 0},${style.italic ? -1 : 0},0,0,100,100,${style.letterSpacing},0,${borderStyle},${outlineVal},${shadowVal},2,${marginLR},${marginLR},${marginV},1`,
+    `Style: ColabOneDrama,${family},${fontSize},${stylePrimary},${styleSecondary},${outlineCol},${backCol},${style.bold ? -1 : 0},${style.italic ? -1 : 0},0,0,100,100,${style.letterSpacing},0,${borderStyle},${outlineVal},${shadowVal},2,${marginLR},${marginLR},${marginV},1`,
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
   ];
 
-  for (const cue of cues) {
-    if (cue.endMs <= cue.startMs || !cue.text.trim()) continue;
+  for (const clean of displayCues) {
+    const cue = colabOneLayoutDramaCue(clean, style, format);
     let body = escapeAssText(cue.text);
     if (cue.words.length) {
       if (style.highlightMode === "karaoke_fill") {
@@ -967,10 +999,17 @@ function parseAssTsToMs(ts: string): number {
   );
 }
 
-export function colabOneParseDramaASSTimeline(assText: string): {
+export function colabOneParseDramaASSTimeline(
+  assText: string,
+  roles: ColabOneDramaPlan["roles"] = [],
+): {
   cues: ColabOneDramaSubtitleCue[];
   alignmentSource: string;
 } | null {
+  const speakerName = (value: string) =>
+    value.replace(/^performer (\d+)(?=（内心独白）$|$)/i, (name, number) =>
+      roles[Number(number) - 1]?.name || name,
+    );
   for (const line of String(assText || "").split(/\r?\n/)) {
     if (!line.startsWith(COLABONE_ASS_TIMELINE_PREFIX)) continue;
     try {
@@ -997,7 +1036,7 @@ export function colabOneParseDramaASSTimeline(assText: string): {
           cues.push({
             id: String(raw.id || `cue_${cues.length + 1}`),
             shotId: String(raw.shot_id ?? raw.shotId ?? ""),
-            speaker: String(raw.speaker || ""),
+            speaker: speakerName(String(raw.speaker || "")),
             text,
             startMs,
             endMs,
@@ -1008,7 +1047,7 @@ export function colabOneParseDramaASSTimeline(assText: string): {
           });
         }
         return {
-          cues,
+          cues: colabOneCleanDramaCues(cues),
           alignmentSource: String(parsed.alignment_source || "qwen3_forced_aligner"),
         };
       }
@@ -1024,7 +1063,7 @@ export function colabOneParseDramaASSTimeline(assText: string): {
     if (parts.length < 10) continue;
     const startMs = parseAssTsToMs(parts[1]);
     const endMs = parseAssTsToMs(parts[2]);
-    const speaker = parts[4].trim();
+    const speaker = speakerName(parts[4].trim());
     const rawText = parts.slice(9).join(",").replace(/\{[^}]*\}/g, "").replace(/\\N/g, "\n").trim();
     if (!rawText || endMs <= startMs) continue;
     const lang = detectLanguage(rawText);
@@ -1039,7 +1078,8 @@ export function colabOneParseDramaASSTimeline(assText: string): {
       words: colabOneDistributeWords(rawText, startMs, endMs, lang),
     });
   }
-  return fallback.length ? { cues: fallback, alignmentSource: "ass_import" } : null;
+  const cues = colabOneCleanDramaCues(fallback);
+  return cues.length ? { cues, alignmentSource: "ass_import" } : null;
 }
 
 export function colabOneDramaSubtitleStyleToWire(
@@ -1074,16 +1114,19 @@ export function colabOneDramaSubtitleStyleToWire(
 }
 
 export function colabOneDramaSubtitleCueToWire(cue: ColabOneDramaSubtitleCue) {
+  // Apply the display rule after the wire limit, which can expose a trailing comma.
+  const [display] = colabOneCleanDramaCues([{ ...cue, text: cue.text.slice(0, 600) }]);
+  const words = display?.words ?? [];
   return {
     id: cue.id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "cue_1",
     shot_id: cue.shotId.slice(0, 64),
     speaker: cue.speaker.slice(0, 120),
-    text: cue.text.slice(0, 600),
+    text: display?.text ?? "",
     start_ms: Math.max(0, Math.round(cue.startMs)),
     end_ms: Math.max(Math.round(cue.startMs) + 1, Math.round(cue.endMs)),
     language: cue.language,
-    words: cue.words.slice(0, 256).map((w) => ({
-      text: w.text.slice(0, 80),
+    words: (words.length > 256 ? [] : words).map((w) => ({
+      text: w.text,
       start_ms: Math.max(0, Math.round(w.startMs)),
       end_ms: Math.max(Math.round(w.startMs), Math.round(w.endMs)),
       ...(w.emphasis ? { emphasis: true } : {}),
@@ -1127,7 +1170,9 @@ export function colabOneDramaSubtitlesPayload(
     export_clean_master: Boolean(cfg.exportCleanMaster),
     repackage_only: Boolean(options?.repackageOnly),
     style: colabOneDramaSubtitleStyleToWire(cfg.style, resolveFont),
-    cues: sendCues ? cfg.cues!.map(colabOneDramaSubtitleCueToWire) : [],
+    cues: sendCues
+      ? cfg.cues!.map(colabOneDramaSubtitleCueToWire).filter((cue) => cue.text)
+      : [],
   };
 }
 

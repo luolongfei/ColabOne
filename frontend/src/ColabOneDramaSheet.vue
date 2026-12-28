@@ -111,7 +111,7 @@ function exportSheet() {
         <h2>场记单</h2>
         <p>
           {{ sheet.scenes.length }} 场 · {{ plan.shots.length }} 镜 ·
-          {{ sheet.lines }} 句对白 · {{ colabOneDramaClock(sheet.seconds) }}
+          {{ sheet.lines }} 句台词 · {{ colabOneDramaClock(sheet.seconds) }}
         </p>
       </div>
       <div class="co-row co-gap">
@@ -292,14 +292,14 @@ function exportSheet() {
           <details v-if="row.shot.kind !== 'card'" class="co-sheet-detail">
             <summary>
               {{
-                row.dialogue.length ? row.dialogue.length + " 句对白 · " : ""
+                row.dialogue.length ? row.dialogue.length + " 句台词 · " : ""
               }}拍摄与接戏记录
             </summary>
             <dl>
               <dt>画面</dt>
               <dd>{{ row.description || "未填写" }}</dd>
               <template v-if="row.dialogue.length">
-                <dt>{{ row.voiceover ? "画外音" : "对白" }}</dt>
+                <dt>{{ row.voiceover ? "台词" : "对白" }}</dt>
                 <dd>
                   {{ row.dialogue.join("\n") }}
                   <div class="co-hint">预计 {{ row.speech }} 秒</div>

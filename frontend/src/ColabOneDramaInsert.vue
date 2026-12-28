@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import {
   PhPlus,
+  PhMicrophone,
   PhMountains,
   PhUser,
   PhTextT,
@@ -48,8 +49,19 @@ function close() {
       >
     </summary>
     <div class="co-insert-menu">
-      <div v-if="roles?.length" class="co-row co-gap">
+      <div v-if="inline" class="co-row co-gap">
         <span class="co-meta">插入台词</span>
+        <button
+          type="button"
+          class="co-person"
+          aria-label="插入一句旁白"
+          @click="
+            close();
+            emit('speak', '');
+          "
+        >
+          <PhMicrophone />旁白
+        </button>
         <button
           v-for="a in roles"
           :key="a.id"

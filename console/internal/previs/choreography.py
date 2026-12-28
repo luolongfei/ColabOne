@@ -41,12 +41,7 @@ def animate_actor(player, spec):
         shoulder = hip + orient @ Vector((0, side*.194, .47))
         target = local(hand) if hand else shoulder + Vector((.08, side*.055, -.56+.29*crouch))
         grip = grip if hand else 0
-        bend = joint(shoulder, target, .321, .303, Vector((-.5, side*.29, -1)))
-        segment(arm, shoulder, bend)
-        segment(sleeve, bend, target)
-        key(elbow, "location", bend)
-        pose(palm, target, 1.23*(1-grip))
-        pose(thumb, target+Vector((.013, side*.041, .022*grip)), 1.23*(1-grip))
+        player.hands.append(ColabOneHand(player, side, shoulder, target, grip))
 
 
 try:
@@ -60,8 +55,9 @@ bpy.data.texts.new("Shot.txt").write(plan["script"])
 players = {i: Mannequin(i) for i in range(1, n+1)}
 props = {}
 for frame, (cast, shapes, view) in enumerate(timeline, 1):
-    for i, spec in cast.items():
-        animate_actor(players[i], spec)
+    for i, player in players.items():
+        animate_actor(player, cast[i])
+    pose_arms(players.values())
     for name, (kind, data) in shapes.items():
         color = data[3] if kind == "rod" else data[2]
         if name not in props:

@@ -297,7 +297,8 @@ it("allows the director to rescore an unchanged picture without changing locked 
   expect(plan.shots[0].music).toBeUndefined();
   expect(plan.shots[1].music).toEqual(music);
   expect(p.shots[1].music?.mood).toBe("action");
-  expect(colabOneDramaPayload(plan, "draft", String, String)).toEqual(
-    colabOneDramaPayload(p, "draft", String, String),
-  );
+  const before = colabOneDramaPayload(p, "draft", String, String);
+  const after = colabOneDramaPayload(plan, "draft", String, String);
+  expect(after.score).not.toEqual(before.score);
+  expect(after).toEqual({ ...before, score: after.score });
 });

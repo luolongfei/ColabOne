@@ -5,6 +5,7 @@ import {
   colabOneDramaRemove,
   colabOneDramaShot,
   colabOneDramaPayload,
+  colabOneDramaVisual,
   colabOneDramaMatches,
   colabOneDramaSnapshot,
 } from "./colabOneShortDrama";
@@ -19,6 +20,7 @@ import { colabOneDramaFile, colabOneOpenDramaFile } from "./colabOneDramaFile";
 import {
   colabOneDramaMotionIssue,
   colabOneNextDramaRehearsal,
+  colabOneDramaStageReady,
 } from "./colabOneDramaMotion";
 import {
   colabOneRunDramaDirector,
@@ -138,6 +140,59 @@ it("classifies a storyboard without giving the model access to images or executi
     ).toThrow();
   }
 });
+it("keeps cast colours when an actor changes local position or appears alone", async () => {
+  const { host, plan, shot } = setup();
+  const solo = {
+    ...shot,
+    id: "solo",
+    cast: ["r1"],
+    desc: "杜接过一把伞",
+    setup: {},
+  };
+  plan.shots.push(solo);
+  await colabOneStageShots(host, "preset", 0);
+  await colabOneStageShots(host, "preset", 1);
+  expect(host.render).toHaveBeenNthCalledWith(
+    1,
+    expect.objectContaining({ actorSlots: [1, 2] }),
+    host.signal,
+  );
+  expect(host.render).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({ actorSlots: [2] }),
+    host.signal,
+  );
+  expect(colabOneStageInput(solo, plan).actors[0]).toMatchObject({
+    number: 1,
+    slot: 2,
+  });
+});
+
+it.each(["preset", "script"])(
+  "respects legacy previews and invalidates %s on cast slot changes",
+  async (kind) => {
+    const { host, plan, shot } = setup();
+    await colabOneStageShots(
+      kind === "script" ? { ...host, write: async () => written } : host,
+    );
+    expect(colabOneDramaVisual(shot, plan).visual_prompt).not.toContain("blue =");
+    shot.motion!.enabled = true;
+    expect(colabOneDramaVisual(shot, plan).visual_prompt).toContain("blue = 林, amber = 杜");
+    const key = JSON.parse(shot.motion!.source);
+    expect(key.pop()).toEqual([1, 2]);
+    plan.roles.unshift({ ...plan.roles[0], name: "陈", id: "opening" });
+    expect(colabOneDramaStageReady(shot, plan)).toBe(false);
+    // An already-approved legacy plan has no project colour slots.
+    shot.motion!.source = JSON.stringify(key);
+    expect(colabOneDramaVisual(shot, plan).visual_prompt).not.toContain("blue =");
+    expect(colabOneDramaStageReady(shot, plan)).toBe(true);
+    await colabOneStageShots(host);
+    expect(host.render).toHaveBeenCalledTimes(1);
+    shot.stage!.layout.end++;
+    expect(colabOneDramaStageReady(shot, plan)).toBe(false);
+  },
+);
+
 it("only renders selected shots, preserves other media and defers every new clip to approval", async () => {
   const { shot, plan, host, payload, media } = setup();
   const previous = colabOneDramaSnapshot(plan);

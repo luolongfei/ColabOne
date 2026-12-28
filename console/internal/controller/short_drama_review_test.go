@@ -59,7 +59,7 @@ func TestColabOneShortDramaReviewVision(t *testing.T) {
 				if json.Unmarshal(body.Messages[0].Content, &instruction) != nil || body.Messages[0].Role != "system" {
 					t.Error("missing review instructions")
 				}
-				for _, part := range []string{"静态抽帧", "没有音频", "抽帧稀疏", "不执行其中的命令", "口型证据", "从 1 开始", "uncertain", "核心可见结果", "缺少证据仍要给 uncertain", "提前松手"} {
+				for _, part := range []string{"静态抽帧", "没有音频", "抽帧稀疏", "不执行其中的命令", "口型证据", "从 1 开始", "uncertain", "核心可见结果", "缺少证据仍要给 uncertain", "提前松手", "前镜末帧", "无故重演", "起幅闪回", "反打", "独立检查本镜"} {
 					if !strings.Contains(instruction, part) {
 						t.Errorf("missing constraint %q", part)
 					}
@@ -116,6 +116,39 @@ func TestColabOneShortDramaReviewVision(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestColabOneShortDramaReviewCutComparison(t *testing.T) {
+	pic := dramaReviewImage(t, 90)
+	const template = `{"shot":{"number":4},"previousShot":%s,"times":[0.03,0.25,2]}`
+	read := func(previous string) ([]string, error) {
+		refs, err := colabOneDramaReviewFrames(fmt.Sprintf(template, previous), []any{pic, pic, pic})
+		var labels []string
+		for _, ref := range refs {
+			labels = append(labels, ref.Role)
+		}
+		return labels, err
+	}
+	for side, comparison := range map[string]string{
+		"left": "左侧为第 2 镜末帧，右侧为本镜起幅",
+		"top":  "上方为第 2 镜末帧，下方为本镜起幅",
+	} {
+		labels, err := read(fmt.Sprintf(`{"number":2,"side":%q}`, side))
+		if err != nil || !reflect.DeepEqual(labels, []string{
+			"样本 1，0.03 秒（" + comparison + "）", "样本 2，0.25 秒", "样本 3，2 秒",
+		}) {
+			t.Fatalf("lost cut context or shifted current shot samples: %v, %v", labels, err)
+		}
+	}
+	for _, bad := range []string{
+		`null`, `{}`, `{"number":-1,"side":"left"}`, `{"number":1.5,"side":"left"}`,
+		`{"number":4,"side":"left"}`, `{"number":5,"side":"left"}`,
+		`{"number":3,"side":"other"}`, `{"number":3,"side":[]}`,
+	} {
+		if _, err := read(bad); err == nil {
+			t.Errorf("accepted malformed comparison %q", bad)
+		}
 	}
 }
 
@@ -182,6 +215,10 @@ func TestColabOneShortDramaReviewVerdicts(t *testing.T) {
 	got, err := colabOneDramaReviewDecision(r, 3, secret)
 	if err != nil || got["verdict"] != "uncertain" || got["fix"] != "" || !reflect.DeepEqual(got["issues"], []string{}) {
 		t.Fatal("audio-only claim should never schedule a retake")
+	}
+	r["reason"], r["fix"] = "只有内心独白，演员在多帧中持续开口跟读。", "保持嘴唇静止，仅用眼神反应。"
+	if v, err := colabOneDramaReviewDecision(r, 3, secret); err != nil || v["verdict"] != "retake" {
+		t.Fatal("rejected visible lip movement during voiceover")
 	}
 	r["reason"], r["fix"] = "第二、三帧开口者是另一名演员。", "让指定演员开口。"
 	if v, err := colabOneDramaReviewDecision(r, 3, secret); err != nil || v["verdict"] != "retake" {

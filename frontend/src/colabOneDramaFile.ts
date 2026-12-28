@@ -1,10 +1,12 @@
 import { colabOneStageRead } from "./colabOneDramaStage";
+import { colabOneDramaLineDelivery } from "./colabOneDramaSpeech";
 import { colabOneDramaMotionData } from "./colabOneDramaMotion";
 import {
   colabOneDramaMusic,
   colabOneDramaMusicPlan,
 } from "./colabOneDramaMusic";
 import {
+  colabOneCleanDramaCues,
   colabOneDramaDefaultCardStyle,
   colabOneDramaDefaultSubtitles,
   colabOneDramaFontDataValid,
@@ -70,6 +72,8 @@ export function colabOneDramaFile(
   photos: Record<string, string>,
 ) {
   const plan = colabOneDramaSnapshot(project);
+  if (plan.subtitles?.cues)
+    plan.subtitles.cues = colabOneCleanDramaCues(plan.subtitles.cues);
   const keys = new Set(plan.roles.flatMap((r) => r.photos));
   if (plan.subtitles?.style.customFontKey)
     keys.add(plan.subtitles.style.customFontKey);
@@ -328,7 +332,7 @@ export async function colabOneOpenDramaFile(
           words,
         });
       }
-      parsedSub.cues = parsedCues;
+      parsedSub.cues = colabOneCleanDramaCues(parsedCues);
     }
     project.subtitles = parsedSub;
   }
@@ -444,9 +448,11 @@ export async function colabOneOpenDramaFile(
       cast: rows(s.cast, 256).map(actor),
       lines: rows(s.lines, 8).map((raw) => {
         const line = record(raw);
+        const delivery = colabOneDramaLineDelivery(line.delivery);
         return {
           id: colabOneDramaId(),
-          who: actor(line.who),
+          who: delivery === "narration" ? "" : actor(line.who),
+          ...(delivery !== "dialogue" && { delivery }),
           text: text(line.text, 1200),
           mood: text(line.mood, 240),
           keep: line.keep === true,
@@ -454,9 +460,11 @@ export async function colabOneOpenDramaFile(
       }),
       image: s.image ? photo(s.image) : "",
       firstFrame: s.firstFrame ? photo(s.firstFrame) : undefined,
+      ...(s.continueFrom !== undefined && { continueFrom: id(s.continueFrom) }),
       lastFrame: s.lastFrame ? photo(s.lastFrame) : undefined,
       excludeCast: s.excludeCast === true,
       priority,
+      ...(s.autoPortraits === true && { autoPortraits: true as const }),
       locked: s.locked === true,
       seed: whole(s.seed, 0, 2147483647),
       take: whole(s.take, 1, 999),

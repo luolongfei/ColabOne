@@ -2,10 +2,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   colabOneDramaResolveCssFont,
+  colabOneDramaSubtitleHeight,
   colabOneFindActiveSubtitleCue,
   type ColabOneDramaSubtitleCue,
   type ColabOneDramaSubtitleStyle,
 } from "./colabOneDramaSubtitles";
+import { colabOneLayoutDramaCue } from "./colabOneDramaSubtitleText";
 
 const props = defineProps<{
   cues: ColabOneDramaSubtitleCue[];
@@ -26,7 +28,11 @@ function measure() {
   const cw = el.clientWidth;
   const ch = el.clientHeight;
   if (!cw || !ch) return;
-  const targetRatio = props.format === "9:16" ? 9 / 16 : 16 / 9;
+  // Native drafts and finals use 480x832 and 768x1344 rather than exact 9:16.
+  const video = el.parentElement?.querySelector("video");
+  const targetRatio = video?.videoWidth && video.videoHeight
+    ? video.videoWidth / video.videoHeight
+    : props.format === "9:16" ? 9 / 16 : 16 / 9;
   const containerRatio = cw / ch;
   let width = cw;
   let height = ch;
@@ -46,6 +52,7 @@ function measure() {
 }
 
 onMounted(() => {
+  host.value?.parentElement?.addEventListener("loadedmetadata", measure, true);
   measure();
   if (typeof ResizeObserver !== "undefined" && host.value) {
     observer = new ResizeObserver(measure);
@@ -54,6 +61,7 @@ onMounted(() => {
 });
 watch(() => props.format, measure);
 onBeforeUnmount(() => {
+  host.value?.parentElement?.removeEventListener("loadedmetadata", measure, true);
   observer?.disconnect();
 });
 
@@ -62,6 +70,10 @@ const active = computed(() =>
     ? colabOneFindActiveSubtitleCue(props.cues, props.currentTimeMs)
     : null,
 );
+const currentCue = computed(() => active.value?.cue);
+const layout = computed(() => currentCue.value
+  ? colabOneLayoutDramaCue(currentCue.value, props.styleConfig, props.format)
+  : null);
 
 const scale = computed(() => {
   const shortEdge = Math.min(box.value.width, box.value.height);
@@ -113,11 +125,12 @@ const cueAnchorStyle = computed(() => ({
 const textBoxStyle = computed(() => {
   const st = props.styleConfig;
   const sc = scale.value;
-  const fontPx = Math.max(11, st.fontSize * sc);
+  const fontPx = st.fontSize * sc;
   const strokePx = st.bgEnabled ? 0 : st.outlineWidth * sc;
   const shadowPx = st.bgEnabled ? 0 : st.shadowDepth * sc;
   return {
     fontFamily: colabOneDramaResolveCssFont(st),
+    lineHeight: Math.max(1.32, colabOneDramaSubtitleHeight(st, props.format)),
     fontSize: `${fontPx.toFixed(2)}px`,
     fontWeight: st.bold ? 700 : 500,
     fontStyle: st.italic ? "italic" : "normal",
@@ -202,23 +215,23 @@ function wordStyle(index: number, emphasis?: boolean) {
       </div>
 
       <div
-        v-if="active"
+        v-if="layout"
         class="co-sub-anchor"
         :style="cueAnchorStyle"
         data-testid="drama-subtitle-live-cue"
       >
         <div class="co-sub-line" :style="textBoxStyle">
-          <template v-if="active.cue.words.length">
-            <span
-              v-for="(w, wi) in active.cue.words"
-              :key="wi"
-              class="co-sub-word"
-              :class="{ 'is-emphasis': !!w.emphasis }"
-              :style="wordStyle(wi, w.emphasis)"
-              >{{ w.text }}</span
-            >
+          <template v-if="layout.words.length">
+            <template v-for="(w, wi) in layout.words" :key="wi">
+              <span
+                class="co-sub-word"
+                :class="{ 'is-emphasis': !!w.emphasis }"
+                :style="wordStyle(wi, w.emphasis)"
+                >{{ w.text.replace(/\n$/, "") }}</span
+              ><br v-if="w.text.endsWith('\n')" />
+            </template>
           </template>
-          <template v-else>{{ active.cue.text }}</template>
+          <template v-else>{{ layout.text }}</template>
         </div>
       </div>
     </div>

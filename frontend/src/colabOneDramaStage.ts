@@ -1,4 +1,5 @@
 import type { ColabOnePrevisPlan } from "./colabOneBridge";
+import { colabOneDramaVoiceOnly } from "./colabOneDramaSpeech";
 import type {
   ColabOneDramaPlan,
   ColabOneDramaShot,
@@ -12,6 +13,8 @@ import {
   colabOneDramaBeatRange,
   colabOneDramaMotionIssue,
   colabOneDramaStageKey,
+  colabOneDramaStageReady,
+  colabOneDramaActorSlots,
 } from "./colabOneDramaMotion";
 
 export const colabOneStageOptions = {
@@ -94,7 +97,8 @@ export function colabOneStageEligible(s: Shot, p: Plan) {
   )
     return false;
   const count = colabOneStageActors(s, p).length;
-  if (s.excludeCast || s.kind === "cutaway") return count === 0;
+  if (s.excludeCast || s.kind === "cutaway" || colabOneDramaVoiceOnly(s))
+    return count === 0;
   return count > 0 && count <= 4;
 }
 function valid(v: Record<string, unknown>) {
@@ -312,10 +316,11 @@ export function colabOneStageInput(
     propContinuity: s.setup?.propContinuity,
     initiator: s.setup?.initiator,
     recipient: s.setup?.recipient,
-    actors: colabOneStageActors(s, p).map(({ name, intro }, i) => ({
+    actors: colabOneStageActors(s, p).map((role, i) => ({
       number: i + 1,
-      name,
-      appearance: intro.slice(0, 320),
+      slot: p.roles.indexOf(role) + 1,
+      name: role.name,
+      appearance: role.intro.slice(0, 320),
     })),
     defaults: base.layout,
   };
@@ -464,9 +469,7 @@ export async function colabOneStageShots(
       mode === "auto" &&
       same &&
       s.stage &&
-      (!s.stage.use ||
-        (s.motion?.generated &&
-          s.motion.source === colabOneDramaStageKey(s, plan)))
+      (!s.stage.use || colabOneDramaStageReady(s, plan))
     ) {
       if (!s.stage.use) skipped++;
       continue;
@@ -529,7 +532,9 @@ export async function colabOneStageShots(
             layout.action as keyof typeof colabOneStageOptions.action
           ];
       host.status("Blender 正在预演第 " + (i + 1) + " 镜 · " + label);
-      return host.render(layout, signal);
+      // Resolve identity from the project, never from generated or imported code.
+      const actorSlots = colabOneDramaActorSlots(s, plan);
+      return host.render({ ...layout, actorSlots }, signal);
     };
     let data: string;
     try {

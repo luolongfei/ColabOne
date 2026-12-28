@@ -1,4 +1,8 @@
 import type { ColabOneDramaShot } from "./colabOneShortDrama";
+import {
+  colabOneDramaCast,
+  colabOneDramaIsDialogue,
+} from "./colabOneDramaSpeech";
 
 export const colabOneDramaCameraGroups = [
   "推拉与摇摄",
@@ -371,10 +375,10 @@ export function colabOneDramaCameraBlock(
   if (s.locked) return "请先解锁本镜";
   if (s.kind === "card") return "时间字幕不使用运镜";
   const actors =
-    s.excludeCast || s.kind === "cutaway"
-      ? 0
-      : new Set([...s.cast, ...s.lines.map((l) => l.who)].filter(Boolean)).size;
-  const speech = s.lines.some((l) => l.text.trim());
+    s.excludeCast || s.kind === "cutaway" ? 0 : colabOneDramaCast(s).length;
+  const speech = s.lines.some(
+    (l) => colabOneDramaIsDialogue(l) && l.text.trim(),
+  );
   if (c.needs === "face" && !actors) return "需要有人物出镜";
   if (c.needs === "two" && actors < 2) return "需要两人同框";
   if (c.needs === "empty" && (actors || speech || s.kind === "reaction"))
@@ -479,7 +483,7 @@ export function colabOneDramaCameraPlan(
     if (/线索|发现|钥匙|纸条/.test(text)) options.push("移焦", "深焦摄影");
     if (s.kind === "cutaway" || s.excludeCast)
       options.push("负空间构图", "深焦摄影", "高机位俯拍");
-    if (s.lines.length)
+    if (s.lines.some(colabOneDramaIsDialogue))
       options.push(
         "过肩镜头",
         i === shots.length - 1 ? "固定机位反应镜头" : "缓慢推轨",

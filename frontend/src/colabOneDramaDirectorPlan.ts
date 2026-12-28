@@ -1,6 +1,7 @@
 import { colabOneDramaMusic } from "./colabOneDramaMusic";
 import {
   colabOneDramaArrange,
+  colabOneDramaLinkShots,
   colabOneDramaDirection,
   colabOneDramaFrameCount,
   colabOneDramaMinimumRefs,
@@ -50,12 +51,14 @@ function currentShot(s: ColabOneDramaShot) {
     continuity: s.continuity,
     sound: s.sound,
     music: colabOneDramaMusic(s.music),
-    lines: s.lines.map(({ who, text, mood, keep }) => ({
+    lines: s.lines.map(({ who, text, mood, keep, delivery }) => ({
       who,
+      ...(delivery && delivery !== "dialogue" && { delivery }),
       text,
       mood,
       keep,
     })),
+    ...(s.continueFrom && { continue_previous: true }),
     first_frame: !!s.firstFrame,
     last_frame: !!s.lastFrame,
     composition_reference: !!s.image,
@@ -137,10 +140,12 @@ function bindShot(
   )
     throw new Error(label + "的台词格式有误。");
   if (
-    (proposal.kind === "cutaway" || proposal.kind === "card") &&
+    proposal.kind === "card" &&
     (proposal.cast?.length || proposal.lines?.length)
   )
-    throw new Error(label + "是空镜或时间字幕，不能安排角色或台词。");
+    throw new Error(label + "是时间字幕，不能安排角色或台词。");
+  if (proposal.kind === "cutaway" && proposal.cast?.length)
+    throw new Error(label + "是空镜，不能安排角色出镜。");
   if (
     proposal.kind === "card" &&
     old &&
@@ -155,6 +160,7 @@ function bindShot(
       },
     ],
     plan.roles,
+    old ? [old] : undefined,
   );
   if (old) {
     // These properties are owned by the project, never by the model.
@@ -164,6 +170,7 @@ function bindShot(
     shot.image = old.image;
     shot.firstFrame = old.firstFrame;
     shot.lastFrame = old.lastFrame;
+    if (old.continueFrom && row.continue_previous === undefined) shot.continueFrom = old.continueFrom;
     if (old.motion) shot.motion = { ...old.motion };
     if (old.stage && shot.kind !== "card")
       shot.stage = {
@@ -182,7 +189,10 @@ function bindShot(
   const previous = old?.lines.slice() || [];
   for (const line of shot.lines) {
     const at = previous.findIndex(
-      (l) => l.who === line.who && l.text === line.text,
+      (l) =>
+        l.who === line.who &&
+        l.text === line.text &&
+        (l.delivery ?? "dialogue") === (line.delivery ?? "dialogue"),
     );
     const prior = at < 0 ? undefined : previous.splice(at, 1)[0];
     if (prior) line.id = prior.id;
@@ -250,6 +260,7 @@ export function colabOneDramaDirectorPlan(
       if (rows[index].unchanged !== true) colabOneDramaUseCamera(shot, camera);
     }
   }
+  colabOneDramaLinkShots(next, rows);
   for (const [i, shot] of next.shots.entries()) {
     const row = rows[i];
     if (

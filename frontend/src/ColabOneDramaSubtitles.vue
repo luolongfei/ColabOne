@@ -276,8 +276,10 @@ function commitCues(next: ColabOneDramaSubtitleCue[]) {
 }
 
 function editCueText(cueId: string, event: Event) {
-  const val = (event.target as HTMLInputElement).value;
-  commitCues(colabOneUpdateSubtitleCueText(props.cues, cueId, val));
+  const input = event.target as HTMLInputElement;
+  const next = colabOneUpdateSubtitleCueText(props.cues, cueId, input.value);
+  input.value = next.find((cue) => cue.id === cueId)?.text ?? "";
+  commitCues(next);
 }
 
 function nudgeCue(cue: ColabOneDramaSubtitleCue, dStart: number, dEnd: number) {
@@ -533,9 +535,9 @@ function formatClockMs(ms: number) {
             <span class="co-sub-label">字号 ({{ cfg.style.fontSize }}px · 1080p 基准)</span>
             <input
               type="range"
-              min="24"
-              max="110"
-              step="2"
+              min="20"
+              max="140"
+              step="1"
               :value="cfg.style.fontSize"
               :disabled="disabled"
               @input="(e: Event) => patchStyle({ fontSize: Number((e.target as HTMLInputElement).value) })"
@@ -994,7 +996,7 @@ function formatClockMs(ms: number) {
             :class="plan.format === '9:16' ? 'is-vertical' : 'is-horizontal'"
             :style="cardPreviewStyle"
           >
-            <span>五分钟前 · 雨夜街角</span>
+            <span>五分钟前，雨夜街角</span>
           </div>
         </div>
       </div>

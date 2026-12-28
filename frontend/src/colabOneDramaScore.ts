@@ -12,13 +12,23 @@ export function colabOneDramaScore(
   pass: ColabOneDramaPass,
   supported: boolean,
   remix = false,
+  repackage?: ColabOneDramaVersion,
 ) {
   const cut = pass === "draft" || pass === "final";
   if (remix && (!supported || !cut))
     throw new Error("当前实例无法单独混音，请先热更新远端服务。");
+  // Subtitle-only repackaging follows the selected take, even if the
+  // composer has since changed the project or the take predates scoring.
+  if (repackage?.scoreMode === "auto" && cut) {
+    if (!supported) throw new Error("要保留原版本的配乐，请先热更新远端服务。");
+    return {
+      mode: "auto" as const,
+      cues: repackage.scoreCues ?? colabOneDramaMusicPlan(repackage.plan).cues,
+    };
+  }
   if (!supported) return;
   const score =
-    !cut || plan.scoreMode === "off"
+    !cut || repackage || plan.scoreMode === "off"
       ? { mode: "off" as const }
       : colabOneDramaMusicPlan(plan);
   return remix ? { ...score, remix_only: true } : score;

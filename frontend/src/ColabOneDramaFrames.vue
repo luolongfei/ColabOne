@@ -12,12 +12,14 @@ const props = defineProps<{
   shot?: ColabOneDramaShot;
   photos: Record<string, string>;
   previous?: string;
+  continuationIssue?: string;
   provider?: string;
   allowExternal: boolean;
 }>();
 const emit = defineEmits<{
   upload: [side: "firstFrame" | "lastFrame", files: File[]];
   update: [first?: string, last?: string];
+  continuation: [use: boolean];
   infer: [];
   settings: [];
 }>();
@@ -114,13 +116,28 @@ function clear(key: typeof selected.value) {
         </button>
       </div>
     </div>
-    <div v-if="previous && !shot?.firstFrame" class="co-row">
+    <template v-if="shot && continuationIssue !== undefined">
+      <label v-if="shot.continueFrom || !continuationIssue" class="co-row">
+        <input
+          type="checkbox"
+          :checked="!!shot.continueFrom"
+          :disabled="shot.locked"
+          @change="emit('continuation', !shot.continueFrom)"
+        />
+        同机位接拍，沿用上镜实拍尾帧
+      </label>
+      <p v-if="shot.continueFrom" class="co-hint">
+        {{ continuationIssue || "拍摄时读取上一镜的干净尾帧。若改拍上一镜，后续接拍镜头也会更新。" }}
+      </p>
+      <p v-else-if="continuationIssue" class="co-hint">本镜{{ continuationIssue }}</p>
+    </template>
+    <div v-if="previous && !shot?.firstFrame && !shot?.continueFrom" class="co-row">
       <button
         type="button"
         class="co-btn co-quiet co-small co-use-previous"
         @click="emit('update', previous, shot?.lastFrame)"
       >
-        <img :src="photos[previous]" alt="" />用上镜尾帧接拍
+        <img :src="photos[previous]" alt="" />使用上镜指定的尾图
       </button>
     </div>
     <div

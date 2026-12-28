@@ -4,6 +4,11 @@ import type {
 } from "./colabOneShortDrama";
 import { colabOneDramaBeatNotes } from "./colabOneDramaBeats";
 import { colabOneDramaCraft } from "./colabOneDramaCraft";
+import {
+  colabOneDramaCast,
+  colabOneDramaIsDialogue,
+  colabOneDramaVoiceOnly,
+} from "./colabOneDramaSpeech";
 
 export const colabOneDramaPaces = ["自动", "迅速", "自然", "舒缓"] as const;
 export const colabOneDramaLineCues = ["自动", "起幅即说", "动作后说"] as const;
@@ -84,7 +89,11 @@ export function colabOneDramaAction(
   s: ColabOneDramaShot,
   technical: Direction = s.direction,
 ) {
-  const visible = s.kind !== "card" && s.kind !== "cutaway" && !s.excludeCast;
+  const visible =
+    s.kind !== "card" &&
+    s.kind !== "cutaway" &&
+    !s.excludeCast &&
+    !colabOneDramaVoiceOnly(s);
   // Scene continuity can mention other performers and other takes. Only the
   // current action and prop settings provide evidence of a held object.
   const body = stagedAction(
@@ -92,9 +101,9 @@ export function colabOneDramaAction(
       "。",
     ),
   );
-  const commands = s.lines.flatMap(
-    (l) => l.text.trim().match(warning)?.slice(1) ?? [],
-  );
+  const commands = s.lines
+    .filter(colabOneDramaIsDialogue)
+    .flatMap((l) => l.text.trim().match(warning)?.slice(1) ?? []);
   const drop =
     visible &&
     (duck.test(body) ||
@@ -127,12 +136,19 @@ export function colabOneDramaLineCue(
   s: ColabOneDramaShot,
   technical: Direction = s.direction,
 ): "start" | "after" | undefined {
-  const first = s.lines.find((l) => l.text.trim())?.text.trim();
+  const line = s.lines.find((l) => l.text.trim());
+  const first = line?.text.trim();
   if (!first || s.kind === "card") return;
   if (s.setup?.lineCue === "起幅即说") return "start";
   if (s.setup?.lineCue === "动作后说") return "after";
   if (!s.setup?.pace && s.setup?.lineCue !== "自动") return;
-  if (s.excludeCast || s.kind === "cutaway") return;
+  if (
+    !line ||
+    !colabOneDramaIsDialogue(line) ||
+    s.excludeCast ||
+    s.kind === "cutaway"
+  )
+    return;
   const call = warning.exec(first);
   if (!call) return;
   // Allow a short vocative before the command, e.g. 阿夏，趴下！
@@ -194,7 +210,7 @@ function propCue(
   )
     return note.slice(0, 180);
   const source = note || stagedAction([s.setup?.props, s.desc].join("。"));
-  const actorIDs = new Set([...s.cast, ...s.lines.map((l) => l.who)]);
+  const actorIDs = new Set(colabOneDramaCast(s));
   const parts = new Set<string>();
   for (const part of source.split(/[。；;，,！!]/)) {
     const found = propNames.find(([match]) => match.test(part));
@@ -244,8 +260,12 @@ export function colabOneDramaActionNotes(
 ) {
   if (s.kind === "card") return "";
   const issues = colabOneDramaActionIssues(s);
+  const voiceover = s.lines.some(
+    (l) => !colabOneDramaIsDialogue(l) && l.text.trim(),
+  );
   if (
     technical &&
+    !voiceover &&
     !s.setup?.pace &&
     !s.setup?.propContinuity &&
     !s.setup?.blockingBeat &&
@@ -255,7 +275,14 @@ export function colabOneDramaActionNotes(
     return ""; // Existing approved takes retain their original cache keys.
   const { pace, drop, handheld } = colabOneDramaAction(s, technical);
   const notes: string[] = [];
-  const actors = s.kind !== "cutaway" && !s.excludeCast;
+  const actors =
+    s.kind !== "cutaway" && !s.excludeCast && !colabOneDramaVoiceOnly(s);
+  if (voiceover)
+    notes.push(
+      actors
+        ? "Keep all lips still during voiceovers. Never add an on-screen speaker for a voiceover."
+        : "Keep people out of frame throughout. No visible speech or lip movement.",
+    );
   if (pace === "迅速") {
     notes.push(
       drop
@@ -291,7 +318,7 @@ export function colabOneDramaActionNotes(
   if (s.lines.some((line) => line.text.trim()) && issues.includes("对白不准"))
     notes.push(
       "Speak each exact line once in order. Finish before the cut." +
-        (actors ? " Only the speaker moves their lips." : ""),
+        (actors && !voiceover ? " Only the speaker moves their lips." : ""),
     );
   if (actors && issues.includes("人物走样"))
     notes.push(

@@ -5,12 +5,19 @@ import {
   PhCaretDown,
   PhCaretUp,
   PhCheck,
+  PhMicrophone,
   PhUser,
   PhUserPlus,
   PhSparkle,
   PhX,
 } from "@phosphor-icons/vue";
 import ColabOneDramaInsert from "./ColabOneDramaInsert.vue";
+import {
+  colabOneDramaIsDialogue,
+  colabOneDramaLineDelivery,
+  colabOneDramaLineTypes,
+  colabOneDramaSetDelivery,
+} from "./colabOneDramaSpeech";
 import {
   colabOneDramaLineCue,
   colabOneDramaLineCues,
@@ -19,6 +26,7 @@ import {
   colabOneDramaAddLine,
   colabOneDramaDirection,
   colabOneDramaSpeechSeconds,
+  type ColabOneDramaLine,
   type ColabOneDramaPlan,
   type ColabOneDramaRole,
   type ColabOneDramaShot,
@@ -41,6 +49,41 @@ const emit = defineEmits<{
 const options = computed(() =>
   props.roles.map((r) => ({ value: r.id, label: r.name })),
 );
+const deliveries = computed(() =>
+  Object.entries(colabOneDramaLineTypes).map(([value, label]) => ({
+    value,
+    label,
+    disabled: value !== "narration" && !props.roles.length,
+  })),
+);
+const voiceover = computed(() =>
+  props.shot.lines.some((l) => !colabOneDramaIsDialogue(l)),
+);
+// A narrator has no actor ID in the saved project. Keep the recent choice
+// available if the editor switches back during this edit.
+const previousSpeaker = new WeakMap<ColabOneDramaLine, string>();
+function chooseDelivery(line: ColabOneDramaLine, value: unknown) {
+  if (props.shot.locked) return;
+  const delivery = colabOneDramaLineDelivery(value);
+  if (line.who) previousSpeaker.set(line, line.who);
+  const speaker =
+    [line.who, previousSpeaker.get(line), ...props.shot.cast].find((id) =>
+      props.roles.some((r) => r.id === id),
+    ) || props.roles[0]?.id;
+  if (!speaker && delivery !== "narration") return;
+  emit("checkpoint");
+  colabOneDramaSetDelivery(props.shot, line, delivery, speaker || "");
+}
+function chooseSpeaker(line: ColabOneDramaLine, value: unknown) {
+  if (props.shot.locked || typeof value !== "string") return;
+  emit("checkpoint");
+  colabOneDramaSetDelivery(
+    props.shot,
+    line,
+    line.delivery ?? "dialogue",
+    value,
+  );
+}
 const added = ref("");
 const speechSeconds = computed(() =>
   colabOneDramaSpeechSeconds(props.shot.lines),
@@ -54,11 +97,11 @@ const automatic = computed(() => {
   return colabOneDramaLineCue(s, direction ?? null);
 });
 const cueHint = computed(() => {
-  if (cue.value === "起幅即说") return "第一帧就开口，动作和首句可同时开始。";
+  if (cue.value === "起幅即说") return "第一帧就起声，动作和首句可同时开始。";
   if (cue.value === "动作后说") return "先完成主要动作，再说第一句。";
   return automatic.value === "start"
     ? "首句是紧急口令，第一帧就开口。"
-    : "按剧情安排首句，后续对白保持原顺序。";
+    : "按剧情安排首句，后续台词保持原顺序。";
 });
 function chooseCue(value: (typeof colabOneDramaLineCues)[number]) {
   if (props.shot.locked || cue.value === value) return;
@@ -89,12 +132,25 @@ function moveLine(j: number, delta: -1 | 1) {
 }
 </script>
 <template>
-  <fieldset v-if="shot.kind !== 'card'" class="co-stack" :disabled="shot.locked">
+  <fieldset
+    v-if="shot.kind !== 'card'"
+    class="co-stack"
+    :disabled="shot.locked"
+  >
     <div class="co-row co-gap co-add-speech" role="group" aria-label="加台词">
       <span class="co-meta">{{
         shot.excludeCast ? "加画外音" : "加台词"
       }}</span>
       <div class="co-row co-gap co-speaker-picks">
+        <button
+          type="button"
+          class="co-person"
+          aria-label="加一句旁白"
+          title="添加画外旁白，无需选择角色"
+          @click="speak('')"
+        >
+          <span class="co-blank"><PhMicrophone /></span>旁白
+        </button>
         <button
           v-for="a in roles"
           :key="a.id"
@@ -122,7 +178,7 @@ function moveLine(j: number, delta: -1 | 1) {
       <button
         type="button"
         class="co-btn co-quiet co-small co-spark"
-        v-if="roles.length"
+        v-if="roles.length || shot.lines.length"
         @click="emit('rewrite')"
       >
         <PhSparkle />AI 改台词
@@ -140,21 +196,34 @@ function moveLine(j: number, delta: -1 | 1) {
       />
       <div class="co-scriptline">
         <div class="co-row co-between">
-          <div class="co-row co-gap">
-            <span v-if="avatar(l.who)" class="co-img co-face-small"
+          <div class="co-row co-gap co-line-source">
+            <span
+              v-if="l.delivery === 'narration'"
+              class="co-blank co-face-small"
+              ><PhMicrophone
+            /></span>
+            <span v-else-if="avatar(l.who)" class="co-img co-face-small"
               ><img :src="avatar(l.who)" alt=""
             /></span>
             <span v-else class="co-blank co-face-small"><PhUser /></span>
             <ASelect
               size="small"
+              class="co-line-delivery"
               :disabled="shot.locked"
-              v-model:value="l.who"
+              :value="l.delivery ?? 'dialogue'"
+              aria-label="台词类型"
+              :options="deliveries"
+              :dropdown-match-select-width="false"
+              @change="chooseDelivery(l, $event)"
+            />
+            <ASelect
+              v-if="l.delivery !== 'narration'"
+              size="small"
+              :disabled="shot.locked"
+              :value="l.who"
               aria-label="说话人"
               :options="options"
-              @change="
-                l.keep = true;
-                delete shot.music;
-              "
+              @change="chooseSpeaker(l, $event)"
             />
             <input
               v-model="l.mood"
@@ -214,7 +283,9 @@ function moveLine(j: number, delta: -1 | 1) {
           :id="'co-drama-line-' + l.id"
           rows="1"
           aria-label="输入台词"
-          placeholder="输入台词"
+          :placeholder="
+            '输入' + colabOneDramaLineTypes[l.delivery ?? 'dialogue']
+          "
           maxlength="1200"
           v-model="l.text"
           @input="
@@ -226,6 +297,9 @@ function moveLine(j: number, delta: -1 | 1) {
         />
       </div>
     </template>
+    <p v-if="voiceover" class="co-hint">
+      H3 随画面生成对白、旁白和内心独白。旁白和内心独白只发声，画面人物不对口型。要拍角色的反应，请在分镜中选择出场角色。
+    </p>
     <p v-if="!shot.lines.length" class="co-quiet-beat">
       这一镜没有台词，保留环境声。
     </p>
@@ -234,8 +308,8 @@ function moveLine(j: number, delta: -1 | 1) {
       class="co-row co-between co-speech-time"
     >
       <span
-        >这段对白约需 {{ speechSeconds }} 秒，当前只有
-        {{ shot.seconds }} 秒。</span
+        >这段{{ voiceover ? "台词" : "对白" }}约需
+        {{ speechSeconds }} 秒，当前只有 {{ shot.seconds }} 秒。</span
       >
       <button
         v-if="!shot.locked && speechSeconds <= 15"

@@ -1,8 +1,20 @@
 import {
   colabOneDramaMotionIssue,
+  colabOneDramaActorSlots,
+  colabOneDramaStageKey,
   type ColabOneDramaMotion,
   type ColabOneDramaBeatRange,
 } from "./colabOneDramaMotion";
+import { colabOneDramaSubtitleText } from "./colabOneDramaSubtitleText";
+import { colabOneDramaScore } from "./colabOneDramaScore";
+import {
+  colabOneDramaCast,
+  colabOneDramaIsDialogue,
+  colabOneDramaLineDelivery,
+  colabOneDramaSetDelivery,
+  type ColabOneDramaLineDelivery,
+} from "./colabOneDramaSpeech";
+export { colabOneDramaCast } from "./colabOneDramaSpeech";
 import {
   colabOneDramaMusic,
   type ColabOneDramaMusic,
@@ -67,6 +79,7 @@ export function colabOneDramaSetupText(setup?: ColabOneDramaSetup) {
 export type ColabOneDramaLine = {
   id: string;
   who: string;
+  delivery?: ColabOneDramaLineDelivery;
   text: string;
   mood: string;
   keep: boolean;
@@ -88,6 +101,7 @@ export interface ColabOneDramaShot {
   music?: ColabOneDramaMusic;
   image: string;
   firstFrame?: string;
+  continueFrom?: string;
   lastFrame?: string;
   motion?: ColabOneDramaMotion;
   stage?: import("./colabOneDramaStage").ColabOneDramaStage;
@@ -95,6 +109,8 @@ export interface ColabOneDramaShot {
   excludeCast?: boolean;
   priority: Record<string, string>;
   views?: Record<string, string[]>;
+  // Missing on older takes. Their automatic selections are part of the H3 cache key.
+  autoPortraits?: true;
   setup?: ColabOneDramaSetup;
   memo?: string;
   review?: "retain" | "retake";
@@ -204,6 +220,7 @@ export function colabOneDramaProject(): ColabOneDramaProject {
     story: "",
     style: "跟随参考图",
     format: "9:16",
+    scoreMode: "auto",
     roles: [],
     shots: [],
     step: 0,
@@ -234,6 +251,7 @@ export function colabOneDramaShot(
     sound: "",
     image: "",
     priority: {},
+    ...(kind !== "card" && { autoPortraits: true as const }),
     ...(kind !== "card" && { setup: { pace: "自动" } }),
     locked: false,
     take: 1,
@@ -284,6 +302,7 @@ export function colabOneDramaMatches(
         p.shots.map((s) => colabOneDramaRefs(s, p.roles)),
       ],
       (k, v) => {
+        if (k === "delivery" && v === "dialogue") return undefined;
         if (k === "motion") return v?.enabled ? v.key : undefined;
         if (
           [
@@ -303,11 +322,6 @@ export function colabOneDramaMatches(
     );
   return edit(a) === edit(b);
 }
-export function colabOneDramaCast(s: ColabOneDramaShot) {
-  return [...new Set([...s.cast, ...s.lines.map((l) => l.who)])].filter(
-    Boolean,
-  );
-}
 // H3 can speak non-English stage directions aloud. Bind the director's
 // English notes to the exact editable content, never to a mutable shot ID.
 function directionSource(s: ColabOneDramaShot, plan: ColabOneDramaPlan) {
@@ -325,13 +339,22 @@ function directionSource(s: ColabOneDramaShot, plan: ColabOneDramaPlan) {
     s.sound,
     !!s.excludeCast,
     !!s.firstFrame,
+    ...(s.continueFrom ? [s.continueFrom] : []),
     !!s.lastFrame,
     !!s.image,
     colabOneDramaCast(s).map((id) => {
       const r = role(id);
       return [r?.name, r?.intro, r?.personality];
     }),
-    s.lines.map((l) => [role(l.who)?.name, l.mood, l.text]),
+    // Preserve legacy dialogue-only signatures and invalidate stale lip cues
+    // even if the same performer remains explicitly on camera.
+    s.lines.map((l) => [
+      role(l.who)?.name,
+      l.mood,
+      l.text,
+      ...(colabOneDramaIsDialogue(l) ? [] : [l.delivery]),
+      ...(l.delivery === "inner" ? [role(l.who)?.personality] : []),
+    ]),
     ...(colabOneDramaSetupText(s.setup)
       ? [colabOneDramaSetupText(s.setup)]
       : []),
@@ -384,7 +407,75 @@ export function colabOneDramaSpeechSeconds(
   return Math.ceil(seconds + 0.35 * (spoken.length - 1));
 }
 export function colabOneDramaFrameCount(s: ColabOneDramaShot) {
-  return [s.firstFrame, s.lastFrame, s.image].filter(Boolean).length;
+  return [s.firstFrame, s.lastFrame, s.image, s.continueFrom].filter(Boolean).length;
+}
+
+// Bind to the actual predecessor ID so that inserting, moving or deleting a
+// shot never transfers an old approval to a different intermediate frame.
+export function colabOneDramaContinuationIssue(
+  plan: ColabOneDramaPlan,
+  index: number,
+) {
+  const sh = plan.shots[index];
+  const prev = plan.shots[index - 1];
+  if (!prev || (sh.continueFrom && sh.continueFrom !== prev.id))
+    return "的上镜已变化，请重新选择接拍来源。";
+  if (sh.firstFrame || sh.image)
+    return "已有首帧或构图参考，请先移除或关闭接拍。";
+  if (!sh.scene.trim() || prev.scene.trim() !== sh.scene.trim())
+    return "需要同一场景才能接拍。";
+  if (prev.frame !== sh.frame || (prev.setup?.angle && sh.setup?.angle && prev.setup.angle !== sh.setup.angle))
+    return "的机位或景别已变化，请改用独立起幅。";
+  const cast = (s: ColabOneDramaShot) =>
+    s.excludeCast || s.kind === "cutaway" || s.kind === "card" ? [] : colabOneDramaCast(s).sort();
+  const visible = cast(sh);
+  if (!visible.length || JSON.stringify(visible) !== JSON.stringify(cast(prev)) ||
+      visible.some((id) => !plan.roles.find((r) => r.id === id)?.photos.length))
+    return "需要与上镜相同的出镜演员和人物参考。";
+  if (colabOneDramaMinimumRefs({ ...sh, continueFrom: prev.id }, plan.roles) > 9)
+    return "需要留一张参考图位置接拍上镜。";
+  return "";
+}
+
+// Apply only after manual keyframes and camera choices have been restored.
+// This runs for both a new script and a revision of an existing board.
+export function colabOneDramaLinkShots(
+  plan: ColabOneDramaPlan,
+  rows: readonly unknown[],
+) {
+  for (const [i, shot] of plan.shots.entries()) {
+    const row = rows[i] as Record<string, unknown> | undefined;
+    if (
+      !shot.locked &&
+      !row?.unchanged &&
+      row?.continue_previous === true &&
+      !colabOneDramaContinuationIssue(plan, i)
+    ) shot.continueFrom = plan.shots[i - 1].id;
+  }
+}
+
+// The real opening only exists after H3 has shot the predecessor. For
+// local blocking, walk the approved chain to its nearest planned still.
+export function colabOneDramaPreviewStill(
+  shots: ColabOneDramaShot[],
+  shot: ColabOneDramaShot,
+  progress = 0,
+) {
+  if (shot.lastFrame && progress >= 0.5) return shot.lastFrame;
+  if (shot.firstFrame || shot.image) return shot.firstFrame || shot.image;
+  if (shot.continueFrom) {
+    let link = shot.continueFrom;
+    for (let i = shots.findIndex((s) => s.id === shot.id) - 1; i >= 0; i--) {
+      const prev = shots[i];
+      if (prev.id !== link) break;
+      const still = prev.lastFrame || prev.firstFrame || prev.image;
+      if (still) return still;
+      if (!prev.continueFrom) break;
+      link = prev.continueFrom;
+    }
+    return;
+  }
+  return shot.lastFrame;
 }
 
 export function colabOneDramaFramePrompt(s: ColabOneDramaShot) {
@@ -465,16 +556,18 @@ export function colabOneDramaAddLine(
   s: ColabOneDramaShot,
   who: string,
   at = s.lines.length,
+  delivery: ColabOneDramaLineDelivery = who ? "dialogue" : "narration",
 ) {
   if (s.locked || s.kind === "card") return;
+  if (!who && delivery !== "narration") throw new Error("请先为台词选择角色。");
   let l = s.lines[at === s.lines.length ? at - 1 : at];
   if (!l || l.text.trim()) {
     if (s.lines.length >= 8)
       throw new Error("这一镜已有 8 句，请插入新分镜继续写。");
     l = { id: colabOneDramaId(), who, text: "", mood: "自然", keep: true };
     s.lines.splice(at, 0, l);
-  } else l.who = who;
-  if (s.kind === "cutaway" || s.kind === "reaction") s.kind = "shot";
+  }
+  colabOneDramaSetDelivery(s, l, delivery, who);
   return l.id;
 }
 export function colabOneDramaInsert(
@@ -495,10 +588,10 @@ export function colabOneDramaInsert(
     if (lighting || props) middle.setup = { ...middle.setup, lighting, props };
   }
   if (kind === "reaction") {
-    const who =
-      left?.lines[offset]?.who ||
-      p.shots[idx + 1]?.lines[0]?.who ||
-      p.roles[0]?.id;
+    const nextLine = left?.lines[offset] || p.shots[idx + 1]?.lines[0];
+    const who = nextLine && !colabOneDramaIsDialogue(nextLine)
+      ? left && !left.excludeCast && colabOneDramaCast(left)[0]
+      : nextLine?.who || p.roles[0]?.id;
     if (who) middle.cast = [who];
   }
   if (kind === "shot")
@@ -605,20 +698,44 @@ function roleId(v: unknown, roles: ColabOneDramaRole[]) {
 export function colabOneDramaLines(
   v: unknown,
   roles: ColabOneDramaRole[],
+  previous: ColabOneDramaLine[] = [],
 ): ColabOneDramaLine[] {
   const items = entries(v);
   if (items.length > 8) throw new Error("单镜台词超过 8 句，请拆成两镜。");
+  const remaining = previous.slice();
   return items
-    .map((l) => ({
-      id: colabOneDramaId(),
-      who: roleId(l.who, roles),
-      text: clean(l.text, 1200),
-      mood: clean(l.mood, 100) || "自然",
-      keep: false,
-    }))
+    .map((l) => {
+      // Some writing providers echo the old schema on an otherwise unchanged
+      // line. Do not turn a preserved thought into audible on-camera speech.
+      const text = clean(l.text, 1200);
+      const at = remaining.findIndex(
+        (prior) =>
+          prior.text.trim() === text &&
+          (prior.who === (l.who ?? "") ||
+            roles.some((r) => r.id === prior.who && r.name === l.who)) &&
+          (l.delivery === undefined ||
+            (prior.delivery ?? "dialogue") === l.delivery),
+      );
+      const prior = at >= 0 ? remaining.splice(at, 1)[0] : undefined;
+      const delivery = colabOneDramaLineDelivery(
+        l.delivery === undefined ? prior?.delivery : l.delivery,
+      );
+      return {
+        id: colabOneDramaId(),
+        who: delivery === "narration" ? "" : roleId(l.who, roles),
+        ...(delivery !== "dialogue" && { delivery }),
+        text,
+        mood: clean(l.mood, 100) || "自然",
+        keep: false,
+      };
+    })
     .filter((l) => l.text);
 }
-export function colabOneDramaArrange(v: unknown, roles: ColabOneDramaRole[]) {
+export function colabOneDramaArrange(
+  v: unknown,
+  roles: ColabOneDramaRole[],
+  previous?: ColabOneDramaShot[],
+) {
   const raw = entries(v);
   if (!raw.length || raw.length > 64)
     throw new Error("需要 1 至 64 个有效镜头，请重试或分集制作。");
@@ -649,7 +766,11 @@ export function colabOneDramaArrange(v: unknown, roles: ColabOneDramaRole[]) {
       s.cast = Array.isArray(entry.cast)
         ? [...new Set(entry.cast.map((id) => roleId(id, roles)))]
         : [];
-      s.lines = colabOneDramaLines(entry.lines, roles);
+    }
+    if (kind !== "card") {
+      s.lines = colabOneDramaLines(entry.lines, roles, previous?.[i]?.lines);
+      if (kind === "cutaway" && s.lines.some(colabOneDramaIsDialogue))
+        throw new Error("空镜只能安排旁白或角色内心独白。");
     }
     if (s.setup && entry.setup && typeof entry.setup === "object") {
       const setup = entry.setup as Entry;
@@ -722,12 +843,27 @@ export function colabOneDramaParse(text: string, roles: ColabOneDramaRole[]) {
     const cue = value.match(
       /^([^：（(:]{1,60})(?:[（(]([^）)]+)[）)])?\s*[：:]\s*(.+)/,
     );
-    const role = roles.find((r) => r.name === cue?.[1]?.trim());
-    if (cue && role) {
+    const speaker = cue?.[1]?.trim();
+    const narration = speaker === "旁白";
+    const role = roles.find((r) => r.name === speaker);
+    const mood = cue?.[2]?.trim() || "";
+    const inner = mood.match(
+      /^(?:角色内心独白|内心独白|内心|心声|O\.?S\.?)(?:[，,、·\s]+|$)/i,
+    );
+    if (cue && inner && !narration && !role)
+      throw new Error("内心独白找不到角色「" + speaker + "」，请先添加该角色。");
+    if (cue && (narration || role)) {
       current.lines.push({
         id: colabOneDramaId(),
-        who: role.id,
-        mood: cue[2] || "自然",
+        who: narration ? "" : role!.id,
+        ...(narration
+          ? { delivery: "narration" }
+          : inner
+            ? { delivery: "inner" }
+            : {}),
+        mood:
+          (inner && !narration ? mood.slice(inner[0].length).trim() : mood) ||
+          "自然",
         text: cue[3],
         keep: true,
       });
@@ -736,11 +872,14 @@ export function colabOneDramaParse(text: string, roles: ColabOneDramaRole[]) {
   for (const s of shots) {
     s.cast = roles.filter((r) => s.desc.includes(r.name)).map((r) => r.id);
     if (
-      !colabOneDramaCast(s).length &&
+      !s.lines.length &&
+      !s.cast.length &&
       !/(?:空镜|无人|空荡|无人物|空无一人)/.test(s.desc)
     )
       s.cast = roles.map((r) => r.id);
-    if (!s.desc) s.desc = "人物自然交谈，注意说话者和听者的视线。";
+    // A line-only script may later change its delivery. The placeholder must
+    // remain valid when the editor adds a visible listener or removes speech.
+    if (!s.desc) s.desc = "按本镜出场设定构图，保持环境和光线自然。";
     s.seconds = Math.min(
       15,
       Math.max(
@@ -812,7 +951,9 @@ export function colabOneDramaVisual(
   // A silent actor's written biography can turn into unintended narration.
   // Reference views already carry their likeness. Keep the role brief for
   // actors without a photo and reserve speaking style for actual dialogue.
-  const speaking = s.lines.some((line) => line.text.trim());
+  const speaking = s.lines.some(
+    (line) => colabOneDramaIsDialogue(line) && line.text.trim(),
+  );
   const castText = cast
     .filter((r) => speaking || !r.photos.length)
     .map(
@@ -840,7 +981,28 @@ export function colabOneDramaVisual(
     technical ?? null,
     visual.length,
   );
-  const visual_prompt = [visual, notes].filter(Boolean).join(" ");
+  let blocking = "";
+  if (
+    s.motion?.enabled &&
+    s.motion.generated &&
+    s.motion.source === colabOneDramaStageKey(s, plan)
+  ) {
+    // The palette matches the project slots in previs/contacts.py. Older
+    // monochrome approvals and uploaded motion clips have no such mapping.
+    const colors = ["blue", "amber", "green", "purple", "cyan", "pink", "lime", "indigo"];
+    const marks = colabOneDramaActorSlots(s, plan)
+      .filter((i) => colors[i - 1])
+      .map((i) => colors[i - 1] + " = " + (technical ? "performer " + i : roles[i - 1].name));
+    if (marks.length)
+      blocking = "Motion guide only (" + marks.join(", ") +
+        "). Follow positions and timing. Preserve real skin and clothing from the photographs.";
+  }
+  const wardrobe =
+    s.autoPortraits && (s.firstFrame || s.continueFrom) &&
+    cast.some((r) => r.photos.length && !s.views?.[r.id]?.length)
+      ? "Keep the clothing and hairstyle seen at the start of the take. Portraits guide facial identity only."
+      : "";
+  const visual_prompt = [visual, notes, blocking, wardrobe].filter(Boolean).join(" ");
 
   return { visual, notes, visual_prompt };
 }
@@ -853,22 +1015,57 @@ function rolesForShot(s: ColabOneDramaShot, roles: ColabOneDramaRole[]) {
 
 export function colabOneDramaPayload(
   plan: ColabOneDramaPlan,
-  quality: "draft" | "final",
+  pass: ColabOneDramaPass,
   photo: (key: string) => string,
   card: (text: string) => string,
+  options: {
+    scoreSupported?: boolean;
+    remix?: boolean;
+    repackage?: ColabOneDramaVersion;
+    warn?: (message: string) => void;
+  } = {},
 ) {
   if (!plan.shots.length) throw new Error("请先编排分镜。");
+  // Build the complete episode here so scripts and the studio send the
+  // same soundtrack plan. Never put music instructions into shot prompts.
+  const score = colabOneDramaScore(
+    plan, pass, options.scoreSupported ?? true, options.remix, options.repackage,
+  );
+  if (!score && (pass === "draft" || pass === "final") &&
+      !options.repackage && plan.scoreMode !== "off") {
+    const message = "当前实例不支持自动配乐，本次仅出原声。热更新后可单独配乐。";
+    if (!options.warn) throw new Error(message);
+    options.warn(message);
+  }
+  const quality = pass === "final" ? "final" as const : "draft" as const;
   const roles = plan.roles;
   const directions = plan.shots.map((s) => colabOneDramaDirection(s, plan));
   const localized = directions.some(Boolean);
+  // A manual edit can invalidate the technical translation of just one shot.
+  // Use consistent cast IDs throughout each chain, including handwritten beats.
+  const numbered = directions.map(Boolean);
+  for (let i = 0; i < plan.shots.length;) {
+    let end = i + 1;
+    while (end < plan.shots.length && plan.shots[end].continueFrom) end++;
+    if (numbered.slice(i, end).some(Boolean)) numbered.fill(true, i, end);
+    i = end;
+  }
   const shots = plan.shots.map((s, i) => {
     const prefix = "第 " + (i + 1) + " 镜";
+    if (s.continueFrom) {
+      const issue = colabOneDramaContinuationIssue(plan, i);
+      if (issue) throw new Error(prefix + issue);
+    }
     const motionIssue = colabOneDramaMotionIssue(s, plan);
     if (motionIssue) throw new Error(prefix + motionIssue);
-    const direction = s.desc.trim() || colabOneDramaFramePrompt(s);
+    const direction = s.kind === "card"
+      ? colabOneDramaSubtitleText(s.desc)
+      : s.desc.trim() || colabOneDramaFramePrompt(s);
+    if (!direction && s.kind === "card")
+      throw new Error(prefix + "的时间字幕请填写文字。");
     if (!direction)
       throw new Error(prefix + "请写画面描述，或加一张首帧、尾帧。");
-    if (s.kind === "card" && [...s.desc].length > 80)
+    if (s.kind === "card" && [...direction].length > 80)
       throw new Error(prefix + "的时间字幕请控制在 80 字内。");
     const refs = colabOneDramaRefs(s, roles);
     const views = refs.map(({ name, photo }) =>
@@ -881,6 +1078,11 @@ export function colabOneDramaPayload(
     );
     if (assigned.some((r) => !r))
       throw new Error(prefix + "需要重新选择出场角色。");
+    for (const line of s.lines) {
+      const delivery = colabOneDramaLineDelivery(line.delivery);
+      if (delivery !== "narration" && !roles.some((r) => r.id === line.who))
+        throw new Error(prefix + "请重新选择台词的角色。");
+    }
     if (colabOneDramaMinimumRefs(s, roles) > 9)
       throw new Error(
         prefix + "出场角色过多或指定图片超出 9 张，请减少选图或拆镜。",
@@ -888,15 +1090,20 @@ export function colabOneDramaPayload(
     const technical = directions[i];
     const lineCue = colabOneDramaLineCue(s, technical ?? null);
     const alias = (name: string) =>
-      technical
+      numbered[i]
         ? "performer " + (roles.findIndex((r) => r.name === name) + 1)
         : name;
-    const { visual_prompt } = colabOneDramaVisual(
+    let { visual_prompt } = colabOneDramaVisual(
       s,
       plan,
       localized,
       technical,
     );
+    if (!technical && numbered[i]) {
+      const names = [...new Set(refs.map((ref) => ref.name))];
+      const mapping = names.map((name) => name + " = " + alias(name));
+      visual_prompt = mapping.join(", ") + ". " + visual_prompt;
+    }
     if (visual_prompt.length > 4000)
       throw new Error(prefix + "画面说明太长，请拆镜。");
     return {
@@ -907,17 +1114,18 @@ export function colabOneDramaPayload(
       seed: s.seed,
       duration_seconds: s.seconds,
       ...(lineCue && { line_cue: lineCue }),
-      visual_prompt,
+      visual_prompt: s.kind === "card" ? direction : visual_prompt,
       framing: technical ? "" : s.frame,
       camera_motion: technical ? "" : s.camera,
       continuity: technical ? "" : s.continuity,
       sfx_prompt: technical?.ambience ?? s.sound,
       start_keyframe:
         s.kind === "card"
-          ? card(s.desc)
+          ? card(direction)
           : s.firstFrame
             ? photo(s.firstFrame)
             : "",
+      ...(s.continueFrom && { continue_previous: true }),
       end_keyframe: s.lastFrame ? photo(s.lastFrame) : undefined,
       scene_image: s.image ? photo(s.image) : undefined,
       ...(s.motion?.enabled && { motion_video: photo(s.motion.key) }),
@@ -930,7 +1138,11 @@ export function colabOneDramaPayload(
           ? []
           : [
               {
-                speaker_name: alias(roles.find((r) => r.id === l.who)!.name),
+                speaker_name:
+                  l.delivery === "narration"
+                    ? "Narrator"
+                    : alias(roles.find((r) => r.id === l.who)!.name),
+                ...(!colabOneDramaIsDialogue(l) && { delivery: l.delivery }),
                 text_primary: l.text,
                 emotion_prompt: technical?.voices[j] ?? l.mood,
                 language: /[ぁ-ヿ]/.test(l.text)
@@ -947,6 +1159,7 @@ export function colabOneDramaPayload(
     project_id: plan.sourceProjectId ?? plan.id,
     title: plan.title.trim() || "短剧",
     quality,
+    ...(score && { score }),
     style: localized ? "" : plan.style,
     aspect_ratio: plan.format,
     shots,

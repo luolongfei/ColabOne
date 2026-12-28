@@ -1,5 +1,9 @@
 import { colabOneDramaMotionIssue } from "./colabOneDramaMotion";
 import {
+  colabOneDramaIsDialogue,
+  colabOneDramaSpeaker,
+} from "./colabOneDramaSpeech";
+import {
   colabOneDramaCast,
   colabOneDramaVisual,
   colabOneDramaChosenViews,
@@ -129,10 +133,17 @@ function recordShot(
   const speech = colabOneDramaSpeechSeconds(spoken);
   const participants = colabOneDramaCast(shot);
   const cast = shot.excludeCast || isCard ? [] : participants;
-  const speakers = [...new Set(spoken.map((line) => line.who))];
+  const speakers = spoken
+    .filter((l) => l.delivery !== "narration")
+    .map((l) => l.who);
+  const voices = spoken.filter(
+    (l) => shot.excludeCast || !colabOneDramaIsDialogue(l),
+  );
+  const speaker = (l: ColabOneDramaShot["lines"][number]) =>
+    colabOneDramaSpeaker(l, plan.roles);
   const dialogue = spoken.map(
     (line) =>
-      name(line.who) +
+      speaker(line) +
       (line.mood ? "（" + line.mood + "）" : "") +
       "　" +
       line.text,
@@ -171,11 +182,12 @@ function recordShot(
   if (motionIssue) issues.push(motionIssue);
   if (!description) issues.push(isCard ? "缺少字幕" : "缺少画面描述");
   if (action.length > 4000) issues.push("画面说明太长，请拆镜");
-  if (participants.some((id) => !role(id))) issues.push("请重新选择角色");
+  if ([...participants, ...speakers].some((id) => !role(id)))
+    issues.push("请重新选择角色");
   if (shot.lines.length !== spoken.length) issues.push("有空白台词");
   if (speech > shot.seconds)
     issues.push(
-      "对白预计 " +
+      (voices.length ? "台词预计 " : "对白预计 ") +
         speech +
         " 秒，" +
         (speech > 15 ? "建议拆镜" : "建议延长镜头"),
@@ -195,8 +207,8 @@ function recordShot(
     start,
     description,
     cast: nameList(cast),
-    participants: shot.excludeCast ? speakers : cast,
-    voiceover: shot.excludeCast ? nameList(speakers) : "",
+    participants: [...new Set([...cast, ...speakers])],
+    voiceover: [...new Set(voices.map(speaker))].join("、"),
     dialogue,
     speech,
     camera,
@@ -322,8 +334,8 @@ export function colabOneDramaProductionCsv(plan: ColabOneDramaPlan) {
     "摄影说明",
     ...fields.map((k) => colabOneDramaSetupFields[k]),
     "接戏说明",
-    "对白与语气",
-    "对白估时（秒）",
+    "台词与语气",
+    "台词估时（秒）",
     "环境声",
     "参考图张数",
     "场景参考",

@@ -107,7 +107,27 @@ All `/api/v1/comfyui/*` routes live on the private control service (`127.0.0.1:7
 
 The desktop keeps the editable shot list, photos and rehearsal clips in its own local project library. Saving a video in Colab does not register a new project. Use **Open Project** for a portable `*.colabone.json` file. A local producer can also place a completed file in the desktop configuration directory's `drama-inbox` folder. On Windows the default is `%LOCALAPPDATA%\ColabOne\drama-inbox`. Use an atomic rename after writing. The desktop checks each file when the host opens the studio, verifies its photos and rehearsal clips, and saves the project and import receipt together. It preserves existing project IDs and edits. Deleting a project does not trigger another automatic import of the same file. Exported video links resolve only when the associated videos are present in the local output library.
 
-For `workflow_id=short-drama-h3`, send the episode as JSON text in `overrides["pipeline.episode_json"]`. Preserve the project ID, shot plan, takes, seeds and ordered reference bytes across passes. A final with `reuse_draft_audio=true` requires the matching per-shot drafts in the current Colab runtime cache. The service reports missing takes before starting the render.
+For `workflow_id=short-drama-h3`, send the episode as JSON text in `overrides["pipeline.episode_json"]`. Start with `quality="draft"` and review the 480P cut. Preserve the project ID, shot plan, takes, seeds and ordered reference bytes across passes. Sampling a new final take requires its matching draft in the current Colab runtime cache. Set `reuse_draft_audio=true` to keep the approved soundtrack. This also requires the matching per-shot drafts. The service reports missing takes before starting the render.
+
+### Speech in a shot
+
+With `comfyui_short_drama_narration`, set `delivery` on each item in `dialogues`. Keep the spoken text and its punctuation in `text_primary`. Use `emotion_prompt` to direct the performance. H3 samples the picture and speech together. An initial draft requires no voice enrollment, voice file or separate speech service.
+
+| Delivery | Speaker | On-screen behavior |
+| --- | --- | --- |
+| `dialogue` (default) | Character name or alias | The speaker articulates the line unless the shot is off screen. |
+| `narration` | Omit or use `Narrator` | The unseen narrator stays outside the cast. |
+| `inner` | Character name or alias | The character thinks the line without moving their lips. |
+
+Use the same alias as the character references for visible speakers. Lines play in array order, including lines over an empty setting. Allow time for every line, including the reaction. Review the actual audio for speech timing, words and speaker assignment. Forced alignment places captions against the supplied text and cannot validate a performance.
+
+Caption display and export retain only internal commas as punctuation. The script and H3 input keep the original punctuation. Vertical captions use larger bold text, with wrapping adjusted to fit the video width.
+
+### Continuing a shot
+
+Runtimes advertising `comfyui_short_drama_continuation` accept `continue_previous: true` on a shot or reaction that continues the preceding camera setup. Both shots must show the same cast with picture references in the same scene. Omit `start_keyframe` and use at most eight other pictures. Use a separate opening frame for a change of angle, a cutaway or a scene change.
+
+The runtime takes the last frame of the preceding clean, edited clip and uses it as picture 1 and the frame-zero guide. The frame stays on the Colab runtime. Retaking an upstream shot invalidates its dependent clips until the next independent shot. This works with drafts, native finals and Colab super-resolution. Paid regeneration rejects automatic continuation.
 
 ### Optional motion reference
 
@@ -154,7 +174,9 @@ Both 1080P paths require the runtime capability `comfyui_short_drama_1080p` and 
 
 #### Automatic score and dialogue mix
 
-When the runtime advertises `comfyui_short_drama_score`, the studio includes a `score` object in the episode for whole-film drafts and finals. The director chooses cues from the story, performance and dialogue. Older projects can use the studio's local cue planner. Auditions, individual takes and legacy requests without a score keep the original track.
+When the runtime advertises `comfyui_short_drama_score`, the studio and `colabOneDramaPayload` include a `score` object for whole-film drafts and finals. The default is `auto`. The director chooses cues from the story, performance and dialogue. Older projects can use the studio's local cue planner. Use passes `audition` and `trial` for dry screen tests. Subtitle-only changes retain the selected take's mix.
+
+When submitting raw JSON, always set `score.mode` explicitly. Legacy requests that omit `score` keep the original track without loading the music model. Multi-shot requests without a score produce a warning and their outputs report `score_mode` as `off`.
 
 ```json
 {

@@ -1476,6 +1476,15 @@ class ColabOneShortDramaLine(BaseModel):
     text_primary: str = Field(min_length=1, max_length=1200)
     language: Literal["zh", "ja", "en"] = "zh"
     emotion_prompt: str = Field(default="", max_length=240)
+    delivery: Literal["dialogue", "narration", "inner"] = "dialogue"
+
+    @model_validator(mode="before")
+    @classmethod
+    def narrator_voice(cls, data: Any) -> Any:
+        # Narration has one external voice and never borrows a cast identity.
+        if isinstance(data, dict) and data.get("delivery") == "narration":
+            return {**data, "speaker_name": "Narrator"}
+        return data
 
 
 class ColabOneShortDramaShot(BaseModel):
@@ -1492,6 +1501,7 @@ class ColabOneShortDramaShot(BaseModel):
     continuity: str = Field(default="", max_length=600)
     sfx_prompt: str = Field(default="", max_length=600)
     start_keyframe: str = Field(default="", max_length=128)
+    continue_previous: StrictBool = False
     end_keyframe: str = Field(default="", max_length=128)
     scene_image: str = Field(default="", max_length=128)
     offscreen: bool = False
@@ -1508,8 +1518,13 @@ class ColabOneShortDramaShot(BaseModel):
         return frames + (5 - frames) % 17
 
     def media(self) -> list[str]:
-        # Keep this order consistent with the graph inputs and cache key.
+        # Uploaded pictures only. The runner prepends the local continuity
+        # frame at sampling time, never taking its path or ID from a client.
         return [v for v in (self.start_keyframe, self.end_keyframe, self.scene_image, *self.cast_images) if v]
+
+    @property
+    def has_first_frame(self) -> bool:
+        return bool(self.start_keyframe) or self.continue_previous
 
     @model_validator(mode="after")
     def check_references(self) -> ColabOneShortDramaShot:
@@ -1521,6 +1536,13 @@ class ColabOneShortDramaShot(BaseModel):
             ):
                 raise ValueError("运动参考与本镜帧数不符，请重新同步")
         count = len(self.media())
+        if self.continue_previous:
+            if self.start_keyframe:
+                raise ValueError("接续上镜时不能同时指定首帧")
+            if self.kind not in ("shot", "reaction") or self.offscreen or not self.cast_images:
+                raise ValueError("仅有出镜人物参考图的实拍镜头能接续上镜")
+            if count >= 9:
+                raise ValueError("接续上镜需要预留一张首帧位置，其他参考图最多 8 张")
         if count > 9 or any(not ref.strip() for ref in self.cast_images):
             raise ValueError("每个镜头最多使用 9 张有效参考图")
         if self.offscreen and self.cast_images:
@@ -1662,6 +1684,27 @@ class ColabOneShortDramaSpec(BaseModel):
     style: str = Field(default="", max_length=400)
     shots: list[ColabOneShortDramaShot] = Field(min_length=1, max_length=64)
 
+    @model_validator(mode="before")
+    @classmethod
+    def portrait_subtitle_defaults(cls, data: Any) -> Any:
+        # Match the studio preset for API requests that omit some or all style fields.
+        # Do not enable subtitles on legacy requests or overwrite saved custom styling.
+        if not isinstance(data, dict) or data.get("aspect_ratio", "9:16") != "9:16":
+            return data
+        subtitles = data.get("subtitles")
+        if not isinstance(subtitles, dict):
+            return data
+        style = subtitles.get("style", {})
+        if not isinstance(style, dict) or style.get("preset", "vertical_viral") != "vertical_viral":
+            return data
+        portrait = {
+            "preset": "vertical_viral", "font_size": 84, "outline_color": "#090B10",
+            "outline_width": 4.0, "shadow_depth": 2.0, "bg_opacity": 0.72,
+            "margin_v_pct": 19.0, "max_chars_per_line": 11, "highlight_mode": "keyword",
+            **style,
+        }
+        return {**data, "subtitles": {**subtitles, "style": portrait}}
+
     @model_validator(mode="after")
     def check_shots(self) -> ColabOneShortDramaSpec:
         if self.score:
@@ -1681,6 +1724,20 @@ class ColabOneShortDramaSpec(BaseModel):
             raise ValueError("仅正式版可以沿用初剪原声")
         if len({shot.shot_id for shot in self.shots}) != len(self.shots):
             raise ValueError("短剧镜头编号重复")
+        for i, shot in enumerate(self.shots):
+            if not shot.continue_previous:
+                continue
+            if self.delivery == "h3_1080":
+                raise ValueError("官方再生成不支持自动接续上镜，请选择 Colab 正式版或超分")
+            if i == 0:
+                raise ValueError("第一镜不能接续上镜")
+            before = self.shots[i - 1]
+            if before.kind not in ("shot", "reaction") or not before.cast_images:
+                raise ValueError(f"第 {i + 1} 镜不能接续无人镜头或字幕卡")
+            if before.scene and shot.scene and before.scene != shot.scene:
+                raise ValueError(f"第 {i + 1} 镜不能跨场接续上镜")
+            if set(before.cast_image_names) != set(shot.cast_image_names):
+                raise ValueError(f"第 {i + 1} 镜接续上镜需要相同的出镜人物")
         return self
 
 

@@ -15354,6 +15354,7 @@ async function openShortDramaStudio(
   create = true,
   finishCuts = false,
   score = false,
+  narration = false,
 ) {
   const template = JSON.parse(
     fs.readFileSync(
@@ -15362,12 +15363,13 @@ async function openShortDramaStudio(
     ),
   ).templates.find((t: any) => t.id === "short-drama-h3");
   await mock(page, true);
-  const settings = { t: template, finishCuts, score };
-  await page.evaluate(({ t, finishCuts, score }) => {
+  const settings = { t: template, finishCuts, score, narration };
+  await page.evaluate(({ t, finishCuts, score, narration }) => {
     const w = window as any;
     const state = w.__state;
     state.workflows = [t];
     if (score) state.runtime.capabilities.push("comfyui_short_drama_score");
+    if (narration) state.runtime.capabilities.push("comfyui_short_drama_narration");
     state.runtime.capabilities.push(
       "comfyui_short_drama_h3",
       "comfyui_short_drama_frames",
@@ -15479,6 +15481,15 @@ async function openShortDramaStudio(
   return { studio, card };
 }
 
+async function approveShortDramaDraft(studio: import("@playwright/test").Locator) {
+  const review = studio.getByRole("checkbox", { name: /我已审看这版初剪/ });
+  await expect(review).not.toBeChecked();
+  await expect(
+    studio.getByRole("button", { name: /确认初剪，制作正式版/ }),
+  ).toBeDisabled();
+  await review.check();
+}
+
 async function shootShortDramaSample(
   studio: import("@playwright/test").Locator,
 ) {
@@ -15490,12 +15501,72 @@ async function shootShortDramaSample(
   await click("生成初剪");
   const choice = antSelect(studio, "成品规格");
   await expect(choice).toContainText("768P · H3 原画");
+  await approveShortDramaDraft(studio);
   return {
     click,
     choice,
     submit: studio.getByRole("button", { name: /确认初剪，制作正式版/ }),
   };
 }
+
+test("Short Drama Studio adds narration without roles and keeps unsupported services from speaking it on screen", async ({ page }) => {
+  const { studio } = await openShortDramaStudio(page);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill("夜雨掠过空旷的站台。");
+  await click("按原文分镜");
+  await click("加一句旁白");
+  await studio.getByLabel("输入台词").fill("末班车已经开走。");
+  await expect(antSelect(studio, "台词类型")).toContainText("旁白");
+  await expect(antSelect(studio, "说话人")).toHaveCount(0);
+  await click("预演全片");
+  await expect(studio.getByText(/本剧有旁白或内心独白/).first()).toBeVisible();
+  await expect(studio.getByRole("button", { name: "生成初剪 · 480P" })).toBeDisabled();
+  expect(
+    await page.evaluate(() =>
+      (window as any).__calls.some((c: any) => c.action === "comfyui.run"),
+    ),
+  ).toBe(false);
+});
+
+test("Short Drama Studio switches line delivery without adding an offscreen actor", async ({ page }) => {
+  const { studio } = await openShortDramaStudio(page, true, false, false, true);
+  const click = (name: string) =>
+    studio.getByRole("button", { name, exact: true }).click();
+  await click("添加角色");
+  await studio.getByLabel("角色名", { exact: true }).fill("沈棠");
+  await studio.getByText("保存并加入本剧").click();
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill("雨水划过车窗。\n沈棠：不能让他发现。");
+  await click("按原文分镜");
+  const lines = studio.locator(".co-scriptline");
+  const delivery = antSelect(lines.first(), "台词类型");
+  await expect(delivery).toContainText("对白");
+  const actor = studio.locator(".co-frame-cast").getByRole("button", { name: "沈棠" });
+  await expect(actor).toBeDisabled();
+  await expect(actor).toHaveClass(/is-chosen/);
+  await chooseAntOption(page, delivery, "角色内心独白");
+  await expect(actor).toBeEnabled();
+  await expect(actor).not.toHaveClass(/is-chosen/);
+  await expect(antSelect(lines.first(), "说话人")).toContainText("沈棠");
+  await click("加一句旁白");
+  await expect(studio.getByLabel("输入台词").last()).toBeFocused();
+  await studio.getByLabel("输入台词").last().fill("天亮了。");
+  await expect(antSelect(lines.last(), "说话人")).toHaveCount(0);
+  await expect(antSelect(lines.last(), "台词类型")).toContainText("旁白");
+  await click("生成初剪");
+  await expect(studio.getByRole("checkbox", { name: /我已审看这版初剪/ })).toBeVisible();
+  const submitted = await page.evaluate(() => {
+    const call = (window as any).__calls.find((v: any) => v.action === "comfyui.run");
+    return JSON.parse(call.payload.overrides["pipeline.episode_json"]).shots[0];
+  });
+  expect(submitted.cast_images).toEqual([]);
+  expect(submitted.dialogues).toMatchObject([
+    { delivery: "inner", speaker_name: "沈棠", text_primary: "不能让他发现。" },
+    { delivery: "narration", speaker_name: "Narrator", text_primary: "天亮了。" },
+  ]);
+});
 
 test("Short Drama Studio previews silent motion locally and submits just its ordered sheets", async ({
   page,
@@ -15611,6 +15682,7 @@ test("Short Drama Studio scores cuts by default and compares cached mixes withou
   );
   await click("对比原声版");
   await chooseAntOption(page, choice, "Colab 超分");
+  await approveShortDramaDraft(studio);
   await submit.click();
   await expect(versions).toHaveCount(3);
   await expect(versions.first()).toContainText("仅原声");
@@ -15758,6 +15830,7 @@ test("Short Drama Studio distinguishes 1080P deliveries and gates each paid run 
   await chooseAntOption(page, choice, "H3 原画");
   await expect(heading("初剪 · 480P")).toBeVisible();
   await expect(submit).toContainText("768P");
+  await approveShortDramaDraft(studio);
   await submit.click();
   await expect(heading("正式版 · 768P")).toBeVisible();
   await chooseAntOption(page, choice, "MiniMax 再生成");
@@ -15770,6 +15843,7 @@ test("Short Drama Studio distinguishes 1080P deliveries and gates each paid run 
   await studio.getByLabel("MiniMax API Key").fill("offline-test-value");
   await click("保存到本机");
   await expect(studio.getByText(/已配置 MiniMax 国际站/)).toBeVisible();
+  await approveShortDramaDraft(studio);
   await submit.click();
   const dialog = studio.getByRole("dialog");
   await expect(dialog).toContainText("已送出的云端镜头取消后仍可能计费");
@@ -16857,6 +16931,7 @@ test("Short Drama Studio starts with a project, arranges a pasted story, adds a 
   await studio.getByRole("button", { name: /第 1 镜 重逢/ }).click();
   await studio.getByRole("button", { name: "重拍本镜" }).click();
   await expect(studio.locator(".co-versionbox .co-version")).toHaveCount(2);
+  await approveShortDramaDraft(studio);
   await studio.getByText(/确认初剪，制作正式版/).click();
   await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
   await expect(studio.getByRole("button", { name: "拍摄中" })).toBeDisabled();
@@ -16935,6 +17010,10 @@ test("Short Drama Studio preserves action blocking through the shot log, retake 
   await click("生成初剪");
   await click("动作太慢");
   await click("走位不对");
+  await expect(studio.getByText(/确认初剪，制作正式版/)).toHaveCount(0);
+  await expect(
+    studio.getByRole("checkbox", { name: /我已审看这版初剪/ }),
+  ).toBeDisabled();
   await click("重拍标记的 1 镜");
   await click("对比上一条");
   await expect(studio.getByText("正在看第 1 条")).toBeVisible();
@@ -17076,7 +17155,7 @@ test("Short Drama Studio starts from frames alone and keeps both endpoints throu
   await page.setViewportSize({ width: 1280, height: 850 });
   await studio.getByRole("button", { name: "加一镜", exact: true }).click();
   await studio.getByText(/场景衔接 · 首尾帧/).click();
-  await studio.getByText("用上镜尾帧接拍").click();
+  await studio.getByText("使用上镜指定的尾图").click();
   await expect(first).toHaveAttribute("src", end!);
   await studio.getByRole("button", { name: "生成初剪" }).click();
   await expect(studio.getByText(/确认初剪，制作正式版/)).toBeVisible();
@@ -17103,6 +17182,7 @@ test("Short Drama Studio uses costumes for identity only and keeps the approved 
   await page.evaluate(() =>
     (window as any).__state.runtime.capabilities.push(
       "comfyui_short_drama_audio_guide",
+      "comfyui_short_drama_views",
     ),
   );
   const root = testInfo.outputPath("library");
@@ -17135,6 +17215,7 @@ test("Short Drama Studio uses costumes for identity only and keeps the approved 
   await expect(
     studio.getByRole("checkbox", { name: /沿用初剪原声/ }),
   ).toBeChecked();
+  await approveShortDramaDraft(studio);
   await studio.getByText(/确认初剪，制作正式版/).click();
   await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
   const calls = await page.evaluate(() =>
@@ -17145,7 +17226,9 @@ test("Short Drama Studio uses costumes for identity only and keeps the approved 
       ),
   );
   for (const shot of calls[0].shots) {
-    expect(shot.cast_images).toHaveLength(3);
+    // The neutral side view is the only still without a posed costume label.
+    expect(shot.cast_images).toHaveLength(1);
+    expect(shot.cast_image_names).toHaveLength(1);
     expect(shot.start_keyframe).toBeFalsy();
     expect(shot.end_keyframe).toBeUndefined();
     expect(shot.scene_image).toBeUndefined();
@@ -17253,7 +17336,9 @@ test("Short Drama Studio previews a new costume for an existing actor and can un
           .payload.overrides["pipeline.episode_json"],
       ).shots[0],
   );
-  expect(shot.cast_image_names).toEqual(["小米", "小米", "小米"]);
+  // The gallery keeps all three. A spoken shot uses the portrait and
+  // profile without teaching the model to turn its back to camera.
+  expect(shot.cast_image_names).toEqual(["小米", "小米"]);
   expect(shot.visual_prompt).toContain("穿蓝衣");
   expect(shot.visual_prompt).not.toContain("穿白衣");
   expect(shot.start_keyframe).toBeFalsy();
@@ -17325,7 +17410,8 @@ test("Short Drama Studio links the casting gallery, scene script, H3 instruction
     .click();
   await click("安宁 头部环绕 / 左侧90度");
   await click("优先这张，自动补齐");
-  await expect(studio.locator(".co-refs img[alt='安宁']")).toHaveCount(4);
+  // Auto-fill only the two face views, preserving the manually preferred side.
+  await expect(studio.locator(".co-refs img[alt='安宁']")).toHaveCount(2);
   await click("指定安宁 头部环绕 / 左侧90度");
   await expect(studio.locator(".co-refs img[alt='安宁']")).toHaveCount(1);
   await click("指定安宁 头部环绕 / 正面");
@@ -17374,11 +17460,13 @@ test("Short Drama Studio links the casting gallery, scene script, H3 instruction
     expect(csv).toContain(text);
   await click("编辑分镜");
   await click("生成初剪");
-  await expect(studio.getByText(/确认初剪，制作正式版/)).toBeVisible();
+  await expect(studio.getByRole("region", { name: "初剪验收" })).toBeVisible();
+  await expect(studio.getByText(/确认初剪，制作正式版/)).toHaveCount(0);
   await studio
     .locator(".co-take-review")
     .getByText("选用", { exact: true })
     .click();
+  await approveShortDramaDraft(studio);
   await studio.getByText(/确认初剪，制作正式版/).click();
   await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
   const submitted = await page.evaluate(() =>
@@ -17396,6 +17484,9 @@ test("Short Drama Studio links the casting gallery, scene script, H3 instruction
       submitted[0].cast_image_names.indexOf(speaker)
     ],
   ).toBe("left profile portrait");
+  expect(submitted[0].cast_image_views).toHaveLength(4);
+  for (const view of submitted[0].cast_image_views)
+    expect(view).toMatch(/^(frontal|left profile) portrait$/);
   expect(submitted[0].dialogues[0].text_primary).toBe("你来了。");
   expect(submitted[0].visual_prompt).toContain("performer 1");
   expect(submitted[0].start_keyframe).toBeFalsy();

@@ -16,6 +16,9 @@ import (
 	"unicode/utf8"
 )
 
+//go:embed contacts.py
+var contacts string
+
 //go:embed studio.py
 var studio string
 
@@ -29,37 +32,49 @@ var timeline string
 var choreography string
 
 func (p ColabOnePrevisPlan) renderer() string {
+	base := contacts + "\n" + studio + "\n"
 	if p.Script != "" {
-		return studio + "\n" + timeline + "\n" + choreography
+		return base + timeline + "\n" + choreography
 	}
-	return studio + "\n" + scene
+	return base + scene
 }
 
 // The only data that crosses into Blender. Actor numbers are one-based in cast order.
 type ColabOnePrevisPlan struct {
-	Script   string `json:"script,omitempty"`
-	Seconds  int    `json:"seconds"`
-	Portrait bool   `json:"portrait"`
-	Count    int    `json:"count"`
-	Lead     int    `json:"lead"`
-	Partner  int    `json:"partner"`
-	Action   string `json:"action"`
-	Side     string `json:"side"`
-	Camera   string `json:"camera"`
-	Framing  string `json:"framing"`
-	Setting  string `json:"setting"`
-	Prop     string `json:"prop"`
-	Gap      int    `json:"gap"`
-	Travel   int    `json:"travel"`
-	Move     int    `json:"move"`
-	Start    int    `json:"start"`
-	End      int    `json:"end"`
+	ActorSlots []int  `json:"actorSlots,omitempty"`
+	Script     string `json:"script,omitempty"`
+	Seconds    int    `json:"seconds"`
+	Portrait   bool   `json:"portrait"`
+	Count      int    `json:"count"`
+	Lead       int    `json:"lead"`
+	Partner    int    `json:"partner"`
+	Action     string `json:"action"`
+	Side       string `json:"side"`
+	Camera     string `json:"camera"`
+	Framing    string `json:"framing"`
+	Setting    string `json:"setting"`
+	Prop       string `json:"prop"`
+	Gap        int    `json:"gap"`
+	Travel     int    `json:"travel"`
+	Move       int    `json:"move"`
+	Start      int    `json:"start"`
+	End        int    `json:"end"`
 }
 
 func (p ColabOnePrevisPlan) Valid() bool {
 	if p.Count < 0 || p.Count > 4 || p.Seconds < 2 || p.Seconds > 14 ||
 		p.Start < 10 || p.Start > 86 || p.End > 90 || p.End < p.Start+4 {
 		return false
+	}
+	if p.ActorSlots != nil {
+		if len(p.ActorSlots) != p.Count {
+			return false
+		}
+		for i, slot := range p.ActorSlots {
+			if slot < 1 || slot > 256 || slices.Contains(p.ActorSlots[:i], slot) {
+				return false
+			}
+		}
 	}
 	if p.Script != "" {
 		return len(p.Script) <= 16000 && utf8.ValidString(p.Script) &&

@@ -9,11 +9,16 @@ import (
 	"testing"
 )
 
-func checkColabOneDramaScorePrompt(t *testing.T, system string) {
+func checkColabOneDramaPostProductionPrompt(t *testing.T, system string) {
 	t.Helper()
 	for _, cue := range []string{`"music"`, `"intensity"`, `"brief"`, "沉郁", "silence", "同一乐段跨镜", "自动压低音乐", "不写入 direction"} {
 		if !strings.Contains(system, cue) {
 			t.Errorf("missing score instruction %q", cue)
+		}
+	}
+	for _, cue := range []string{"narration", "inner", "角色的内心独白", "不要求口型", "所有人声由 H3 随画面生成", "不让镜内演员跟读", "上屏字幕硬性约束", "时间字幕卡", "句中保留必要的逗号", "行首行尾不留标点", "不得出现句号", "保留剧本原文和 lines 中台词的原始标点", "不让视频模型在画面中生成字幕"} {
+		if !strings.Contains(system, cue) {
+			t.Errorf("missing subtitle instruction %q", cue)
 		}
 	}
 	if strings.Contains(system, "不要添加配乐") || strings.Contains(system, "不要配乐") {
@@ -47,11 +52,12 @@ func TestColabOneShortDramaDirector(t *testing.T) {
 			!strings.Contains(req.Messages[0].Content, "不含 source_id") || !strings.Contains(req.Messages[0].Content, "criteria") ||
 			!strings.Contains(req.Messages[0].Content, "受力前的抓握") || !strings.Contains(req.Messages[0].Content, "遮挡物相对高度") ||
 			!strings.Contains(req.Messages[0].Content, "核心可见结果") ||
+			!strings.Contains(req.Messages[0].Content, "continue_previous") || !strings.Contains(req.Messages[0].Content, "不要重演已完成的动作") ||
 			req.Messages[1].Content != input {
 			t.Errorf("unexpected director request: %+v", req)
 		}
 		if len(req.Messages) > 0 {
-			checkColabOneDramaScorePrompt(t, req.Messages[0].Content)
+			checkColabOneDramaPostProductionPrompt(t, req.Messages[0].Content)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
@@ -98,7 +104,7 @@ func TestColabOneShortDramaSingleDirection(t *testing.T) {
 				t.Errorf("expected text-only single shot: %+v", req)
 				return
 			}
-			checkColabOneDramaScorePrompt(t, req.Messages[0].Content)
+			checkColabOneDramaPostProductionPrompt(t, req.Messages[0].Content)
 			for _, want := range []string{"禁止改写剧情", "350 至 500", "定妆只约束人物", "起幅", "对白原文或翻译", "offscreen",
 				"setup.pace", "0.6 秒内", "action_hint", "previous_props", "setup.propContinuity", "setup.retakeIssues",
 				"接触顺序", "画外施动者留在画外", "定妆照里无关物品不入戏"} {
@@ -174,7 +180,7 @@ func TestColabOneShortDramaFrameInference(t *testing.T) {
 				!strings.Contains(system, "setup.pace") || !strings.Contains(system, "setup.propContinuity") || !strings.Contains(system, "施动者、受动者") {
 				t.Error("missing timing, keyframe or direction instructions for frame inference")
 			}
-			checkColabOneDramaScorePrompt(t, system)
+			checkColabOneDramaPostProductionPrompt(t, system)
 			var parts []struct {
 				Type, Text string
 				Image      map[string]string `json:"image_url"`
@@ -223,7 +229,7 @@ func TestColabOneShortDramaDialogueMusic(t *testing.T) {
 			t.Errorf("unexpected request: %v", err)
 			return
 		}
-		checkColabOneDramaScorePrompt(t, req.Messages[0].Content)
+		checkColabOneDramaPostProductionPrompt(t, req.Messages[0].Content)
 		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
 			"message": map[string]string{"content": `{"lines":[{"who":"a","text":"回来了。","mood":"克制"}],"music":{"mood":"tender","intensity":2}}`},
 		}}})

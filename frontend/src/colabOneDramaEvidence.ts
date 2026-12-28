@@ -150,6 +150,7 @@ async function extract(
   action: boolean,
   signal: AbortSignal,
   range?: ColabOneDramaBeatRange,
+  previousEnd?: number,
 ) {
   if (signal.aborted) throw cancelled();
   const deadline = performance.now() + 30_000;
@@ -165,33 +166,63 @@ async function extract(
   if (!width || !height) throw new Error("视频没有可供审片的画面。");
   const scale = Math.min(1, 576 / Math.max(width, height));
   const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(width * scale));
-  canvas.height = Math.max(1, Math.round(height * scale));
+  const w = Math.max(1, Math.round(width * scale));
+  const h = Math.max(1, Math.round(height * scale));
+  canvas.width = w;
+  canvas.height = h;
+  // Keep the report index and timestamps local to this shot. A paired
+  // opening uses one image slot, even when all nine action samples are needed.
+  const previousSide: "left" | "top" | undefined =
+    previousEnd === undefined ? undefined : w <= h ? "left" : "top";
   const times = (
     range && seconds >= 0.95
       ? colabOneDramaBeatTimes(seconds, range)
       : colabOneDramaSampleTimes(seconds, action)
   ).map((t) => Number(t.toFixed(3)));
+  if (previousSide && times.length >= 5) {
+    // A brief reset to the costume pose can be gone by the first quarter.
+    // Keep the midpoint, contact, release and final pose samples intact.
+    if (!action && !range && times[1] > 0.25) times.splice(1, 0, 0.25);
+    times[1] = Math.min(times[1], 0.25);
+    times[2] = Math.min(times[2], 0.8);
+  }
   const images: string[] = [];
   let remaining = maxDataLength;
   try {
     const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) throw new Error("无法创建审片画布。");
-    ctx.imageSmoothingQuality = "high";
-    const read = async (t: number, budget: number) => {
-      const target = start + t;
+    const draw = async (target: number, x = 0, y = 0) => {
       if (Math.abs(video.currentTime - target) > 0.0001 || video.seeking)
         await colabOneDramaDecoded(video, signal, deadline, "seeked", () => {
           video.currentTime = target;
         });
       if (signal.aborted) throw cancelled();
-      if (Math.abs(video.currentTime - target) > 0.1)
+      if (Math.abs(video.currentTime - target) > (previousSide ? 0.01 : 0.1))
         throw new Error("视频预览无法精确定位，请改用本地视频副本。");
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(video, x, y, w, h);
+    };
+    const read = async (t: number, budget: number) => {
+      await draw(start + t);
       return jpeg(canvas, budget);
     };
     for (const [i, t] of times.entries()) {
       const budget = Math.floor(remaining / (times.length - i));
+      if (i === 0 && previousEnd !== undefined) {
+        const x = previousSide === "left" ? w : 0;
+        const y = previousSide === "top" ? h : 0;
+        canvas.width = w + x;
+        canvas.height = h + y;
+        // Sample the centre of the last frame on the 24 fps edit grid.
+        await draw(previousEnd - 0.5 / 24);
+        await draw(start + t, x, y);
+        const uri = jpeg(canvas, budget);
+        images.push(uri);
+        remaining -= uri.length;
+        canvas.width = w;
+        canvas.height = h;
+        continue;
+      }
       let uri = await read(t, budget);
       // A seek near EOF can advance currentTime before the decoder replaces
       // the previous picture. Try one adjacent 24 fps frame, still within
@@ -214,7 +245,7 @@ async function extract(
       images.push(uri);
       remaining -= uri.length;
     }
-    return { images, times };
+    return { images, times, previousSide };
   } catch (error) {
     if (error instanceof DOMException && error.name === "SecurityError")
       throw new Error("浏览器禁止读取跨域画面，请用本地视频副本审片。");
@@ -231,13 +262,22 @@ export async function colabOneDramaEvidence(
   action: boolean,
   signal: AbortSignal,
   range?: ColabOneDramaBeatRange,
-): Promise<{ images: string[]; times: number[] }> {
+  previousEnd?: number,
+): Promise<{
+  images: string[];
+  times: number[];
+  previousSide?: "left" | "top";
+}> {
   if (signal.aborted) throw cancelled();
   if (
     !Number.isFinite(start) ||
     start < 0 ||
     !Number.isFinite(duration) ||
-    duration <= 0
+    duration <= 0 ||
+    (previousEnd !== undefined &&
+      (!Number.isFinite(previousEnd) ||
+        previousEnd < 1 / 24 ||
+        previousEnd > start))
   )
     throw new Error("请检查镜头的开始时间和时长。");
   const src = localSource(url);
@@ -245,7 +285,16 @@ export async function colabOneDramaEvidence(
   // A seek mutates the decoder. Serialize overlapping requests even if the
   // caller queues several shots before the previous one finishes.
   const job = session.tail.then(() =>
-    extract(session.video, src, start, duration, action, signal, range),
+    extract(
+      session.video,
+      src,
+      start,
+      duration,
+      action,
+      signal,
+      range,
+      previousEnd,
+    ),
   );
   const tail = job.then(
     () => {},

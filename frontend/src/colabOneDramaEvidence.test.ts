@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { colabOneDramaEvidence } from "./colabOneDramaEvidence";
+import {
+  colabOneRunDramaDirector,
+  type ColabOneDirectorRun,
+} from "./colabOneDramaDirectorRun";
+import { colabOneDramaProject, colabOneDramaShot } from "./colabOneShortDrama";
 
 let controller: AbortController;
 beforeEach(() => {
@@ -13,6 +18,112 @@ afterEach(() => {
 });
 const capture = (start = 0, seconds = 4, action = true, url = "/clip.mp4") =>
   colabOneDramaEvidence(url, start, seconds, action, controller.signal);
+
+it("reviews the incoming edit and only refreshes affected joins after one approved retake", async () => {
+  const env = fixture();
+  const project = colabOneDramaProject();
+  const interior = () => ({
+    ...colabOneDramaShot(),
+    scene: "车内",
+    desc: "两人坐在后排",
+  });
+  project.shots = [
+    { ...interior(), scene: "车外" },
+    { ...interior(), continuity: "门已关好", firstFrame: "private-key" },
+    { ...colabOneDramaShot("cutaway"), scene: "钟楼" },
+    interior(),
+    { ...interior(), locked: true },
+    colabOneDramaShot("card"),
+    interior(),
+  ];
+  const seen: Array<[number, number | undefined]> = [];
+  const release = vi.fn();
+  const render: ColabOneDirectorRun["render"] = vi.fn(async (change) => {
+    expect(change?.indices).toEqual([3]);
+    Object.assign(project, change?.plan);
+    return "replacement";
+  });
+  const host: ColabOneDirectorRun = {
+    project,
+    signal: controller.signal,
+    render,
+    status: vi.fn(),
+    cast: vi.fn(),
+    commit: vi.fn(),
+    existing: async () => ({ task: "old" }),
+    media: async (task) => ({ url: "/" + task + ".mp4", release }),
+    request: async (mode, raw, images) => {
+      if (mode === "direction") {
+        expect(raw).toMatchObject({
+          review_time: 0.03,
+          review_fix: "起幅时保持坐姿",
+        });
+        return {
+          direction: { action: "Stay seated.", ambience: "Rain.", voices: [] },
+        };
+      }
+      expect(mode).toBe("review");
+      const data = raw as {
+        shot: { number: number };
+        previousShot?: { number: number };
+        times: number[];
+      };
+      expect(images).toHaveLength(data.times.length);
+      expect(JSON.stringify(data)).not.toMatch(/private-key|data:image|\.mp4/);
+      const number = data.shot.number;
+      seen.push([number, data.previousShot?.number]);
+      if (number === 4)
+        expect(data.previousShot).toMatchObject({
+          side: "top",
+          continuity: "门已关好",
+        });
+      if (
+        (number === 4 && seen.length <= 6) ||
+        (number === 5 && seen.length > 6)
+      )
+        return {
+          verdict: "retake",
+          reason: "前镜已坐好，本镜再次上车",
+          frame: 1,
+          issues: ["走位不对"],
+          fix: "起幅时保持坐姿",
+        };
+      return {
+        verdict: "pass",
+        reason: "站位正确",
+        frame: 1,
+        issues: [],
+        fix: "",
+      };
+    },
+  };
+  await colabOneRunDramaDirector(host, "", "draft", true);
+  expect(seen).toEqual([
+    [1, undefined],
+    [2, undefined],
+    [3, undefined],
+    [4, 2],
+    [5, 4],
+    [7, undefined],
+    [4, 2],
+    [5, 4],
+  ]);
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(project.shots.map((s) => s.take)).toEqual([1, 1, 1, 2, 1, 1, 1]);
+  expect(project.director?.reports.map((r) => [r.index, r.verdict])).toEqual([
+    [0, "pass"],
+    [1, "pass"],
+    [2, "pass"],
+    [3, "pass"],
+    [4, "retake"],
+    [6, "pass"],
+  ]);
+  expect(env.loads).toEqual([
+    "https://studio.test/old.mp4",
+    "https://studio.test/replacement.mp4",
+  ]);
+  expect(release).toHaveBeenCalledTimes(2);
+});
 
 // Simulate asynchronous media events locally, with the playhead encoded in
 // each draw call so tests can catch accidental cross-shot seek interference.
@@ -28,6 +139,7 @@ function fixture(
 ) {
   const loads: string[] = [];
   const drawn: number[] = [];
+  const placed: number[][] = [];
   const qualities: number[] = [];
   const videos: Video[] = [];
   const canvases: ReturnType<typeof canvas>[] = [];
@@ -71,8 +183,9 @@ function fixture(
       width: 0,
       height: 0,
       getContext: () => ({
-        drawImage(video: Video) {
+        drawImage(video: Video, ...coords: number[]) {
           drawn.push(video.currentTime);
+          placed.push(coords);
         },
       }),
       toDataURL(type: string, quality: number) {
@@ -113,10 +226,73 @@ function fixture(
       return node;
     },
   });
-  return { videos, canvases, loads, drawn, sizes, qualities };
+  return { videos, canvases, loads, drawn, placed, sizes, qualities };
 }
 
 describe("local shot evidence", () => {
+  it("pairs the last frame of the preceding take with the opening and samples early dialogue resets", async () => {
+    const env = fixture({ width: 1080, height: 1920 });
+    const { times, images, previousSide } = await colabOneDramaEvidence(
+      "/cut.mp4",
+      14,
+      5,
+      false,
+      controller.signal,
+      undefined,
+      11,
+    );
+    expect(previousSide).toBe("left");
+    expect(times.slice(0, 3)).toEqual([0.03, 0.25, 0.8]);
+    expect(times.at(-1)).toBe(4.94);
+    expect(images).toHaveLength(times.length);
+    expect(env.drawn).toEqual([11 - 0.5 / 24, ...times.map((t) => 14 + t)]);
+    expect(env.placed.slice(0, 3)).toEqual([
+      [0, 0, 324, 576],
+      [324, 0, 324, 576],
+      [0, 0, 324, 576],
+    ]);
+    expect(env.sizes.slice(0, 2)).toEqual([
+      [648, 576],
+      [324, 576],
+    ]);
+  });
+  it("keeps all nine action checkpoints and the existing upload budget in landscape", async () => {
+    const env = fixture({ large: true });
+    const { images, times, previousSide } = await colabOneDramaEvidence(
+      "/cut.mp4",
+      4,
+      10,
+      true,
+      controller.signal,
+      [50, 70],
+      4,
+    );
+    expect(previousSide).toBe("top");
+    expect(env.placed.slice(0, 2)).toEqual([
+      [0, 0, 576, 324],
+      [0, 324, 576, 324],
+    ]);
+    expect(times).toEqual([0.03, 0.25, 0.8, 4.54, 5.36, 6.46, 7.6, 8.65, 9.94]);
+    expect(images).toHaveLength(9);
+    expect(images.join("").length).toBeLessThanOrEqual(1_600_000);
+  });
+  it("rejects an invalid comparison boundary before touching the decoder", async () => {
+    const env = fixture();
+    for (const end of [0, NaN, -1, 5.01]) {
+      await expect(
+        colabOneDramaEvidence(
+          "/cut.mp4",
+          5,
+          4,
+          false,
+          controller.signal,
+          undefined,
+          end,
+        ),
+      ).rejects.toThrow(/开始时间/);
+    }
+    expect(env.videos).toHaveLength(0);
+  });
   it("uses a single decoder for concurrent requests and reports times relative to each cut", async () => {
     const env = fixture();
     const [a, b] = await Promise.all([capture(8, 4), capture(12, 3, false)]);

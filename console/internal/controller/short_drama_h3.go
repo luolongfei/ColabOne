@@ -182,6 +182,9 @@ func colabOneDramaDelivery(raw string) (string, error) {
 			shots, _ := episode["shots"].([]any)
 			for _, rawShot := range shots {
 				shot := asMap(rawShot)
+				if asBool(shot["continue_previous"]) {
+					return "", errors.New("官方再生成不支持自动接续上镜，请选用 Colab 正式版或超分")
+				}
 				if sheets, _ := shot["motion_sheets"].([]any); len(sheets) > 0 || shot["motion_video"] != nil {
 					return "", errors.New("官方再生成不支持独立运动参考，请选用 Colab 正式版或超分")
 				}

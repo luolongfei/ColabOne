@@ -888,6 +888,8 @@ def _build_workflow_task_summary(
             summary += " · 自动配乐" if episode.score.mode == "auto" else " · 仅原声"
             if episode.score.remix_only:
                 summary += " · 仅混音"
+        elif len(episode.shots) > 1:
+            summary += " · 未指定配乐，仅原声"
     elif pipeline_kind == "digital_human":
         audio_source = str(overrides.get("pipeline.audio_source") or "").strip().lower()
         if audio_source == "audio":
@@ -1745,9 +1747,11 @@ class ColabOneRuntime:
                 "comfyui_short_drama_audio_guide",
                 "comfyui_short_drama_views",
                 "comfyui_short_drama_line_cue",
+                "comfyui_short_drama_narration",
                 "comfyui_short_drama_1080p",
                 "comfyui_short_drama_score",
                 "comfyui_short_drama_motion",
+                "comfyui_short_drama_continuation",
                 "comfyui_short_drama_subtitles",
                 "comfyui_anime_gen",
                 "comfyui_anime_gen_task_id",

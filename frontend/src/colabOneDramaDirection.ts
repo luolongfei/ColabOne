@@ -8,6 +8,7 @@ import {
   type ColabOneDramaShot,
 } from "./colabOneShortDrama";
 import { colabOneDramaViewHint } from "./colabOneDramaViews";
+import { colabOneDramaIsDialogue } from "./colabOneDramaSpeech";
 import {
   colabOneDramaAction,
   colabOneDramaActionIssues,
@@ -63,7 +64,7 @@ export function colabOneDramaDirectionInput(
   };
   const action = colabOneDramaAction({ ...shot, setup }, null);
   const references: { purpose: string; alias?: string; view?: string }[] = [];
-  if (shot.firstFrame) references.push({ purpose: "first frame" });
+  if (shot.firstFrame || shot.continueFrom) references.push({ purpose: "first frame" });
   if (shot.lastFrame) references.push({ purpose: "last frame" });
   if (shot.image) references.push({ purpose: "composition" });
   for (const { name, photo } of colabOneDramaRefs(shot, plan.roles)) {
@@ -100,6 +101,7 @@ export function colabOneDramaDirectionInput(
             Object.hasOwn(colabOneDramaSetupFields, key) && value?.trim(),
         ),
       ),
+    ...(shot.continueFrom && { continue_previous: true }),
     previous: previous?.desc,
     previous_scene: previous?.scene,
     previous_continuity: previous?.continuity,
@@ -113,9 +115,13 @@ export function colabOneDramaDirectionInput(
     dialogue: shot.lines.map((line) => {
       const speaker = roles.find((r) => r.id === line.who);
       return {
-        speaker: speaker?.name,
+        ...(!colabOneDramaIsDialogue(line) && { delivery: line.delivery }),
+        speaker: line.delivery === "narration" ? "Narrator" : speaker?.name,
         alias: speaker?.alias,
-        offscreen_profile: shot.excludeCast ? speaker?.personality : undefined,
+        offscreen_profile:
+          shot.excludeCast || line.delivery === "inner"
+            ? speaker?.personality
+            : undefined,
         text: line.text,
         mood: line.mood,
       };

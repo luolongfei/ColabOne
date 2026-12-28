@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -51,7 +52,7 @@ COLABONE_SUBTITLE_FONTS: dict[str, dict[str, Any]] = {
     "smiley_sans": {
         "id": "smiley_sans",
         "label": "得意黑",
-        "family": "Smiley Sans",
+        "family": "Smiley Sans Oblique",
         "filename": "SmileySans-Oblique.ttf",
         "license": "SIL OFL 1.1",
         "url": "https://github.com/atelier-anchor/smiley-sans/releases/download/v2.0.1/smiley-sans-v2.0.1.zip",
@@ -328,11 +329,60 @@ def _escape_ass_text(text: str) -> str:
     )
 
 
-def _sanitize_srt_text(text: str) -> str:
-    cleaned = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    # Prevent blank lines inside an SRT block from splitting records prematurely.
-    lines = [line.strip() for line in cleaned.split("\n") if line.strip()]
+def colabone_drama_subtitle_text(text: str) -> str:
+    """Filter only display text. Keep the original dialogue for speech and alignment."""
+    lines = []
+    for line in text.splitlines():
+        clean = "".join(
+            ch for ch in line
+            if ch in ",，" or ch.isspace()
+            or (unicodedata.category(ch)[0] in "LNM" and ch not in "\ufe0e\ufe0f")
+        )
+        clean = " ".join(clean.split()).strip(" ,，")
+        clean = re.sub(r" *([,，])(?: *[,，])*", r"\1", clean)
+        if clean:
+            lines.append(clean)
     return "\n".join(lines)
+
+
+def _subtitle_words(
+    text: str, words: list[ColabOneDramaSubtitleWord]
+) -> list[ColabOneDramaSubtitleWord]:
+    """Project clean display text back onto the original spoken word timings."""
+    if not words:
+        return []
+    # Aligner and manual timelines may attach a comma to either word, omit it,
+    # or assign a punctuation-only token. Use the cue as the source of truth.
+    spans = [m.start() for m in re.finditer(r"[^\s,，]", text)]
+    spans.append(len(text))
+    letters = re.sub(r"[\s,，]", "", text)
+    cleaned = []
+    cursor = 0
+    for word in words:
+        spoken = re.sub(r"[\s,，]", "", colabone_drama_subtitle_text(word.text))
+        if not spoken:
+            continue
+        if not letters.startswith(spoken, cursor):
+            # A stale word sequence must not override a more recent cue edit.
+            return []
+        end = cursor + len(spoken)
+        part = text[spans[cursor]:spans[end]]
+        if len(part) > 80:
+            return []  # Keep the timeline valid for re-import.
+        cleaned.append(word.model_copy(update={"text": part}))
+        cursor = end
+    return cleaned if cursor == len(letters) else []
+
+
+def colabone_drama_subtitle_cues(cues: list[ColabOneDramaSubtitleCue]) -> list[ColabOneDramaSubtitleCue]:
+    """Prepare display-only copies for captions, highlighting and ASS timeline metadata."""
+    cleaned = []
+    for cue in cues:
+        text = colabone_drama_subtitle_text(cue.text)
+        if text and cue.end_ms > cue.start_ms:
+            words = _subtitle_words(text, cue.words)
+            cleaned.append(cue.model_copy(update={"text": text, "words": words}))
+    return cleaned
 
 
 def colabone_build_drama_srt(cues: list[ColabOneDramaSubtitleCue]) -> str:
@@ -340,7 +390,7 @@ def colabone_build_drama_srt(cues: list[ColabOneDramaSubtitleCue]) -> str:
     blocks: list[str] = []
     idx = 0
     for cue in cues:
-        body = _sanitize_srt_text(cue.text)
+        body = colabone_drama_subtitle_text(cue.text)
         if not body or cue.end_ms <= cue.start_ms:
             continue
         idx += 1
@@ -348,6 +398,50 @@ def colabone_build_drama_srt(cues: list[ColabOneDramaSubtitleCue]) -> str:
             f"{idx}\n{_format_srt_ms(cue.start_ms)} --> {_format_srt_ms(cue.end_ms)}\n{body}"
         )
     return ("\n\n".join(blocks) + "\n") if blocks else ""
+
+
+def _wrap_subtitle_line(line: str, limit: int) -> list[str]:
+    """Match the preview's balance and preference for comma or word breaks."""
+    # Fixed units avoid disagreements near a break (ASCII has 0.55 CJK widths).
+    weights = [11 if ch.isascii() else 20 for ch in line]
+    budget = limit * 20
+    remaining = sum(weights)
+    start = 0
+    rows = []
+    while remaining > budget:
+        count = (remaining + budget - 1) // budget
+        best, cut, left = float("inf"), start + 1, 0
+        for i in range(start, len(line) - 1):
+            left += weights[i]
+            if left > budget:
+                break
+            separator = line[i + 1] in " ,，"
+            right = remaining - left - (weights[i + 1] if separator else 0)
+            natural = separator and min(left, right) >= 60
+            tier = 2 if right > (count - 1) * budget else 0 if natural else 1
+            score = tier * budget + abs(left - remaining / count)
+            if score < best:
+                best, cut = score, i + 1
+        rows.append(line[start:cut])
+        while cut < len(line) and line[cut] in " ,，":
+            cut += 1
+        remaining -= sum(weights[start:cut])
+        start = cut
+    rows.append(line[start:])
+    return rows
+
+
+def _portrait_subtitle_cue(
+    cue: ColabOneDramaSubtitleCue, style: ColabOneDramaSubtitleStyle,
+) -> ColabOneDramaSubtitleCue:
+    # Leave the editable timeline intact so resizing can reflow a previously exported cue.
+    fit = int(950 / (style.font_size + style.letter_spacing))
+    limit = max(4, min(style.max_chars_per_line, fit))
+    rows = [row for line in cue.text.split("\n") for row in _wrap_subtitle_line(line, limit)]
+    text = colabone_drama_subtitle_text("\n".join(rows))
+    if text == cue.text:
+        return cue
+    return cue.model_copy(update={"text": text, "words": _subtitle_words(text, cue.words)})
 
 
 def _render_cue_ass_text(cue: ColabOneDramaSubtitleCue, style: ColabOneDramaSubtitleStyle) -> str:
@@ -419,7 +513,10 @@ def colabone_build_drama_ass(
     w = max(16, int(width))
     h = max(16, int(height))
     scale = min(w, h) / 1080.0
-    font_px = max(14, int(round(style.font_size * scale)))
+    # ASS font sizes use the font's vertical metric span, whereas the preview uses CSS em.
+    # Noto Sans CJK SC has a 1160-unit ascent and 288-unit descent at 1000 units/em.
+    font_ratio = 1.448 if w < h and style.font_id == "noto_sans_cjk" else 1.0
+    font_px = max(14, int(round(style.font_size * font_ratio * scale)))
     spacing = round(style.letter_spacing * scale, 2)
     margin_lr = max(24, int(round(w * (0.06 if w < h else 0.055))))
     margin_v = max(12, int(round(h * (style.margin_v_pct / 100.0))))
@@ -450,6 +547,7 @@ def colabone_build_drama_ass(
     bold_flag = -1 if style.bold else 0
     italic_flag = -1 if style.italic else 0
 
+    cues = colabone_drama_subtitle_cues(cues)
     timeline_meta = {
         "version": 1,
         "engine": COLABONE_SUBTITLE_ENGINE_VERSION,
@@ -478,12 +576,11 @@ def colabone_build_drama_ass(
     ]
 
     for cue in cues:
-        if cue.end_ms <= cue.start_ms or not cue.text.strip():
-            continue
         start_s = _format_ass_ms(cue.start_ms)
         end_s = _format_ass_ms(cue.end_ms)
         speaker = sanitize_colabone_font_family(cue.speaker, fallback="")
-        body = _render_cue_ass_text(cue, style)
+        display = _portrait_subtitle_cue(cue, style) if w < h else cue
+        body = _render_cue_ass_text(display, style)
         lines.append(f"Dialogue: 0,{start_s},{end_s},ColabOneDrama,{speaker},0,0,0,,{body}")
 
     return "\n".join(lines) + "\n"
@@ -497,6 +594,8 @@ def colabone_parse_drama_ass_timeline(ass_text: str) -> dict[str, Any] | None:
             try:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict) and isinstance(parsed.get("cues"), list):
+                    cues = [ColabOneDramaSubtitleCue.model_validate(c) for c in parsed["cues"]]
+                    parsed["cues"] = [c.model_dump(mode="json") for c in colabone_drama_subtitle_cues(cues)]
                     return parsed
             except Exception:
                 return None

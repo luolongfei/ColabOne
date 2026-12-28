@@ -294,6 +294,7 @@ export interface ColabOneOutputShareSummary {
 
 /** The only data that crosses into Blender. Actor numbers are one-based in cast order. */
 export interface ColabOnePrevisPlan {
+  actorSlots?: number[];
   script?: string;
   seconds: number;
   portrait: boolean;

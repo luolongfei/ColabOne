@@ -354,6 +354,9 @@
  & .co-scriptline{padding:2px 0 6px;border-bottom:1px solid var(--co-line)}
  & .co-scriptline>.co-row{gap:6px}
  & .co-scriptline>.co-row>div{gap:6px}
+ & .co-scriptline .co-line-source{min-width:0;flex:1 1 235px;flex-wrap:wrap}
+ & .co-scriptline .co-line-tools{margin-inline-start:auto}
+ & .co-scriptline .co-line-source .co-line-delivery{max-width:none;color:var(--co-action)}
  & .co-scriptline .co-face-small{width:29px;height:29px;flex:none;border-radius:50%}
  & .co-scriptline .ant-select{font-weight:580;color:var(--co-ink);width:auto;max-width:170px}
  & .co-scriptline .ant-select:not(:hover,.ant-select-focused) .ant-select-selector{background:transparent;border-color:transparent}
