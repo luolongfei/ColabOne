@@ -20,19 +20,41 @@ import {
   type ColabOneDramaSheetFilter,
 } from "./colabOneDramaProduction";
 import {
+  colabOneDramaCast,
   colabOneDramaSetupFields,
   type ColabOneDramaPlan,
+  type ColabOneDramaShot,
 } from "./colabOneShortDrama";
 import ColabOneDramaReview from "./ColabOneDramaReview.vue";
 import "./colabOneDramaProduction.css";
+import "./colabOneDramaReview.css";
 const props = withDefaults(
   defineProps<{
     plan: ColabOneDramaPlan;
+    photos?: Record<string, string>;
     hasAi: boolean;
     canExport?: boolean;
   }>(),
   { canExport: true },
 );
+function thumbOf(shot: ColabOneDramaShot): string {
+  const map = props.photos;
+  if (!map || shot.kind === "card") return "";
+  for (const key of [shot.firstFrame, shot.image, shot.lastFrame]) {
+    if (key && map[key]) return map[key];
+  }
+  if (!shot.excludeCast) {
+    for (const id of colabOneDramaCast(shot)) {
+      const role = props.plan.roles.find((r) => r.id === id);
+      const key =
+        (role && shot.priority[role.id]) ||
+        (role && shot.views?.[role.id]?.[0]) ||
+        role?.photos[0];
+      if (key && map[key]) return map[key];
+    }
+  }
+  return "";
+}
 const emit = defineEmits<{
   edit: [index: number];
   review: [index: number];
@@ -217,6 +239,20 @@ function exportSheet() {
         :aria-label="'第 ' + (row.index + 1) + ' 镜'"
       >
         <div class="co-sheet-slate">
+          <div v-if="photos" class="co-sheet-thumb" aria-hidden="true">
+            <img
+              v-if="thumbOf(row.shot)"
+              :src="thumbOf(row.shot)"
+              alt=""
+              loading="lazy"
+              decoding="async"
+            />
+            <span v-else class="co-sheet-thumb-text">{{
+              row.shot.kind === "card"
+                ? row.shot.desc || "字幕"
+                : row.shot.title || "镜 " + (row.index + 1)
+            }}</span>
+          </div>
           <b
             >镜 {{ String(row.index + 1).padStart(2, "0") }}
             <PhLock v-if="row.shot.locked" aria-label="已锁定"

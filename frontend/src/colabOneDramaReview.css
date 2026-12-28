@@ -3,11 +3,11 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
   }
   & .co-take-issues .co-take-label {
     min-width: 8em;
-    padding-right: 3px;
+    padding-right: 4px;
   }
   & .co-take-memo {
     text-align: left;
@@ -15,32 +15,35 @@
   }
   & .co-take-issues .co-btn {
     background: var(--co-fill);
-    color: var(--co-dim);
+    color: var(--co-secondary-text);
     font-size: 12px;
-    border-color: transparent;
-    padding: 4px 8px;
+    border: 1px solid transparent;
+    padding: 4px 10px;
     min-height: 28px;
-    border-radius: 7px;
+    border-radius: var(--co-radius-sm, 8px);
   }
   & .co-take-issues .co-btn:hover:enabled {
-    background: var(--co-soft);
-    color: var(--co-action);
-    border-color: color-mix(in srgb, var(--co-action) 26%, var(--co-bg));
+    background: var(--co-warning-bg);
+    color: var(--co-warning-text);
+    border-color: var(--co-warning-border);
   }
   & .co-take-review .co-btn.is-chosen:not(.is-retain) {
     background: var(--co-warning-bg);
     color: var(--co-warning-text);
     border-color: var(--co-warning-border);
+    font-weight: 600;
   }
+  /* Unified amber semantic color for both retake state and selected retake reasons */
   & .co-take-issues .co-btn.is-chosen:enabled {
-    background: var(--co-accent);
-    border-color: var(--co-accent);
-    color: var(--co-on-accent);
+    background: var(--co-warning-bg);
+    border-color: var(--co-warning-border);
+    color: var(--co-warning-text);
+    font-weight: 600;
   }
   & .co-take-nav {
     font-variant-numeric: tabular-nums;
-    border-top: 1px solid var(--co-line);
-    padding-top: 6px;
+    border-top: 1px solid var(--co-border-secondary);
+    padding-top: 8px;
   }
   & .co-take-nav .co-btn {
     color: var(--co-action);

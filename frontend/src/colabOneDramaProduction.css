@@ -7,46 +7,49 @@
     display: grid;
     gap: 8px;
     & .co-row {
-      gap: 5px;
+      gap: 6px;
     }
     & .co-btn {
-      padding-inline: 9px;
+      padding-inline: 10px;
       font-size: 13px;
     }
     & .co-btn.is-retain.is-chosen {
       color: var(--co-success-text);
       border-color: var(--co-success-border);
       background: var(--co-success-bg);
+      font-weight: 600;
     }
     & .co-take-memo {
       white-space: pre-wrap;
       color: var(--co-ink);
-      background: var(--co-fill);
-      border-radius: 8px;
-      padding: 8px 11px;
+      background: var(--co-subtle);
+      border: 1px solid var(--co-border-secondary);
+      border-radius: var(--co-radius-sm, 8px);
+      padding: 8px 12px;
       font-size: 13px;
       &:hover {
         color: var(--co-action);
+        border-color: color-mix(in srgb, var(--co-accent) 36%, var(--co-border));
       }
     }
   }
   & .co-drama-sheet {
     font-variant-numeric: tabular-nums;
     & .co-hero {
-      margin-bottom: 15px;
+      margin-bottom: 16px;
     }
     & .co-sheet-check {
       background: var(--co-surface);
-      border: 1px solid var(--co-border);
-      border-radius: var(--co-round);
+      border: 1px solid var(--co-border-secondary);
+      border-radius: var(--co-radius-lg, 16px);
       box-shadow: var(--co-card-shadow);
-      padding: 14px 16px;
+      padding: 16px 18px;
     }
     & .co-sheet-check div {
       flex: 1 1 335px;
     }
     & .co-sheet-check p {
-      margin-top: 3px;
+      margin-top: 4px;
       font-size: 13px;
     }
     & .co-sheet-ready {
@@ -56,21 +59,29 @@
     & .co-sheet-ready svg {
       font-size: 17px;
     }
+    & .co-sheet-warnings {
+      margin-top: 12px;
+      padding: 6px 12px;
+      border-radius: var(--co-radius-pill, 9999px);
+      background: var(--co-warning-bg);
+      border: 1px solid var(--co-warning-border);
+      color: var(--co-warning-text);
+    }
     & .co-sheet-filters {
-      margin: 19px 0 13px;
+      margin: 16px 0 14px;
     }
     & .co-sheet-filters .ant-select {
-      width: 135px;
+      width: 140px;
     }
     & .co-sheet-scene {
       margin-bottom: 16px;
       background: var(--co-surface);
-      border: 1px solid var(--co-border);
-      border-radius: var(--co-round);
+      border: 1px solid var(--co-border-secondary);
+      border-radius: var(--co-radius-lg, 16px);
       box-shadow: var(--co-card-shadow);
       overflow: hidden;
       & > header {
-        padding: 11px 16px;
+        padding: 12px 18px;
         background: var(--co-subtle);
         border-radius: 0;
         gap: 6px 14px;
@@ -80,7 +91,7 @@
       }
       & > header h3 span {
         display: inline-block;
-        border-right: 1px solid var(--co-rule);
+        border-right: 1px solid var(--co-border);
         padding-right: 12px;
         margin-right: 12px;
         color: var(--co-action);
@@ -89,29 +100,57 @@
     }
     & .co-sheet-shot {
       display: grid;
-      grid-template-columns: 94px minmax(0, 1fr) auto;
+      grid-template-columns: 118px minmax(0, 1fr) auto;
       align-items: start;
       gap: 16px;
-      padding: 16px 17px;
-      border-top: 1px solid var(--co-line);
+      padding: 16px 18px;
+      border-top: 1px solid var(--co-border-secondary);
     }
     & .co-sheet-slate {
       display: grid;
-      gap: 3px;
+      gap: 4px;
       color: var(--co-dim);
-      font-size: 13px;
+      font-size: 12.5px;
       & b {
         color: var(--co-ink);
-        font-size: 15px;
+        font-size: 14.5px;
       }
       & b svg {
         color: var(--co-dim);
         font-size: 13px;
       }
     }
+    & .co-sheet-thumb {
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      border-radius: var(--co-radius-sm, 8px);
+      overflow: hidden;
+      background: var(--co-cinema);
+      border: 1px solid var(--co-border-secondary);
+      margin-bottom: 4px;
+      display: grid;
+      place-items: center;
+      & img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        object-position: center 28%;
+      }
+      & .co-sheet-thumb-text {
+        padding: 4px 6px;
+        font-size: 11px;
+        line-height: 1.35;
+        text-align: center;
+        color: rgba(244, 244, 245, 0.88);
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        overflow: hidden;
+      }
+    }
     & .co-sheet-info {
       display: grid;
-      gap: 5px;
+      gap: 6px;
       & > .co-row {
         gap: 4px 10px;
       }
@@ -139,26 +178,24 @@
         color: var(--co-sheet-green);
       }
       & .is-missing {
-        color: var(--co-action);
+        color: var(--co-warning-text);
       }
     }
     & .co-sheet-desc {
       font-size: 13px;
       line-height: 1.6;
-      color: var(--co-dim);
+      color: var(--co-secondary-text);
       display: -webkit-box;
       -webkit-box-orient: vertical;
       -webkit-line-clamp: 2;
       overflow: hidden;
     }
-    & .co-sheet-info:has(.co-sheet-detail[open]) .co-sheet-desc {
-      display: none;
-    }
+    /* Keep .co-sheet-desc visible when expanding details to prevent layout jump */
     & .co-sheet-issue {
       display: flex;
       align-items: baseline;
       gap: 6px;
-      color: var(--co-action);
+      color: var(--co-warning-text);
       font-size: 13px;
       & svg {
         align-self: flex-start;
@@ -179,11 +216,12 @@
       & dl {
         display: grid;
         grid-template-columns: auto minmax(0, 1fr);
-        gap: 8px 12px;
-        background: var(--co-surface);
-        border-radius: 10px;
+        gap: 8px 14px;
+        background: var(--co-subtle);
+        border: 1px solid var(--co-border-secondary);
+        border-radius: var(--co-radius-md, 12px);
         padding: 12px 14px;
-        margin: 7px 0 0;
+        margin: 8px 0 0;
       }
       & dt {
         color: var(--co-dim);
@@ -196,7 +234,7 @@
     }
     & .co-sheet-actions {
       display: grid;
-      gap: 7px;
+      gap: 8px;
     }
     & .co-sheet-actions .co-btn {
       font-size: 13px;
@@ -208,23 +246,27 @@
     & .co-sheet-shot {
       padding: 14px;
       grid-template-columns: minmax(0, 1fr) auto;
-      gap: 8px 12px;
+      gap: 10px 12px;
     }
     & .co-sheet-slate {
       display: flex;
-      align-items: baseline;
+      align-items: center;
       gap: 10px;
       grid-column: 1/-1;
       flex-wrap: wrap;
+    }
+    & .co-sheet-thumb {
+      width: 72px;
+      margin-bottom: 0;
     }
     & .co-sheet-filters {
       gap: 8px;
     }
     & .co-sheet-filters .co-row {
-      gap: 3px;
+      gap: 4px;
     }
     & .co-sheet-filters .co-btn {
-      padding-inline: 7px;
+      padding-inline: 8px;
     }
     & .co-sheet-lens span:first-child {
       white-space: normal;
@@ -234,24 +276,24 @@
 @container (max-width:540px) {
   #co-short-drama .co-app .co-drama-sheet {
     & .co-sheet-scene > header {
-      padding: 11px 12px;
+      padding: 12px 14px;
     }
     & .co-sheet-shot {
       grid-template-columns: minmax(0, 1fr);
-      padding: 12px;
-      gap: 9px;
+      padding: 12px 14px;
+      gap: 10px;
     }
     & .co-sheet-actions {
       display: flex;
-      gap: 6px;
+      gap: 8px;
       flex-wrap: wrap;
     }
     & .co-sheet-shot .co-btn {
-      padding-inline: 7px;
+      padding-inline: 8px;
     }
     & .co-sheet-detail dl {
       grid-template-columns: minmax(0, 1fr);
-      gap: 3px;
+      gap: 4px;
     }
     & .co-sheet-detail dd + dt {
       margin-top: 6px;

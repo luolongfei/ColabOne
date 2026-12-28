@@ -182,6 +182,7 @@ const options = computed(() => [
 function choose(v: unknown) {
   const selected = colabOneDramaCameras.find((c) => c.name === v);
   if (selected) {
+    emit("checkpoint");
     colabOneDramaDirectCamera(props.shot, selected);
     custom.value = false;
   } else custom.value = true;
@@ -286,7 +287,7 @@ function inherit() {
       v-for="field of fields"
       :key="field"
       class="co-field"
-      :class="{ 'co-span': !presets[field].length }"
+      :class="{ 'co-span': !presets[field].length || field === 'lighting' }"
     >
       <span>{{ colabOneDramaSetupFields[field] }}</span>
       <input
@@ -298,7 +299,7 @@ function inherit() {
             ? '人物方位、走位、视线和动作接点'
             : field === 'props'
               ? '服装、妆发、布景和道具外观'
-              : '自动，可输入或选择'
+              : '自动或自定义'
         "
         @input="set(field, value($event))"
       />
@@ -308,7 +309,7 @@ function inherit() {
     </label>
     <div class="co-field co-span">
       <div class="co-row co-between co-gap">
-        <label for="co-prop-continuity">道具接戏</label>
+        <label class="co-field-label" for="co-prop-continuity">道具接戏</label>
         <button
           v-if="previousProp && previousProp !== shot.setup?.propContinuity"
           type="button"

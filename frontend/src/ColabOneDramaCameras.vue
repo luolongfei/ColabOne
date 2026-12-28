@@ -120,7 +120,7 @@ const example = computed(
         class="co-tech-search"
         aria-label="搜索摄影技法"
         v-model="search"
-        placeholder="按中文名、英文名或拍摄目的检索，例如推轨、Dolly、焦距"
+        placeholder="搜索运镜名或目的，如推轨、Dolly"
       />
       <div class="co-row co-gap co-camera-groups">
         <button
@@ -176,22 +176,27 @@ const example = computed(
 <style scoped>
 #co-short-drama .co-camera-bank {
   display: grid;
-  gap: 11px;
-  padding: 15px;
+  gap: 12px;
+  padding: 16px;
   margin: 12px 0 16px;
-  border: 1px solid var(--co-border);
-  border-radius: var(--co-round);
+  border: 1px solid var(--co-border-secondary);
+  border-radius: var(--co-radius-lg, 16px);
   background: var(--co-surface);
   box-shadow: var(--co-card-shadow);
   & .co-camera-groups {
-    gap: clamp(6px, 1.7cqi, 21px);
-    border-bottom: 1px solid var(--co-line);
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: clamp(8px, 1.8cqi, 20px);
+    border-bottom: 1px solid var(--co-border-secondary);
+    scrollbar-width: none;
   }
   & .co-camera-groups button {
+    flex: none;
+    white-space: nowrap;
     border-bottom: 2px solid transparent;
     color: var(--co-dim);
     font-size: 13px;
-    padding: 4px 1px 8px;
+    padding: 4px 2px 8px;
   }
   & .co-camera-groups button[aria-pressed="true"] {
     color: var(--co-action);
@@ -246,9 +251,10 @@ const example = computed(
   }
   & .co-camera-example {
     min-height: 3.4em;
-    padding: 8px 12px;
-    border-left: 2px solid var(--co-accent);
-    background: var(--co-bg);
+    padding: 10px 12px;
+    border-left: 3px solid var(--co-accent);
+    border-radius: 0 var(--co-radius-sm, 8px) var(--co-radius-sm, 8px) 0;
+    background: var(--co-subtle);
   }
   & .co-camera-example b {
     margin-right: 9px;

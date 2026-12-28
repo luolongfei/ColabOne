@@ -16308,6 +16308,7 @@ test("Short Drama Studio returns to the shelf, confirms each deletion and keeps 
   await studio.getByLabel("整段剧情").fill("清晨，街口的灯刚刚熄灭。");
   await click("返回工程列表");
   await expect(projects).toHaveCount(2);
+  await click("更多操作：《片场试拍》");
   const remove = button("删除工程《片场试拍》");
   await remove.click();
   await expect(dialog).toHaveAccessibleName("删除工程《片场试拍》？");
@@ -16422,6 +16423,7 @@ test("Short Drama Studio retries an aborted inbox transaction and respects a lat
   await reopen();
   await expect(projects).toHaveCount(2);
   await expect(projects.first().locator("img")).toBeVisible();
+  await click("更多操作：《山间来信》");
   await click("删除工程《山间来信》");
   await click("确认删除");
   await expect(projects).toHaveCount(1);
@@ -16450,6 +16452,7 @@ test("Short Drama Studio keeps the project on disk when a confirmed delete fails
       return request;
     };
   });
+  await click("更多操作：《未命名短剧》");
   await click("删除工程《未命名短剧》");
   await click("确认删除");
   await expect(studio.getByRole("dialog").getByRole("alert")).toContainText(
@@ -16463,7 +16466,7 @@ test("Short Drama Studio keeps the project on disk when a confirmed delete fails
   await expect
     .poll(() =>
       studio.locator(".co-project-item").evaluate((el) => {
-        const button = el.querySelector(".co-project-delete")!;
+        const button = el.querySelector(".co-project-more")!;
         const cover = el.querySelector(".co-project-cover")!;
         return (
           button.getBoundingClientRect().top >=
@@ -16472,6 +16475,7 @@ test("Short Drama Studio keeps the project on disk when a confirmed delete fails
       }),
     )
     .toBe(true);
+  await click("更多操作：《未命名短剧》");
   await click("删除工程《未命名短剧》");
   await click("确认删除");
   await expect(studio.getByText("开始第一部短剧")).toBeVisible();
@@ -16590,17 +16594,20 @@ test("Short Drama Studio confirms character library deletions, preserves project
     await click("保存到角色库");
   }
   await expect(cards).toHaveCount(7);
-  await expect(cast("外部角色").locator(".co-tool.co-role-delete")).toHaveCount(1);
+  await expect(cast("外部角色").locator(".co-card-more")).toHaveCount(1);
   await expect(
     cast("外部角色").getByRole("button", { name: "查看定妆" }),
   ).toBeVisible();
-  await expect(
-    cast("单人根目录").locator(".co-tool.co-role-delete"),
-  ).toHaveCount(1);
-  await expect(cast("苏晚樱").locator(".co-tool.co-role-delete")).toHaveCount(1);
+  await expect(cast("单人根目录").locator(".co-card-more")).toHaveCount(1);
+  await expect(cast("苏晚樱").locator(".co-card-more")).toHaveCount(1);
   await expect(
     cast("苏晚樱").getByRole("button", { name: "查看定妆" }),
   ).toBeVisible();
+  const deleteRole = async (name: string) => {
+    await click("更多操作：" + name);
+    await click("删除角色「" + name + "」");
+  };
+  await click("更多操作：林春");
   const removeBtn = button("删除角色「林春」");
   await removeBtn.click();
   await expect(dialog).toHaveAccessibleName("删除角色「林春」？");
@@ -16629,7 +16636,7 @@ test("Short Drama Studio confirms character library deletions, preserves project
   await expect(cast("周舟")).toHaveCount(0);
 
   // Default delete on linked & anime roles removes them from Short Drama Studio without deleting sources.
-  await click("删除角色「外部角色」");
+  await deleteRole("外部角色");
   await expect(dialog).toHaveAccessibleName("删除角色「外部角色」？");
   const deleteDiskBox = dialog.getByRole("checkbox", {
     name: "同时永久删除磁盘上该角色的定妆库文件夹",
@@ -16639,7 +16646,7 @@ test("Short Drama Studio confirms character library deletions, preserves project
   await expect(cast("外部角色")).toHaveCount(0);
   expect(await page.evaluate(() => (window as any).__deletedLinked)).toEqual([]);
 
-  await click("删除角色「苏晚樱」");
+  await deleteRole("苏晚樱");
   await expect(dialog).toHaveAccessibleName("删除角色「苏晚樱」？");
   const deleteAnimeBox = dialog.getByRole("checkbox", {
     name: "同时从漫剧工坊永久删除该角色",
@@ -16650,7 +16657,7 @@ test("Short Drama Studio confirms character library deletions, preserves project
   expect(await page.evaluate(() => (window as any).__deletedAnime)).toEqual([]);
 
   // Single-actor root role can still be removed from Short Drama Studio, without offering disk deletion.
-  await click("删除角色「单人根目录」");
+  await deleteRole("单人根目录");
   await expect(dialog).toHaveAccessibleName("删除角色「单人根目录」？");
   await expect(dialog.getByRole("checkbox")).toHaveCount(0);
   await click("确认删除");
@@ -16670,7 +16677,7 @@ test("Short Drama Studio confirms character library deletions, preserves project
   await expect(cast("单人根目录")).toHaveCount(1);
 
   // Checking the permanent-delete checkbox removes the underlying source in 定妆库 / 漫剧工坊 too.
-  await click("删除角色「外部角色」");
+  await deleteRole("外部角色");
   await deleteDiskBox.check();
   await expect(dialog).toContainText("无法恢复");
   await click("确认删除");
@@ -16679,7 +16686,7 @@ test("Short Drama Studio confirms character library deletions, preserves project
     "cast_linked",
   ]);
 
-  await click("删除角色「苏晚樱」");
+  await deleteRole("苏晚樱");
   await deleteAnimeBox.check();
   await expect(dialog).toContainText("无法恢复");
   await click("确认删除");
@@ -16699,7 +16706,7 @@ test("Short Drama Studio confirms character library deletions, preserves project
       return request;
     };
   });
-  await click("删除角色「顾岚」");
+  await deleteRole("顾岚");
   await click("确认删除");
   await expect(dialog.getByRole("alert")).toContainText("角色已保留");
   await click("取消");
@@ -16711,10 +16718,10 @@ test("Short Drama Studio confirms character library deletions, preserves project
   await expect
     .poll(() =>
       cast("顾岚").evaluate((el) => {
-        const del = el.querySelector(".co-role-delete")!;
+        const more = el.querySelector(".co-card-more")!;
         const photo = el.querySelector(".co-photo")!;
         return (
-          del.getBoundingClientRect().top >= photo.getBoundingClientRect().bottom
+          more.getBoundingClientRect().top >= photo.getBoundingClientRect().bottom
         );
       }),
     )
@@ -16725,7 +16732,7 @@ test("Short Drama Studio confirms character library deletions, preserves project
   await click("角色库");
   await expect(cast("顾岚").getByText("本剧已选")).toBeVisible();
   await expect(cast("顾岚").getByRole("button", { name: "移出本剧" })).toBeVisible();
-  await click("删除角色「顾岚」");
+  await deleteRole("顾岚");
   await expect(dialog).toHaveAccessibleName("删除角色「顾岚」？");
   await click("确认删除");
   await expect(cast("顾岚")).toHaveCount(0);
@@ -16858,6 +16865,7 @@ test("Short Drama Studio starts with a project, arranges a pasted story, adds a 
   await studio.locator(".co-project-card.is-recent").click();
   await expect(studio.getByText("已加入拍摄队列")).toBeVisible();
   await studio.getByRole("button", { name: "返回工程列表" }).click();
+  await studio.getByRole("button", { name: /更多操作/ }).click();
   await studio.getByRole("button", { name: /删除工程/ }).click();
   await expect(studio.getByRole("dialog")).toContainText("任务仍会继续");
   await studio.getByRole("button", { name: "取消", exact: true }).click();
@@ -17189,13 +17197,18 @@ test("Short Drama Studio previews a new costume for an existing actor and can un
   await expect(syncLibrary).not.toBeChecked();
   await syncLibrary.check();
   await studio.getByRole("checkbox", { name: /小传与妆造/ }).uncheck();
-  await expect(studio.getByText("穿白衣")).toBeVisible();
+  await expect(
+    studio.getByRole("region", { name: "更新定妆" }).getByText("穿白衣"),
+  ).toBeVisible();
   await studio.getByText("使用新定妆").click();
   await expect(studio.getByText("2 张参考图")).toBeVisible();
   await studio.getByLabel("撤销上次修改").click();
   await expect(studio.getByText("1 张参考图")).toBeVisible();
   await studio.getByRole("button", { name: "角色库", exact: true }).click();
-  await studio.getByLabel("查看小米的全部定妆照").click();
+  await studio
+    .getByRole("region", { name: "角色库" })
+    .getByLabel("查看小米的全部定妆照")
+    .click();
   await expect(studio.locator(".co-gallery-thumb")).toHaveCount(1);
   await studio.getByText("完成选择", { exact: true }).click();
   await enter();
@@ -17702,4 +17715,165 @@ test("Short Drama Studio handles layered Escape navigation and full-bleed mobile
   await page.keyboard.press("Escape");
   await expect(studio).toBeHidden();
   expect(errors).toEqual([]);
+});
+
+test("Short Drama Studio dual-mode switcher persists pro NLE layout, falls back on narrow viewports, supports redo and preserves retake tags", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { studio, card } = await openShortDramaStudio(page, true, true, true);
+  const modeGroup = studio.getByRole("radiogroup", { name: "片场界面模式" });
+  const stdBtn = modeGroup.getByRole("radio", { name: "标准" });
+  const proBtn = modeGroup.getByRole("radio", { name: "专业" });
+
+  // First entry always defaults to Standard Mode with 1160px drawer width.
+  await expect(stdBtn).toBeChecked();
+  await expect(proBtn).not.toBeChecked();
+  const stdWidth = await page.evaluate(
+    () =>
+      document
+        .querySelector(".co-drama-drawer .ant-drawer-content-wrapper")
+        ?.getBoundingClientRect().width ?? 0,
+  );
+  expect(stdWidth).toBeLessThanOrEqual(1165);
+
+  // Create two shots so Step 1 has a live storyboard.
+  await studio.getByRole("button", { name: "剧本对白", exact: true }).click();
+  await studio
+    .getByLabel("整段剧情")
+    .fill("雨夜站台，灯光拉长倒影。\n\n末班车缓缓驶离站台。");
+  await studio.getByRole("button", { name: "按原文分镜", exact: true }).click();
+  await expect(studio.locator(".co-drama-timeline.is-top")).toBeVisible();
+
+  // Undo & Redo round-trip on shot edits.
+  const desc = studio.getByLabel("本镜画面");
+  await desc.fill("修改后的雨夜站台画面。");
+  await desc.blur();
+  await studio.getByLabel("撤销上次修改").click();
+  await expect(desc).toHaveValue(/雨夜站台，灯光拉长倒影/);
+  await studio.getByLabel("重做上次修改").click();
+  await expect(desc).toHaveValue("修改后的雨夜站台画面。");
+
+  // Switch to Pro Mode via Control 1 segmented capsule: drawer widens and mounts NLE cockpit.
+  await proBtn.click();
+  await expect(proBtn).toBeChecked();
+  await expect(studio.locator(".co-nle-cockpit")).toBeVisible();
+  await expect(studio.locator(".co-nle-outline")).toBeVisible();
+  await expect(studio.locator(".co-nle-inspector")).toBeVisible();
+  await expect(studio.locator(".co-nle-timeline")).toBeVisible();
+  await expect(studio.locator(".co-score-ribbon")).toBeVisible();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          document
+            .querySelector(".co-drama-drawer .ant-drawer-content-wrapper")
+            ?.getBoundingClientRect().width ?? 0,
+      ),
+    )
+    .toBeGreaterThan(1200);
+
+  // Narrow viewport (< 960px) auto-falls back visually to Standard without overwriting saved pro preference.
+  await page.setViewportSize({ width: 820, height: 844 });
+  await expect(studio.locator(".co-nle-cockpit")).toHaveCount(0);
+  await expect(studio.locator(".co-drama-timeline.is-top")).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(studio.locator(".co-nle-cockpit")).toBeVisible();
+
+  // Persists Pro Mode across closing and reopening Short Drama Studio.
+  await studio.getByLabel("关闭短剧片场").click();
+  await expect(studio).toBeHidden();
+  await card.click();
+  await studio.locator(".co-project-card.is-recent").click();
+  await expect(proBtn).toBeChecked();
+  await expect(studio.locator(".co-nle-cockpit")).toBeVisible();
+
+  // Alt+M toggles cleanly back to Standard Mode.
+  await page.keyboard.press("Alt+m");
+  await expect(stdBtn).toBeChecked();
+  await expect(studio.locator(".co-nle-cockpit")).toHaveCount(0);
+
+  // Sheet shows shot thumbnails and Review preserves retake reasons across retain -> retake toggles.
+  await studio.getByRole("button", { name: "场记单", exact: true }).click();
+  await expect(studio.locator(".co-sheet-thumb").first()).toBeVisible();
+  const reviewBox = studio.locator(".co-take-review").first();
+  await reviewBox.getByRole("button", { name: "待重拍", exact: true }).click();
+  await reviewBox.getByRole("button", { name: "动作太慢", exact: true }).click();
+  await expect(
+    reviewBox.getByRole("button", { name: "动作太慢", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+  await reviewBox.getByRole("button", { name: "选用", exact: true }).click();
+  await reviewBox.getByRole("button", { name: "待重拍", exact: true }).click();
+  await expect(
+    reviewBox.getByRole("button", { name: "动作太慢", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  // Regression guard: 1280x850 Pro Mode header stays single-row (<= 58px) with zero button overlap.
+  await studio.getByRole("button", { name: "分镜调度", exact: true }).click();
+  await proBtn.click();
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await expect(studio.locator(".co-nle-cockpit")).toBeVisible();
+  const pro1280Header = await studio.locator(".co-top").evaluate((top) => {
+    const btns = Array.from(top.querySelectorAll("button")).filter((b) => {
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && !b.closest(".co-director-backdrop");
+    });
+    let overlap = false;
+    for (let i = 0; i < btns.length; i++) {
+      const a = btns[i].getBoundingClientRect();
+      for (let j = i + 1; j < btns.length; j++) {
+        const b = btns[j].getBoundingClientRect();
+        if (
+          Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+          Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+        )
+          overlap = true;
+      }
+    }
+    return { height: top.getBoundingClientRect().height, overlap };
+  });
+  expect(pro1280Header.height).toBeLessThanOrEqual(58);
+  expect(pro1280Header.overlap).toBe(false);
+
+  // Regression guard: 390x844 Mobile header stays single-row with zero overlap, and Settings keeps mode switcher visible.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(studio.locator(".co-nle-cockpit")).toHaveCount(0);
+  const mobileHeader = await studio.locator(".co-top").evaluate((top) => {
+    const btns = Array.from(top.querySelectorAll("button")).filter((b) => {
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && !b.closest(".co-director-backdrop");
+    });
+    let overlap = false;
+    for (let i = 0; i < btns.length; i++) {
+      const a = btns[i].getBoundingClientRect();
+      for (let j = i + 1; j < btns.length; j++) {
+        const b = btns[j].getBoundingClientRect();
+        if (
+          Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1 &&
+          Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1
+        )
+          overlap = true;
+      }
+    }
+    return { height: top.getBoundingClientRect().height, overlap };
+  });
+  expect(mobileHeader.height).toBeLessThanOrEqual(58);
+  expect(mobileHeader.overlap).toBe(false);
+  await studio.getByRole("button", { name: "创作设置", exact: true }).click();
+  await expect(
+    studio
+      .getByRole("region", { name: "创作设置" })
+      .getByRole("radiogroup", { name: "片场界面模式" }),
+  ).toBeVisible();
+  await studio.getByRole("button", { name: "关闭抽屉" }).click();
+
+  // Regression guard: project overflow menu keeps horizontal layout (>= 110px wide, no single-char vertical wrapping).
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await studio.getByRole("button", { name: "返回工程列表", exact: true }).click();
+  await studio.getByRole("button", { name: /更多操作/ }).first().click();
+  const menuWidth = await studio
+    .locator(".co-project-menu")
+    .first()
+    .evaluate((el) => el.getBoundingClientRect().width);
+  expect(menuWidth).toBeGreaterThanOrEqual(110);
 });

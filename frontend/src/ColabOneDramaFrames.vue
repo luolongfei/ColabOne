@@ -27,11 +27,13 @@ const slots = [
 ] as const;
 const input = ref<HTMLInputElement>();
 const selected = ref<"firstFrame" | "lastFrame">("firstFrame");
+const dragOver = ref<"" | "firstFrame" | "lastFrame">("");
 function pick(key: typeof selected.value) {
   selected.value = key;
   input.value?.click();
 }
 function upload(key: typeof selected.value, files?: FileList | null) {
+  dragOver.value = "";
   if (!files?.length || props.shot?.locked) return;
   emit("upload", key, Array.from(files));
   if (input.value) input.value.value = "";
@@ -54,16 +56,36 @@ function clear(key: typeof selected.value) {
       accept="image/png,image/jpeg,image/webp"
       @change="upload(selected, input?.files)"
     />
+    <div
+      v-if="shot?.firstFrame || shot?.lastFrame"
+      class="co-row co-between co-frame-head"
+    >
+      <span class="co-hint">拖入两张图可按顺序同时填充首尾帧</span>
+      <button
+        type="button"
+        class="co-btn co-small co-quiet co-swap-frames"
+        aria-label="交换首尾帧"
+        title="交换首尾帧"
+        @click="emit('update', shot.lastFrame, shot.firstFrame)"
+      >
+        <PhArrowsClockwise :size="15" />交换首尾
+      </button>
+    </div>
     <div class="co-frame-slots">
       <div
         v-for="slot in slots"
         :key="slot.key"
         class="co-frame-slot"
-        :class="{ 'is-filled': shot?.[slot.key] }"
-        @dragover.prevent
+        :class="{
+          'is-filled': shot?.[slot.key],
+          'is-dragover': dragOver === slot.key,
+        }"
+        @dragover.prevent="dragOver = slot.key"
+        @dragleave="if (dragOver === slot.key) dragOver = '';"
         @drop.prevent="upload(slot.key, $event.dataTransfer?.files)"
       >
         <button
+          type="button"
           class="co-pick-frame"
           :aria-label="(shot?.[slot.key] ? '替换' : '上传') + slot.name"
           :title="'点选或拖入' + slot.name + '，同时选两张可按顺序放入首尾帧'"
@@ -74,7 +96,7 @@ function clear(key: typeof selected.value) {
             :src="photos[shot[slot.key]!]"
             :alt="slot.name"
           />
-          <PhImage v-else :size="21" />
+          <PhImage v-else :size="20" />
           <span
             ><b>{{ slot.name }}</b
             ><small>{{ shot?.[slot.key] ? "点击替换" : "可选" }}</small></span
@@ -82,6 +104,7 @@ function clear(key: typeof selected.value) {
         </button>
         <button
           v-if="shot?.[slot.key]"
+          type="button"
           class="co-btn co-tool co-clear-frame"
           :aria-label="'移除' + slot.name"
           :title="'移除' + slot.name"
@@ -90,18 +113,10 @@ function clear(key: typeof selected.value) {
           <PhX />
         </button>
       </div>
-      <button
-        v-if="shot?.firstFrame || shot?.lastFrame"
-        class="co-btn co-tool co-swap-frames"
-        aria-label="交换首尾帧"
-        title="交换首尾帧"
-        @click="emit('update', shot.lastFrame, shot.firstFrame)"
-      >
-        <PhArrowsClockwise :size="18" />
-      </button>
     </div>
     <div v-if="previous && !shot?.firstFrame" class="co-row">
       <button
+        type="button"
         class="co-btn co-quiet co-small co-use-previous"
         @click="emit('update', previous, shot?.lastFrame)"
       >
@@ -119,6 +134,7 @@ function clear(key: typeof selected.value) {
       }}</span>
       <button
         v-if="provider"
+        type="button"
         class="co-btn co-small co-ai"
         @click="emit('infer')"
       >
@@ -126,6 +142,7 @@ function clear(key: typeof selected.value) {
       </button>
       <button
         v-else-if="allowExternal"
+        type="button"
         class="co-btn co-small"
         @click="emit('settings')"
       >

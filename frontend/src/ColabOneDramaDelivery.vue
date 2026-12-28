@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { Select as ASelect } from "ant-design-vue";
+import { PhEye, PhEyeSlash } from "@phosphor-icons/vue";
 import { colabOneCommand } from "./api";
 import type {
   ColabOneDramaDelivery,
@@ -53,6 +54,7 @@ type Region = "cn" | "global";
 const region = ref<Region>("cn");
 const configured = ref<boolean>();
 const saving = ref(false);
+const showSecret = ref(false);
 const error = ref("");
 const ready = computed(
   () =>
@@ -176,6 +178,7 @@ defineExpose({ ready, request });
       <div v-else-if="configured === false" class="co-stack">
         <div class="co-row co-gap">
           <ASelect
+            class="co-delivery-region"
             v-model:value="region"
             aria-label="MiniMax 站点"
             :options="[
@@ -184,16 +187,28 @@ defineExpose({ ready, request });
             ]"
             :disabled="saving || disabled"
           />
-          <input
-            ref="secret"
-            type="password"
-            autocomplete="new-password"
-            aria-label="MiniMax API Key"
-            placeholder="MiniMax API Key"
-            spellcheck="false"
-            :disabled="saving || disabled"
-            @keydown.enter.stop.prevent="configure('save')"
-          />
+          <div class="co-delivery-secret-wrap">
+            <input
+              ref="secret"
+              :type="showSecret ? 'text' : 'password'"
+              autocomplete="new-password"
+              aria-label="MiniMax API Key"
+              placeholder="MiniMax API Key"
+              spellcheck="false"
+              :disabled="saving || disabled"
+              @keydown.enter.stop.prevent="configure('save')"
+            />
+            <button
+              type="button"
+              class="co-btn co-tool co-secret-toggle"
+              :aria-label="showSecret ? '隐藏密钥' : '显示密钥'"
+              :title="showSecret ? '隐藏密钥' : '显示密钥'"
+              @click="showSecret = !showSecret"
+            >
+              <PhEyeSlash v-if="showSecret" :size="15" />
+              <PhEye v-else :size="15" />
+            </button>
+          </div>
           <button
             class="co-btn co-small"
             :disabled="saving || disabled"
@@ -265,20 +280,48 @@ defineExpose({ ready, request });
 
 <style>
 #co-short-drama .co-app .co-drama-delivery {
-  margin-top: 20px;
-  gap: 8px;
+  margin-top: 16px;
+  padding: 16px 18px;
+  background: var(--co-surface);
+  border: 1px solid var(--co-border-secondary);
+  border-radius: var(--co-radius-lg, 16px);
+  box-shadow: var(--co-card-shadow);
+  gap: 10px;
   & .co-delivery-choice {
     width: min(255px, 100%);
+  }
+  & .co-delivery-region {
+    width: 112px;
+    flex: none;
   }
   & > .co-row > .co-hint {
     flex: 1 1 200px;
   }
-  & input[type="password"] {
-    flex: 1 1 175px;
+  & .co-delivery-secret-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    flex: 1 1 200px;
     max-width: 360px;
+    & input {
+      width: 100%;
+      padding-right: 36px;
+    }
+    & .co-secret-toggle {
+      position: absolute;
+      right: 4px;
+      width: 28px;
+      min-height: 28px;
+      padding: 0;
+    }
   }
   & [role="alert"] {
+    padding: 8px 12px;
+    border-radius: var(--co-radius-sm, 8px);
+    background: var(--co-danger-bg);
+    border: 1px solid var(--co-danger-border);
     color: var(--co-danger-text);
+    font-size: 13px;
   }
 }
 </style>

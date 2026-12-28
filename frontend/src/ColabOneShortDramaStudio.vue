@@ -16,6 +16,7 @@ import {
   PhUsers,
   PhSlidersHorizontal,
   PhArrowCounterClockwise,
+  PhArrowClockwise,
   PhX,
   PhPlus,
   PhPlay,
@@ -26,17 +27,27 @@ import {
   PhImage,
   PhTrash,
   PhCopy,
-  PhArrowUp,
-  PhArrowDown,
   PhLock,
   PhPause,
   PhCaretLeft,
+  PhCaretRight,
+  PhColumns,
+  PhListChecks,
+  PhSidebarSimple,
   PhDownloadSimple,
   PhFolderOpen,
   PhArrowsClockwise,
   PhUserPlus,
   PhFileText,
 } from "@phosphor-icons/vue";
+import {
+  COLABONE_DRAMA_PRO_MIN_WIDTH,
+  colabOneDramaDrawerWidth,
+  readColabOneDramaLayout,
+  resolveColabOneDramaLayout,
+  saveColabOneDramaLayout,
+  type ColabOneDramaLayoutMode,
+} from "./colabOneDramaLayout";
 import {
   colabOneCommand,
   isColabOneDesktopRuntime,
@@ -175,6 +186,7 @@ import {
 } from "./colabOneDramaDirection";
 import "./colabOneShortDrama.css";
 import "./colabOneDramaDirector.css";
+import "./colabOneDramaWorkspace.css";
 
 const props = defineProps<{
   state: ColabOneSnapshot;
@@ -270,6 +282,103 @@ const ready = ref(false),
 const history = ref<
   { plan: ColabOneDramaPlan; library?: ColabOneDramaRole[] }[]
 >([]);
+const redoHistory = ref<
+  { plan: ColabOneDramaPlan; library?: ColabOneDramaRole[] }[]
+>([]);
+const preferredLayout = ref<ColabOneDramaLayoutMode>(readColabOneDramaLayout());
+const viewportWidth = ref(
+  typeof window !== "undefined" ? window.innerWidth : 1280,
+);
+const narrowForPro = computed(
+  () => viewportWidth.value < COLABONE_DRAMA_PRO_MIN_WIDTH,
+);
+const effectiveLayout = computed(() =>
+  resolveColabOneDramaLayout(preferredLayout.value, viewportWidth.value),
+);
+const isPro = computed(() => !home.value && effectiveLayout.value === "pro");
+const drawerWidth = computed(() =>
+  colabOneDramaDrawerWidth(isPro.value ? "pro" : "standard"),
+);
+const proOutlineCollapsed = ref(false);
+const proMonitorMode = ref<"frame" | "previs" | "anchors">("frame");
+const proInspectorTab = ref<"basic" | "camera" | "motion" | "ai">("basic");
+const fallbackBannerDismissed = ref(false);
+const overlayPanelNames = new Set<Panel>([
+  "library",
+  "refs",
+  "settings",
+  "projects",
+  "actor",
+  "costumes",
+]);
+const isOverlayPanel = computed(() => overlayPanelNames.has(panel.value));
+const activePanelTitle = computed(() =>
+  panel.value ? panelTitles[panel.value] : "",
+);
+const proScenes = computed(() => {
+  const groups: {
+    name: string;
+    items: { shot: ColabOneDramaShot; index: number }[];
+  }[] = [];
+  p.value.shots.forEach((shot, index) => {
+    const name = shot.scene.trim() || "未标场次";
+    let group = groups.at(-1);
+    if (!group || group.name !== name) {
+      group = { name, items: [] };
+      groups.push(group);
+    }
+    group.items.push({ shot, index });
+  });
+  return groups;
+});
+function setLayoutMode(mode: ColabOneDramaLayoutMode) {
+  preferredLayout.value = mode;
+  saveColabOneDramaLayout(mode);
+  fallbackBannerDismissed.value = false;
+  if (mode === "pro" && narrowForPro.value) {
+    toast("已记住专业模式偏好，窗口宽度达 960px 时将自动展开导演台");
+    return;
+  }
+  if (mode === "pro" && directorOpen.value && p.value.step === 1 && count.value) {
+    directorOpen.value = false;
+    proInspectorTab.value = "ai";
+  }
+  toast(
+    mode === "pro"
+      ? "已切换至「专业导演台」（已记住偏好）"
+      : "已切换至「标准模式」（已记住偏好）",
+  );
+}
+function onViewportResize() {
+  viewportWidth.value = window.innerWidth;
+}
+function phaseSubtitle(id: number) {
+  if (id === 0)
+    return p.value.roles.length
+      ? p.value.roles.length + " 位角色"
+      : "待选角";
+  if (id === 3)
+    return lineCount.value
+      ? lineCount.value + " 句对白"
+      : count.value
+        ? "无对白"
+        : "写剧本";
+  if (id === 1)
+    return count.value ? count.value + " 镜 · " + total.value + "s" : "待分镜";
+  if (id === 4)
+    return markedTakes.value.length
+      ? markedTakes.value.length + " 镜待重拍"
+      : count.value
+        ? "核查场记"
+        : "待排镜";
+  if (id === 2)
+    return finalCut.value
+      ? "正式版已成"
+      : draft.value
+        ? "初剪 480P"
+        : "待拍摄";
+  return "";
+}
 const batch = ref<"import" | "infer" | "prepare" | "">("");
 const stopBatch = ref(false);
 const panelTitles = {
@@ -341,6 +450,7 @@ watch(
 onMounted(async () => {
   window.addEventListener("pagehide", save);
   window.addEventListener("keydown", onStudioKeydown);
+  window.addEventListener("resize", onViewportResize);
   try {
     const data = await db.open(props.scope);
     if (disposed) {
@@ -415,11 +525,13 @@ onBeforeUnmount(() => {
   stopPreview();
   window.removeEventListener("pagehide", save);
   window.removeEventListener("keydown", onStudioKeydown);
+  window.removeEventListener("resize", onViewportResize);
   void save().finally(() => db.close());
 });
 function checkpoint() {
   history.value.push({ plan: colabOneDramaSnapshot(p.value) });
   if (history.value.length > 25) history.value.shift();
+  redoHistory.value = [];
 }
 function checkpointCast() {
   checkpoint();
@@ -438,9 +550,27 @@ function restore(plan: ColabOneDramaPlan) {
 function undo() {
   const last = history.value.pop();
   if (last) {
+    redoHistory.value.push({
+      plan: colabOneDramaSnapshot(p.value),
+      ...(last.library ? { library: clone(desk.value.library) } : {}),
+    });
+    if (redoHistory.value.length > 25) redoHistory.value.shift();
     if (last.library) desk.value.library = last.library;
     restore(last.plan);
     toast("已撤销");
+  }
+}
+function redo() {
+  const next = redoHistory.value.pop();
+  if (next) {
+    history.value.push({
+      plan: colabOneDramaSnapshot(p.value),
+      ...(next.library ? { library: clone(desk.value.library) } : {}),
+    });
+    if (history.value.length > 25) history.value.shift();
+    if (next.library) desk.value.library = next.library;
+    restore(next.plan);
+    toast("已重做");
   }
 }
 function open(next: Panel) {
@@ -450,11 +580,13 @@ function open(next: Panel) {
   stopPreview();
   error.value = "";
   panel.value = next;
-  void nextTick(() =>
-    document
-      .getElementById("co-short-drama")
-      ?.scrollIntoView({ block: "start" }),
-  );
+  if (!overlayPanelNames.has(next)) {
+    void nextTick(() =>
+      document
+        .querySelector("#co-short-drama .co-body")
+        ?.scrollTo({ top: 0 }),
+    );
+  }
 }
 function go(i: number) {
   if (i !== 2 && reviewing.value) timeUpdate();
@@ -488,7 +620,10 @@ function switchProject(id?: string) {
     id = item.id;
   }
   if (!desk.value.projects.some((item) => item.id === id)) return;
-  if (id !== desk.value.current) history.value = [];
+  if (id !== desk.value.current) {
+    history.value = [];
+    redoHistory.value = [];
+  }
   desk.value.current = id;
   home.value = false;
   dialogueRole.value = "";
@@ -564,7 +699,10 @@ async function deleteProject(target: ColabOneDramaProject) {
   }
   if (disposed) return;
   cancelDelete();
-  if (current) history.value = [];
+  if (current) {
+    history.value = [];
+    redoHistory.value = [];
+  }
   if (!home.value) projectHome();
   toast("已删除工程《" + (target.title.trim() || "未命名短剧") + "》");
 }
@@ -1969,7 +2107,10 @@ const cutStatus = computed(() => {
 const movieUrl = ref(""),
   movieError = ref("");
 const reviewing = computed(
-  () => !home.value && !panel.value && p.value.step === 2,
+  () =>
+    !home.value &&
+    !["trial", "audition", "around"].includes(panel.value) &&
+    p.value.step === 2,
 );
 const singleReview = computed(
   () =>
@@ -2788,7 +2929,11 @@ async function runDirector(
     run = new AbortController();
   const { signal } = run;
   directorRun.value = run;
-  directorOpen.value = true;
+  if (isPro.value && p.value.step === 1 && count.value) {
+    proInspectorTab.value = "ai";
+  } else {
+    directorOpen.value = true;
+  }
   pauseReview();
   leaveTakeReview();
   error.value = "";
@@ -2922,6 +3067,11 @@ function onStudioKeydown(e: KeyboardEvent) {
       else leavePanel();
       return;
     }
+    if (directorOpen.value) {
+      e.preventDefault();
+      directorOpen.value = false;
+      return;
+    }
     if (camerasOpen.value) {
       e.preventDefault();
       camerasOpen.value = false;
@@ -2933,35 +3083,83 @@ function onStudioKeydown(e: KeyboardEvent) {
       return;
     }
   }
+  const el = e.target as HTMLElement | null;
+  const editable =
+    !!el?.matches("input,textarea,select,[contenteditable]") ||
+    !!el?.isContentEditable;
+  if (
+    e.altKey &&
+    !e.ctrlKey &&
+    !e.metaKey &&
+    !e.shiftKey &&
+    e.key.toLowerCase() === "m" &&
+    !home.value &&
+    !editable
+  ) {
+    e.preventDefault();
+    setLayoutMode(preferredLayout.value === "pro" ? "standard" : "pro");
+    return;
+  }
   if (
     (e.ctrlKey || e.metaKey) &&
-    !e.shiftKey &&
     !e.altKey &&
-    e.key.toLowerCase() === "z" &&
     !home.value &&
     !panel.value &&
-    history.value.length
+    !editable
   ) {
-    const el = e.target as HTMLElement | null;
-    if (
-      el?.matches("input,textarea,select,[contenteditable]") ||
-      el?.isContentEditable
-    )
+    const key = e.key.toLowerCase();
+    if (key === "z" && !e.shiftKey && history.value.length) {
+      e.preventDefault();
+      undo();
       return;
-    e.preventDefault();
-    undo();
+    }
+    if (((key === "z" && e.shiftKey) || (key === "y" && !e.shiftKey)) && redoHistory.value.length) {
+      e.preventDefault();
+      redo();
+    }
   }
 }
 const clock = (time: number) =>
   String(Math.floor(time / 60)).padStart(2, "0") +
   ":" +
   String(Math.floor(time % 60)).padStart(2, "0");
+const primaryCutLabel = computed(() =>
+  pendingCut.value
+    ? pendingCut.value.remixedFrom
+      ? "查看混音进度"
+      : "查看拍摄进度"
+    : finalCut.value
+      ? "查看正式版"
+      : draft.value
+        ? "查看初剪"
+        : canShoot.value
+          ? revisedDraft.value
+            ? "重拍标记并更新初剪"
+            : "生成初剪"
+          : "预演全片",
+);
+function triggerPrimaryCut() {
+  if (
+    draft.value ||
+    finalCut.value ||
+    pendingCut.value ||
+    !canShoot.value
+  ) {
+    go(2);
+  } else {
+    void shoot("draft");
+  }
+}
+const currentShotReviewTime = computed(() => {
+  if (!reviewing.value || !movieUrl.value || !s.value) return undefined;
+  return Math.max(0, previewTime.value - lengthOf(p.value.shots.slice(0, p.value.index)));
+});
 </script>
 
 <template>
   <ADrawer
     :open="true"
-    :width="'min(1160px, 100vw)'"
+    :width="drawerWidth"
     :closable="false"
     :keyboard="false"
     :mask-closable="!busy"
@@ -2975,7 +3173,14 @@ const clock = (time: number) =>
       data-testid="short-drama-studio"
       @focusin="onFocus"
     >
-      <div class="co-app co-guide">
+      <div
+        class="co-app co-guide"
+        :class="{
+          'is-pro': isPro,
+          'is-home': home,
+          'has-overlay-panel': isOverlayPanel,
+        }"
+      >
         <header class="co-top">
           <div class="co-row co-logo">
             <template v-if="home">
@@ -2984,14 +3189,18 @@ const clock = (time: number) =>
             </template>
             <template v-else>
               <button
+                type="button"
                 class="co-btn co-quiet"
+                aria-label="返回工程列表"
+                title="返回工程列表"
                 :disabled="!!busy"
                 @click="projectHome"
               >
-                <PhCaretLeft />返回工程列表
+                <PhCaretLeft /><span class="co-top-label">返回工程列表</span>
               </button>
               <span class="co-slash">/</span>
               <button
+                type="button"
                 class="co-project"
                 :class="{ 'is-chosen': panel === 'projects' }"
                 title="工程设置"
@@ -3004,35 +3213,147 @@ const clock = (time: number) =>
               </button>
             </template>
           </div>
-          <div class="co-row co-toptools">
+          <nav
+            v-if="ready && isPro && !['trial', 'audition', 'around'].includes(panel)"
+            class="co-pro-steps"
+            aria-label="制作流程"
+          >
             <button
+              v-for="({ id, name }, i) in phases"
+              :key="i"
+              type="button"
+              :aria-label="name"
+              :aria-current="p.step === id ? 'step' : undefined"
+              :class="{ 'is-now': p.step === id }"
+              :disabled="[4, 2].includes(id) && !count"
+              @click="go(id)"
+            >
+              {{ name }}
+            </button>
+          </nav>
+          <div class="co-row co-toptools">
+            <ColabOneDramaDirector
+              v-if="ready && !home && allowExternal && !(isPro && p.step === 1 && count > 0)"
+              :key="p.id + '-drawer'"
+              presentation="drawer"
+              :open="directorOpen"
+              :active="!!directorRun"
+              :provider="textProvider ? names[textProvider] : ''"
+              :messages="p.director?.messages || []"
+              :reports="directorReports"
+              :busy="busy"
+              :can-shoot="canShoot"
+              :score-choice="
+                !count || (p.step !== 1 && p.step !== 2)
+                  ? (p.scoreMode ?? 'auto')
+                  : undefined
+              "
+              :score-outdated="scoreOutdated"
+              :can-review="!!draft"
+              :has-shots="!!count || !!p.story.trim()"
+              :has-cast="!!p.roles.length"
+              :previs="nativeStage && !!count && !pendingCut"
+              @stage="stageCurrent('auto')"
+              @toggle="directorOpen = !directorOpen"
+              @score="setScore"
+              @settings="open('settings')"
+              @run="runDirector"
+              @stop="directorRun?.abort()"
+              @seek="directorSeek"
+            />
+            <button
+              type="button"
               class="co-btn co-quiet"
               :class="{ 'is-chosen': panel === 'library' || backToLibrary }"
+              aria-label="角色库"
+              title="角色库"
               :disabled="!!busy"
               @click="library"
             >
-              <PhUsers />角色库
+              <PhUsers /><span class="co-top-label">角色库</span>
             </button>
             <button
+              type="button"
               class="co-btn co-quiet"
               :class="{ 'is-chosen': panel === 'settings' }"
+              aria-label="创作设置"
+              title="创作设置"
               :disabled="!!busy"
               @click="panel === 'settings' ? open('') : open('settings')"
             >
-              <PhSlidersHorizontal />创作设置
+              <PhSlidersHorizontal /><span class="co-top-label">创作设置</span>
             </button>
-            <button
-              class="co-btn co-tool"
+            <div
               v-if="!home"
+              class="co-drama-mode-switch"
+              role="radiogroup"
+              aria-label="片场界面模式"
+            >
+              <button
+                type="button"
+                role="radio"
+                class="co-mode-opt"
+                :class="{ 'is-active': effectiveLayout === 'standard' }"
+                :aria-checked="effectiveLayout === 'standard'"
+                :disabled="!!busy"
+                title="标准模式：五步向导清晰排布（Alt+M）"
+                @click="setLayoutMode('standard')"
+              >
+                <PhListChecks :size="14" aria-hidden="true" /><span>标准</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                class="co-mode-opt"
+                :class="{ 'is-active': effectiveLayout === 'pro' }"
+                :aria-checked="effectiveLayout === 'pro'"
+                :disabled="!!busy || narrowForPro"
+                :title="
+                  narrowForPro
+                    ? '窗口宽度小于 960px 时自动使用标准布局'
+                    : '专业模式：导演台三栏与比例时间轴（Alt+M）'
+                "
+                @click="setLayoutMode('pro')"
+              >
+                <PhColumns :size="14" aria-hidden="true" /><span>专业</span>
+              </button>
+            </div>
+            <button
+              v-if="ready && isPro && p.step === 1 && count > 0 && !['trial', 'audition', 'around'].includes(panel)"
+              type="button"
+              class="co-btn co-small co-primary"
+              :disabled="!!busy"
+              @click="triggerPrimaryCut"
+            >
+              <PhFilmSlate />{{ primaryCutLabel }}
+            </button>
+            <span v-if="!home" class="co-top-divider" aria-hidden="true" />
+            <button
+              v-if="!home"
+              type="button"
+              class="co-btn co-tool"
               :disabled="!history.length || !!busy"
-              title="撤销上次修改"
+              title="撤销上次修改 (Ctrl+Z)"
               aria-label="撤销上次修改"
               @click="undo"
             >
               <PhArrowCounterClockwise />
             </button>
             <button
+              v-if="!home"
+              type="button"
               class="co-btn co-tool"
+              :disabled="!redoHistory.length || !!busy"
+              title="重做上次修改 (Ctrl+Shift+Z)"
+              aria-label="重做上次修改"
+              @click="redo"
+            >
+              <PhArrowClockwise />
+            </button>
+            <span class="co-top-divider" aria-hidden="true" />
+            <button
+              type="button"
+              class="co-btn co-tool co-close-btn"
               :disabled="!!busy"
               title="关闭短剧片场"
               aria-label="关闭短剧片场"
@@ -3042,7 +3363,52 @@ const clock = (time: number) =>
             </button>
           </div>
         </header>
-        <div v-if="ready" class="co-body">
+        <nav
+          v-if="ready && !home && !isPro && !['trial', 'audition', 'around'].includes(panel)"
+          class="co-steps"
+          aria-label="制作流程"
+        >
+          <button
+            v-for="({ id, name }, i) in phases"
+            :key="i"
+            type="button"
+            :aria-label="name"
+            :aria-current="p.step === id ? 'step' : undefined"
+            :class="{ 'is-now': p.step === id }"
+            :disabled="([4, 2].includes(id) && !count) || !!busy"
+            @click="go(id)"
+          >
+            <b
+              ><PhCheck
+                v-if="
+                  i < phases.findIndex((phase) => phase.id === p.step) &&
+                  (id !== 0 || p.roles.length) &&
+                  (id !== 3 || count)
+                "
+              /><template v-else>{{ i + 1 }}</template></b
+            >
+            <span class="co-step-copy">
+              <strong>{{ name }}</strong>
+              <small>{{ phaseSubtitle(id) }}</small>
+            </span>
+          </button>
+        </nav>
+        <div
+          v-if="ready && !home && narrowForPro && preferredLayout === 'pro' && !fallbackBannerDismissed"
+          class="co-fallback-banner"
+          role="status"
+        >
+          <span>当前窗口较窄，已临时切换为标准布局；拉宽窗口后将自动恢复你的专业模式偏好。</span>
+          <button
+            type="button"
+            class="co-btn co-tool"
+            aria-label="关闭提示"
+            @click="fallbackBannerDismissed = true"
+          >
+            <PhX :size="14" />
+          </button>
+        </div>
+        <div v-if="ready" class="co-workspace-host">
           <input
             ref="folderInput"
             hidden
@@ -3060,35 +3426,6 @@ const clock = (time: number) =>
             aria-label="选择短剧工程"
             @change="importProject(projectInput?.files?.[0])"
           />
-          <ColabOneDramaDirector
-            v-if="!home && allowExternal"
-            v-show="!panel"
-            :key="p.id"
-            :open="directorOpen"
-            :active="!!directorRun"
-            :provider="textProvider ? names[textProvider] : ''"
-            :messages="p.director?.messages || []"
-            :reports="directorReports"
-            :busy="busy"
-            :can-shoot="canShoot"
-            :score-choice="
-              !count || (p.step !== 1 && p.step !== 2)
-                ? (p.scoreMode ?? 'auto')
-                : undefined
-            "
-            :score-outdated="scoreOutdated"
-            :can-review="!!draft"
-            :has-shots="!!count || !!p.story.trim()"
-            :has-cast="!!p.roles.length"
-            :previs="nativeStage && !!count && !pendingCut"
-            @stage="stageCurrent('auto')"
-            @toggle="directorOpen = !directorOpen"
-            @score="setScore"
-            @settings="open('settings')"
-            @run="runDirector"
-            @stop="directorRun?.abort()"
-            @seek="directorSeek"
-          />
           <div
             v-if="busy && !directorRun"
             class="co-drama-message"
@@ -3097,6 +3434,7 @@ const clock = (time: number) =>
             <PhArrowsClockwise />{{ busy }}…
             <button
               v-if="stageRun"
+              type="button"
               class="co-btn co-small"
               @click="stageRun?.abort()"
             >
@@ -3104,6 +3442,7 @@ const clock = (time: number) =>
             </button>
             <button
               v-if="batch"
+              type="button"
               class="co-btn co-small"
               :disabled="stopBatch"
               @click="stopBatch = true"
@@ -3120,6 +3459,7 @@ const clock = (time: number) =>
           <div v-if="error" class="co-drama-message is-error" role="alert">
             {{ error }}
             <button
+              type="button"
               class="co-btn co-tool"
               @click="error = ''"
               aria-label="关闭提示"
@@ -3127,77 +3467,2799 @@ const clock = (time: number) =>
               <PhX />
             </button>
           </div>
-          <div :inert="!!busy || undefined">
-            <div v-if="panel" class="co-row co-between co-border">
-              <div class="co-row">
-                <button
-                  class="co-btn co-quiet"
-                  @click="
-                    panel === 'library' && libraryDetails
-                      ? library()
-                      : leavePanel()
-                  "
+          <div
+            class="co-stage-main"
+            :inert="!!busy || isOverlayPanel || undefined"
+          >
+            <div v-if="!(isPro && p.step === 1 && count && s && !['trial', 'audition', 'around'].includes(panel))" class="co-body">
+              <div class="co-space">
+                <div
+                  v-if="['trial', 'audition', 'around'].includes(panel)"
+                  class="co-row co-between co-border"
                 >
-                  <PhCaretLeft />
-                  <template v-if="panel === 'library' && libraryDetails"
-                    >全部角色</template
+                  <div class="co-row">
+                    <button
+                      type="button"
+                      class="co-btn co-quiet"
+                      @click="leavePanel()"
+                    >
+                      <PhCaretLeft />{{
+                        backToLibrary
+                          ? "返回角色库"
+                          : home
+                            ? "返回工程列表"
+                            : "返回创作"
+                      }}
+                    </button>
+                    <h2>{{ activePanelTitle }}</h2>
+                  </div>
+                </div>
+                <ColabOneDramaProjects
+                  v-if="home"
+                  :projects="desk.projects"
+                  :current="desk.current"
+                  :photos="photos"
+                  @create="switchProject()"
+                  @import="projectInput?.click()"
+                  @select="switchProject"
+                  @remove="askDeleteProject"
+                />
+              <section v-else-if="!['trial', 'audition', 'around'].includes(panel) && p.step === 0">
+                <div class="co-row co-between co-hero">
+                  <div>
+                    <h2>选角与定妆</h2>
+                    <p>
+                      {{
+                        p.roles.length
+                          ? p.roles.length +
+                            " 位角色 · " +
+                            p.roles.reduce((n, r) => n + r.photos.length, 0) +
+                            " 张定妆照。点击照片组查看全部。"
+                          : "从角色库选人，或批量导入定妆文件夹。"
+                      }}
+                    </p>
+                  </div>
+                  <div class="co-row co-gap" v-if="p.roles.length">
+                    <button class="co-btn" @click="editRole()">
+                      <PhPlus />添加角色</button
+                    ><button class="co-btn co-quiet" @click="library">
+                      <PhUsers />从角色库选
+                    </button>
+                    <button
+                      class="co-btn co-quiet"
+                      @click="folderInput?.click()"
+                    >
+                      <PhFolderOpen />导入定妆文件夹
+                    </button>
+                  </div>
+                </div>
+                <div v-if="p.roles.length" class="co-castgrid">
+                  <article class="co-actor" v-for="r in p.roles" :key="r.id">
+                    <button class="co-cover" @click="editRole(r)">
+                      <span v-if="photos[r.photos[0]]" class="co-img"
+                        ><img :src="photos[r.photos[0]]" :alt="r.name"
+                      /></span>
+                      <span v-else class="co-blank"><PhUser :size="52" /></span>
+                      <span class="co-cardedit"><PhPencilSimple />人设</span>
+                      <span class="co-caps"
+                        ><strong>{{ r.name }}</strong
+                        ><span>{{
+                          r.personality || r.intro || "补充人物介绍与性格"
+                        }}</span></span
+                      >
+                    </button>
+                    <div class="co-actorfoot">
+                      <button
+                        class="co-faces"
+                        :aria-label="'查看' + r.name + '的全部定妆照'"
+                        @click="viewRole(r)"
+                      >
+                        <span
+                          v-for="key in contactViews(r)"
+                          :key="key"
+                          class="co-img"
+                          ><img :src="photos[key]" alt="" /></span
+                        ><span>{{ r.photos.length }} 张参考图</span>
+                      </button>
+                      <button class="co-btn co-small" @click="audition(r)">
+                        <PhPlay />试镜
+                      </button>
+                    </div>
+                  </article>
+                </div>
+                <div v-else class="co-empty">
+                  <PhUserPlus :size="40" />
+                  <h3>选择出场角色，也可以直接从画面开始</h3>
+                  <div class="co-row">
+                    <button class="co-btn co-primary" @click="editRole()">
+                      <PhPlus />添加角色
+                    </button>
+                    <button class="co-btn" @click="library">
+                      <PhUsers />从角色库选
+                    </button>
+                    <button class="co-btn" @click="folderInput?.click()">
+                      <PhFolderOpen />导入定妆文件夹
+                    </button>
+                  </div>
+                  <button
+                    class="co-btn co-quiet co-small"
+                    @click="projectInput?.click()"
                   >
-                  <template v-else-if="backToLibrary">返回角色库</template>
-                  <template v-else>{{
-                    home ? "返回工程列表" : "返回创作"
-                  }}</template>
-                </button>
-                <h2>{{ panelTitles[panel] }}</h2>
-              </div>
-              <button
-                v-if="panel === 'library' && !galleryId && !libraryDetails"
-                class="co-btn co-small"
-                @click="editRole(undefined, true)"
-              >
-                <PhPlus />添加角色
-              </button>
-              <button
-                v-else-if="panel === 'library' && galleryId"
-                class="co-btn co-small"
-                @click="library"
-              >
-                <PhUsers />全部角色
-              </button>
-            </div>
-            <nav v-else-if="!home" class="co-steps" aria-label="制作流程">
-              <button
-                v-for="({ id, name }, i) in phases"
-                :key="i"
-                :aria-label="name"
-                :aria-current="p.step === id ? 'step' : undefined"
-                :class="{ 'is-now': p.step === id }"
-                :disabled="[4, 2].includes(id) && !count"
-                @click="go(id)"
-              >
-                <b
-                  ><PhCheck
-                    v-if="
-                      i < phases.findIndex((phase) => phase.id === p.step) &&
-                      (id !== 0 || p.roles.length) &&
-                      (id !== 3 || count)
-                    "
-                  /><template v-else>{{ i + 1 }}</template></b
-                >{{ name }}
-              </button>
-            </nav>
-            <div class="co-space">
-              <ColabOneDramaProjects
-                v-if="home && !panel"
-                :projects="desk.projects"
-                :current="desk.current"
-                :photos="photos"
-                @create="switchProject()"
-                @import="projectInput?.click()"
-                @select="switchProject"
-                @remove="askDeleteProject"
-              />
+                    <PhFolderOpen />打开工程
+                  </button>
+                </div>
+                <div class="co-foot">
+                  <span class="co-hint"
+                    >定妆照用于人物参考。首尾帧由你在需要转场时单独指定。</span
+                  ><button class="co-btn co-primary" @click="go(count ? 1 : 3)">
+                    {{
+                      count
+                        ? "返回分镜"
+                        : p.roles.length
+                          ? "下一步，写剧本"
+                          : "先写剧情或传首尾帧"
+                    }}
+                  </button>
+                </div>
+              </section>
               <section
-                v-else-if="panel === 'projects'"
+                v-else-if="!['trial', 'audition', 'around'].includes(panel) && p.step === 3 && count"
+                class="co-stack co-written"
+              >
+                <div class="co-row co-between">
+                  <div>
+                    <h2>分场剧本</h2>
+                    <p>
+                      {{ count }} 镜 · {{ lineCount }} 句对白 ·
+                      {{ total }} 秒。每处修改都同步到对应分镜。
+                    </p>
+                  </div>
+                  <div class="co-row co-gap">
+                    <ASelect
+                      aria-label="按角色筛选剧本"
+                      v-model:value="dialogueRole"
+                      :options="[
+                        { label: '全部角色', value: '' },
+                        ...p.roles.map((r) => ({ label: r.name, value: r.id })),
+                      ]"
+                    />
+                    <button
+                      class="co-btn"
+                      @click="
+                        go(1);
+                        editingStory = true;
+                      "
+                    >
+                      编辑原始剧情
+                    </button>
+                    <button class="co-btn co-primary" @click="go(1)">
+                      查看分镜
+                    </button>
+                  </div>
+                </div>
+                <ColabOneDramaInsert
+                  label="在开头插入"
+                  :photos="photos"
+                  @insert="insert($event, -1)"
+                />
+                <article
+                  class="co-stack co-talkscene"
+                  v-for="(sh, i) in p.shots"
+                  v-show="
+                    !dialogueRole ||
+                    colabOneDramaCast(sh).includes(dialogueRole)
+                  "
+                  :key="sh.id"
+                >
+                  <div class="co-row co-between">
+                    <strong class="co-beat"
+                      ><b>第 {{ i + 1 }} 镜</b>{{ sh.title }}</strong
+                    ><button
+                      class="co-btn co-quiet co-small"
+                      @click="
+                        go(1);
+                        pick(i);
+                      "
+                    >
+                      查看本镜
+                    </button>
+                  </div>
+                  <label class="co-field co-script-scene"
+                    ><span>场景</span
+                    ><input
+                      :aria-label="'第 ' + (i + 1) + ' 镜场景'"
+                      :disabled="sh.locked"
+                      v-model="sh.scene"
+                      maxlength="300"
+                      placeholder="内景 · 地点 · 日夜"
+                  /></label>
+                  <textarea
+                    v-model="sh.desc"
+                    @input="delete sh.music"
+                    :rows="sh.kind === 'card' ? 1 : 2"
+                    :aria-label="'第 ' + (i + 1) + ' 镜动作'"
+                    :maxlength="sh.kind === 'card' ? 80 : 3000"
+                    :disabled="sh.locked"
+                    placeholder="动作与画面"
+                  />
+                  <span class="co-meta" v-if="colabOneDramaCast(sh).length"
+                    >{{ sh.excludeCast ? "画外音" : "出场" }} ·
+                    {{ colabOneDramaCast(sh).map(roleName).join("、") }}</span
+                  >
+                  <ColabOneDramaLines
+                    :plan="p"
+                    :roles="p.roles"
+                    :shot="sh"
+                    :index="i"
+                    :photos="photos"
+                    @rewrite="textProvider ? rewrite(i) : open('settings')"
+                    @library="library"
+                    @checkpoint="checkpoint"
+                    @insert="(kind, at) => insert(kind, i, at)"
+                    @error="fail"
+                  />
+                </article>
+                <div class="co-foot co-end">
+                  <button class="co-btn co-primary" @click="go(1)">
+                    完成对白，查看分镜
+                  </button>
+                </div>
+              </section>
+              <section v-else-if="!['trial', 'audition', 'around'].includes(panel) && (p.step === 1 || p.step === 3)">
+                <button
+                  v-if="compactStory"
+                  class="co-storybox co-story-summary"
+                  aria-label="编辑整段剧情"
+                  @click="editingStory = true"
+                >
+                  <PhFileText /><span>{{ p.story }}</span
+                  ><strong><PhPencilSimple />编辑剧情</strong>
+                </button>
+                <div
+                  v-if="!compactStory"
+                  class="co-row co-between co-hero co-script-intro"
+                >
+                  <div>
+                    <h2>{{ count ? "原始剧情" : "剧本与场次" }}</h2>
+                    <p v-if="!p.roles.length">
+                      可以直接粘贴剧情，没有固定角色也能拍。
+                    </p>
+                    <p v-else-if="textProvider">
+                      粘贴整段剧情，AI 会按角色性格自动编排分镜和台词。
+                    </p>
+                    <p v-else>
+                      可直接粘贴现成剧本，空行换镜，用「角色名：台词」标明对白。
+                    </p>
+                  </div>
+                  <div class="co-row co-gap">
+                    <input
+                      ref="scriptInput"
+                      hidden
+                      type="file"
+                      accept="text/plain,.txt"
+                      @change="importText"
+                    />
+                    <button
+                      class="co-btn co-small co-quiet"
+                      @click="scriptInput?.click()"
+                    >
+                      <PhUploadSimple />导入 TXT
+                    </button>
+                    <button
+                      class="co-btn co-small"
+                      :class="{ 'is-chosen': p.autoCamera }"
+                      :aria-pressed="!!p.autoCamera"
+                      title="拆分剧本时，按镜头内容安排景别、摄影机运动和构图"
+                      @click="p.autoCamera = !p.autoCamera"
+                    >
+                      <PhCheck v-if="p.autoCamera" /><PhVideoCamera
+                        v-else
+                      />自动设计镜头
+                    </button>
+                    <button
+                      class="co-btn co-small co-quiet"
+                      @click="open('projects')"
+                    >
+                      {{ p.format }} · {{ p.style }}<PhPencilSimple />
+                    </button>
+                  </div>
+                </div>
+                <section v-if="!compactStory" class="co-storybox">
+                  <p v-if="count" class="co-hint">
+                    重新编排会重建分镜。只改一句台词或一场动作时，可直接编辑分场剧本。
+                  </p>
+                  <textarea
+                    v-model="p.story"
+                    :rows="count ? 4 : 7"
+                    maxlength="40000"
+                    aria-label="整段剧情"
+                    placeholder="粘贴完整剧情或现成剧本。可用「内景 · 会客室 · 夜」分场，空行换镜。角色名后加冒号即可写入指定台词。"
+                    @paste="pasteStory"
+                  />
+                  <div class="co-row co-between co-storytools">
+                    <div class="co-row co-gap co-cast-tags">
+                      <button
+                        class="co-person co-personality"
+                        v-for="r in p.roles"
+                        :key="r.id"
+                        @click="editRole(r)"
+                      >
+                        <span v-if="photos[r.photos[0]]" class="co-img"
+                          ><img :src="photos[r.photos[0]]" alt="" /></span
+                        ><span class="co-blank" v-else><PhUser /></span>
+                        <strong>{{ r.name }}</strong><span>{{
+                          r.personality.slice(0, 10) || "设定性格"
+                        }}</span
+                        ><PhPencilSimple />
+                      </button>
+                    </div>
+                    <div class="co-row co-gap">
+                      <button
+                        v-if="!p.story && !count"
+                        class="co-btn co-quiet co-small"
+                        @click="loadExample"
+                      >
+                        试试示例
+                      </button>
+                      <button
+                        v-if="p.story"
+                        class="co-btn co-quiet co-small"
+                        @click="
+                          checkpoint();
+                          p.story = '';
+                        "
+                      >
+                        清空
+                      </button>
+                      <button
+                        v-if="count && p.story.trim()"
+                        class="co-btn co-small co-quiet"
+                        @click="editingStory = false"
+                      >
+                        收起剧情
+                      </button>
+                      <button
+                        v-if="p.story.trim()"
+                        class="co-btn co-small"
+                        @click="arrange(false)"
+                      >
+                        按原文分镜
+                      </button>
+                      <button
+                        v-if="textProvider"
+                        class="co-btn co-ai co-small"
+                        :disabled="!p.story.trim()"
+                        @click="arrange()"
+                      >
+                        <PhSparkle />{{ count ? "重新编排" : "AI 编排" }}
+                      </button>
+                      <button
+                        v-else-if="allowExternal"
+                        class="co-btn co-small co-ai"
+                        @click="open('settings')"
+                      >
+                        <PhSparkle />设置 AI 编排
+                      </button>
+                    </div>
+                  </div>
+                  <p v-if="p.autoCamera" class="co-hint">
+                    自动拆镜会结合人物调度，给出景别和拍摄手法。可在分镜阶段逐镜修改。
+                  </p>
+                  <span v-if="textProvider && !count" class="co-hint"
+                    >首次粘贴或导入会把剧情与文字人设发送至{{
+                      names[textProvider]
+                    }}。可在创作设置中关闭。</span
+                  >
+                </section>
+                <div v-if="!count" class="co-frame-start co-stack">
+                  <div class="co-row co-between">
+                    <div>
+                      <h3>从画面开始</h3>
+                      <p>需要衔接场景时，可单独指定首帧或尾帧。</p>
+                    </div>
+                    <button class="co-btn co-small" @click="insert('shot', -1)">
+                      <PhPencilSimple />手动写分镜
+                    </button>
+                  </div>
+                  <ColabOneDramaFrames
+                    :photos="photos"
+                    :allow-external="allowExternal"
+                    @upload="loadFrames"
+                    @update="setFrames"
+                  />
+                </div>
+                <template v-else-if="s">
+                  <div class="co-row co-between co-arranged">
+                    <div class="co-row co-gap">
+                      <h3><PhFilmSlate />分镜与对白</h3>
+                      <span class="co-meta"
+                        >{{ count }} 镜 · {{ lineCount }} 句对白 ·
+                        {{ total }} 秒</span
+                      >
+                    </div>
+                    <div class="co-row co-gap">
+                      <button
+                        type="button"
+                        class="co-btn co-small"
+                        :class="{ 'is-chosen': camerasOpen }"
+                        :aria-expanded="camerasOpen"
+                        @click="camerasOpen = !camerasOpen"
+                      >
+                        <PhVideoCamera />摄影设计
+                      </button>
+                      <button
+                        type="button"
+                        class="co-btn co-quiet co-small"
+                        @click="go(3)"
+                      >
+                        <PhFileText />全剧对白
+                      </button>
+                      <button
+                        type="button"
+                        class="co-btn co-quiet co-small"
+                        @click="go(4)"
+                      >
+                        查看场记单
+                      </button>
+                    </div>
+                  </div>
+                  <ColabOneDramaScore
+                    :plan="p"
+                    :disabled="!!busy || !!pendingCut"
+                    :outdated="scoreOutdated"
+                    :upgrade="!share && !needsUpgrade"
+                    @upgrade="emit('upgrade')"
+                    @change="setScore"
+                    @seek="seek"
+                  />
+                  <div v-if="unconfirmed.length" class="co-row co-gap">
+                    <strong>白模待确认</strong>
+                    <button
+                      v-for="index in unconfirmed"
+                      :key="index"
+                      type="button"
+                      class="co-btn co-small"
+                      :disabled="!!busy"
+                      @click="showStage(index)"
+                    >
+                      第 {{ index + 1 }} 镜
+                    </button>
+                  </div>
+                  <ColabOneDramaCameras
+                    v-if="camerasOpen"
+                    :key="s.id"
+                    :shots="p.shots"
+                    :index="p.index"
+                    @apply="applyCameras"
+                    @close="camerasOpen = false"
+                  />
+                  <div
+                    v-else-if="textProvider && framed.length > 1"
+                    class="co-row co-between co-drama-batch"
+                  >
+                    <span class="co-hint"
+                      >只改有首尾帧且未锁定的画面描述。每镜向{{
+                        names[textProvider]
+                      }}发送一次图片和剧情。</span
+                    >
+                    <button
+                      type="button"
+                      class="co-btn co-small co-ai"
+                      @click="inferFrames(true)"
+                    >
+                      <PhSparkle />一起推演 {{ framed.length }} 镜
+                    </button>
+                  </div>
+                  <!-- Top compact horizontal filmstrip (moved up from page bottom) -->
+                  <div class="co-stack co-drama-timeline is-top">
+                    <div class="co-row co-between">
+                      <div class="co-row co-gap">
+                        <h3>镜头顺序</h3>
+                        <span class="co-meta"
+                          >第 {{ p.index + 1 }} / {{ count }} 镜</span
+                        >
+                      </div>
+                      <div class="co-row co-gap">
+                        <button
+                          type="button"
+                          class="co-btn co-tool"
+                          :disabled="!p.index || s.locked"
+                          aria-label="前移一镜"
+                          title="向左前移一镜"
+                          @click="move(-1)"
+                        >
+                          <PhCaretLeft />
+                        </button>
+                        <button
+                          type="button"
+                          class="co-btn co-tool"
+                          :disabled="p.index === count - 1 || s.locked"
+                          aria-label="后移一镜"
+                          title="向右后移一镜"
+                          @click="move(1)"
+                        >
+                          <PhCaretRight />
+                        </button>
+                        <button
+                          type="button"
+                          class="co-btn co-tool"
+                          aria-label="复制本镜"
+                          title="复制本镜"
+                          @click="duplicate"
+                        >
+                          <PhCopy />
+                        </button>
+                        <button
+                          type="button"
+                          class="co-btn co-tool"
+                          aria-label="删除本镜"
+                          title="删除本镜"
+                          :disabled="s.locked"
+                          @click="remove"
+                        >
+                          <PhTrash />
+                        </button>
+                        <button
+                          type="button"
+                          class="co-btn co-small"
+                          @click="insert('shot')"
+                        >
+                          <PhPlus />加一镜
+                        </button>
+                      </div>
+                    </div>
+                    <div class="co-strip">
+                      <button
+                        v-for="(sh, i) in p.shots"
+                        :key="sh.id"
+                        type="button"
+                        class="co-thumb"
+                        :class="{ 'is-current': p.index === i }"
+                        :aria-label="'第 ' + (i + 1) + ' 镜 ' + sh.title"
+                        :aria-pressed="p.index === i"
+                        @click="seek(i)"
+                      >
+                        <ColabOneDramaCastPreview
+                          v-if="ensemble(sh)"
+                          :shot="sh"
+                          :roles="p.roles"
+                          :photos="photos"
+                        />
+                        <span class="co-img" v-else-if="previewPhoto(sh)"
+                          ><img :src="previewPhoto(sh)" alt=""
+                        /></span>
+                        <span class="co-title-frame" v-else
+                          ><span>{{
+                            sh.kind === "card" ? sh.desc : sh.title
+                          }}</span></span
+                        >
+                        <span class="co-idx">{{
+                          String(i + 1).padStart(2, "0")
+                        }}</span>
+                        <span
+                          v-if="sh.review"
+                          class="co-review-flag"
+                          :class="{ 'is-good': sh.review === 'retain' }"
+                        >
+                          {{ sh.review === "retain" ? "选用" : "待重拍" }}
+                        </span>
+                        <span class="co-sec"
+                          ><PhLock v-if="sh.locked" />{{ sh.seconds }}s</span
+                        >
+                      </button>
+                    </div>
+                  </div>
+                  <div class="co-editpair co-written" :key="s.id">
+                    <!-- Left Column: Pure Story, Scene, Cast & Dialogue (Never buried under accordions!) -->
+                    <div class="co-stack co-shot-story-col">
+                      <div class="co-row co-between">
+                        <strong class="co-beat"
+                          ><b>第 {{ p.index + 1 }} 镜</b>{{ s.title }}</strong
+                        >
+                        <div v-if="count > 1" class="co-row co-gap co-shot-nav">
+                          <button
+                            type="button"
+                            class="co-btn co-small"
+                            :disabled="!p.index"
+                            @click="seek(p.index - 1)"
+                          >
+                            上一镜
+                          </button>
+                          <button
+                            type="button"
+                            class="co-btn co-small"
+                            :disabled="p.index === count - 1"
+                            @click="seek(p.index + 1)"
+                          >
+                            下一镜
+                          </button>
+                        </div>
+                        <button
+                          v-if="s.locked"
+                          type="button"
+                          class="co-btn co-small co-quiet"
+                          @click="
+                            checkpoint();
+                            s.locked = false;
+                          "
+                        >
+                          <PhLock />解锁
+                        </button>
+                        <button
+                          v-else
+                          type="button"
+                          class="co-btn co-small"
+                          :class="{ 'is-chosen': advanced }"
+                          :aria-expanded="advanced"
+                          @click="advanced = !advanced"
+                        >
+                          <PhSlidersHorizontal />{{
+                            advanced ? "收起调整" : "调整本镜"
+                          }}
+                        </button>
+                      </div>
+                      <fieldset class="co-stack" :disabled="s.locked">
+                        <div v-if="s.kind !== 'shot'" class="co-row co-between">
+                          <strong>{{ colabOneDramaKinds[s.kind] }}</strong>
+                          <ASelect
+                            v-if="s.kind === 'reaction'"
+                            :disabled="s.locked"
+                            v-model:value="s.cast[0]"
+                            aria-label="反应角色"
+                            :options="roleOptions"
+                          />
+                          <ASelect
+                            :disabled="s.locked"
+                            v-model:value="s.seconds"
+                            aria-label="过场时长"
+                            :options="durations"
+                          />
+                        </div>
+                        <label
+                          v-if="s.kind !== 'card'"
+                          class="co-field co-script-scene"
+                          ><span>场景</span>
+                          <input
+                            v-model="s.scene"
+                            @input="delete s.music"
+                            maxlength="300"
+                            aria-label="场次与地点"
+                            placeholder="场次 · 内外景 · 地点 · 日夜"
+                          />
+                        </label>
+                        <textarea
+                          id="co-drama-desc"
+                          class="co-written-desc"
+                          :maxlength="s.kind === 'card' ? 80 : 3000"
+                          :rows="s.kind === 'card' ? 1 : 3"
+                          :placeholder="
+                            s.kind === 'card'
+                              ? '例如，三年后'
+                              : s.kind === 'cutaway'
+                                ? '例如，空荡的站台上，末班列车缓缓驶离。'
+                                : colabOneDramaFramePrompt(s) ||
+                                  '写下这一镜的画面和动作'
+                          "
+                          :aria-label="
+                            s.kind === 'card' ? '时间字幕' : '本镜画面'
+                          "
+                          v-model="s.desc"
+                          @input="delete s.music"
+                        />
+                        <div
+                          v-if="s.kind === 'shot' && p.roles.length"
+                          class="co-row co-gap co-frame-cast"
+                        >
+                          <span class="co-meta">出场</span>
+                          <button
+                            v-for="a in p.roles"
+                            :key="a.id"
+                            type="button"
+                            class="co-btn co-small"
+                            :class="{
+                              'is-chosen':
+                                !s.excludeCast &&
+                                colabOneDramaCast(s).includes(a.id),
+                            }"
+                            :disabled="
+                              !s.excludeCast &&
+                              s.lines.some((l) => l.who === a.id)
+                            "
+                            @click="
+                              checkpoint();
+                              if (s.excludeCast) s.cast = [];
+                              delete s.excludeCast;
+                              s.cast = s.cast.includes(a.id)
+                                ? s.cast.filter((id) => id !== a.id)
+                                : [...s.cast, a.id];
+                            "
+                          >
+                            {{ a.name }}
+                          </button>
+                          <button
+                            type="button"
+                            class="co-btn co-small"
+                            :aria-pressed="!!s.excludeCast"
+                            :class="{ 'is-chosen': s.excludeCast }"
+                            @click="
+                              checkpoint();
+                              if (s.excludeCast) delete s.excludeCast;
+                              else s.excludeCast = true;
+                            "
+                          >
+                            <PhCheck v-if="s.excludeCast" />角色不出镜
+                          </button>
+                          <span class="co-hint" v-if="s.excludeCast">{{
+                            s.lines.length
+                              ? "保留画外音，不带入角色照片。"
+                              : "只按画面拍摄。"
+                          }}</span>
+                        </div>
+                      </fieldset>
+                      <ColabOneDramaLines
+                        :plan="p"
+                        :roles="p.roles"
+                        :shot="s"
+                        :index="p.index"
+                        :photos="photos"
+                        @rewrite="
+                          textProvider ? rewrite(p.index) : open('settings')
+                        "
+                        @library="library"
+                        @checkpoint="checkpoint"
+                        @insert="(kind, at) => insert(kind, p.index, at)"
+                        @error="fail"
+                      />
+                    </div>
+                    <!-- Right Column: Visual Monitor + Structured Technical Controls -->
+                    <div class="co-stack co-shot-right">
+                      <button
+                        type="button"
+                        class="co-still"
+                        :class="{ 'is-anchored': s.firstFrame || s.lastFrame }"
+                        aria-label="试演这一镜"
+                        @click="rehearse('trial')"
+                      >
+                        <span class="co-title-frame" v-if="s.kind === 'card'"
+                          ><span>{{ s.desc }}</span></span
+                        >
+                        <ColabOneDramaCastPreview
+                          v-else-if="ensemble(s)"
+                          :shot="s"
+                          :roles="p.roles"
+                          :photos="photos"
+                        />
+                        <span class="co-img" v-else-if="previewPhoto(s)"
+                          ><img :src="previewPhoto(s)" alt=""
+                        /></span>
+                        <span v-else class="co-title-frame"
+                          ><span>{{ s.title }}</span></span
+                        >
+                        <span class="co-film-tag"
+                          >镜 {{ p.index + 1 }}　条 {{ s.take
+                          }}{{
+                            s.firstFrame
+                              ? " · 首帧"
+                              : s.lastFrame
+                                ? " · 尾帧"
+                                : ensemble(s)
+                                  ? " · " +
+                                    colabOneDramaCast(s).length +
+                                    " 人出场"
+                                  : ""
+                          }}</span
+                        >
+                        <span class="co-bigplay"
+                          ><PhPlay weight="fill" :size="22"
+                        /></span>
+                        <span class="co-staticline">{{
+                          s.lines[0]?.text
+                        }}</span>
+                      </button>
+                      <div class="co-row co-between">
+                        <button
+                          v-if="s.kind !== 'card'"
+                          type="button"
+                          class="co-btn co-small co-quiet"
+                          @click="openViews()"
+                        >
+                          <PhImage />{{ selectedImageCount }}
+                          张参考图
+                        </button>
+                        <span class="co-meta" :title="s.camera"
+                          >{{
+                            s.kind === "card"
+                              ? "淡入淡出"
+                              : s.frame +
+                                " · " +
+                                (colabOneDramaCameraFor(s)?.name || s.camera)
+                          }}
+                          · {{ s.seconds }} 秒</span
+                        >
+                      </div>
+                      <div
+                        v-if="
+                          s.setup?.angle ||
+                          s.setup?.composition ||
+                          s.setup?.focus ||
+                          s.setup?.lens
+                        "
+                        class="co-meta"
+                      >
+                        {{
+                          [
+                            s.setup.angle,
+                            s.setup.composition,
+                            s.setup.lens,
+                            s.setup.focus,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        }}
+                      </div>
+                      <div class="co-row co-gap">
+                        <input
+                          ref="shotInput"
+                          type="file"
+                          hidden
+                          accept="image/png,image/jpeg,image/webp"
+                          @change="readPhotos(shotInput?.files || null, true)"
+                        />
+                        <button
+                          v-if="s.kind !== 'card'"
+                          type="button"
+                          :disabled="s.locked"
+                          class="co-btn co-small"
+                          @click="shotInput?.click()"
+                        >
+                          <PhUploadSimple />{{
+                            s.image ? "替换构图" : "传构图"
+                          }}
+                        </button>
+                        <button
+                          v-if="s.image"
+                          type="button"
+                          :disabled="s.locked"
+                          class="co-btn co-tool"
+                          aria-label="移除构图"
+                          @click="
+                            checkpoint();
+                            s.image = '';
+                            delete s.direction;
+                          "
+                        >
+                          <PhX />
+                        </button>
+                        <button
+                          type="button"
+                          class="co-btn co-small"
+                          @click="rehearse('around')"
+                        >
+                          <PhPlay />连看前后
+                        </button>
+                        <button
+                          type="button"
+                          class="co-btn co-small"
+                          @click="rehearse('trial')"
+                        >
+                          试演本镜
+                        </button>
+                      </div>
+                      <div class="co-h3-check" v-if="s.kind !== 'card'">
+                        <div class="co-row co-between">
+                          <b>{{
+                            s.motion?.enabled
+                              ? "H3 · 运动参考"
+                              : refs.length || s.image
+                                ? "H3 · 多参考"
+                                : s.firstFrame || s.lastFrame
+                                  ? "H3 · 关键帧"
+                                  : "H3 · 文生视频"
+                          }}</b>
+                          <button
+                            type="button"
+                            class="co-btn co-quiet co-small"
+                            @click="go(4)"
+                          >
+                            {{
+                              colabOneDramaDirection(s, p)
+                                ? "拍摄指令就绪"
+                                : "检查拍摄指令"
+                            }}
+                          </button>
+                        </div>
+                        <p v-if="s.review === 'retake'">
+                          场记已标为待重拍。{{ s.memo }}
+                        </p>
+                        <p v-if="actionNotes && action?.pace === '迅速'">
+                          {{
+                            action.drop
+                              ? "随警示立即下蹲，不等台词说完。"
+                              : "动作跟随信号立即开始，按实速完成。"
+                          }}
+                        </p>
+                        <button
+                          v-if="riskPhoto && !s.locked"
+                          type="button"
+                          class="co-btn co-small co-review-ref-alert"
+                          @click="
+                            openViews(
+                              riskPhoto.role.id,
+                              p.index,
+                              riskPhoto.photo,
+                            )
+                          "
+                        >
+                          <PhImage />检查{{
+                            riskPhoto.role.name
+                          }}的参考照，避免带入原图道具
+                        </button>
+                        <p
+                          v-if="
+                            state.runtime.state === 'ready' &&
+                            (!supportsViewHints ||
+                              (!supportsLineCue &&
+                                colabOneDramaLineCue(
+                                  s,
+                                  colabOneDramaDirection(s, p) ?? null,
+                                ))) &&
+                            !needsUpgrade
+                          "
+                        >
+                          当前设备使用旧版拍摄服务。{{
+                            !supportsViewHints
+                              ? "更新后可识别定妆角度并优化采样。"
+                              : "更新后可按指定时机安排首句台词。"
+                          }}
+                          <button
+                            v-if="!share"
+                            type="button"
+                            @click="emit('upgrade')"
+                            class="co-btn co-small"
+                          >
+                            热更新
+                          </button>
+                        </p>
+                      </div>
+                      <p
+                        class="co-hint"
+                        v-if="
+                          s.kind !== 'card' &&
+                          !s.motion?.enabled &&
+                          !selectedImageCount
+                        "
+                      >
+                        当前按文字拍摄。人物照片或场景构图能帮助保持画面一致。
+                      </p>
+                      <fieldset class="co-stack co-shot-tech-panel" :disabled="s.locked">
+                        <div class="co-stack co-callout" v-if="advanced">
+                          <label class="co-field"
+                            ><span>镜头名</span
+                            ><input
+                              v-model="s.title"
+                              @input="delete s.music"
+                              maxlength="60"
+                          /></label>
+                          <template v-if="s.kind !== 'card'">
+                            <div class="co-row co-gap">
+                              <div class="co-field">
+                                <span>时长</span>
+                                <ASelect
+                                  :disabled="s.locked"
+                                  aria-label="镜头时长"
+                                  v-model:value="s.seconds"
+                                  :options="durations"
+                                />
+                              </div>
+                            </div>
+                            <ColabOneDramaBeats
+                              :key="s.id + '-beats'"
+                              :shot="s"
+                              :roles="p.roles"
+                              @checkpoint="checkpoint"
+                            />
+                            <ColabOneDramaSetup
+                              :plan="p"
+                              :key="s.id"
+                              :shot="s"
+                              :previous="p.shots[p.index - 1]"
+                              @checkpoint="checkpoint"
+                            />
+                            <details class="co-notes">
+                              <summary>场记与接戏 · 第 {{ s.take }} 条</summary>
+                              <div class="co-stack">
+                                <p
+                                  v-if="
+                                    p.index && p.shots[p.index - 1].continuity
+                                  "
+                                >
+                                  上镜结束　{{
+                                    p.shots[p.index - 1].continuity
+                                  }}
+                                </p>
+                                <label class="co-field"
+                                  ><span>接戏说明</span
+                                  ><textarea
+                                    v-model="s.continuity"
+                                    maxlength="500"
+                                    rows="2"
+                                    placeholder="站位、光线、眼神、道具或动作的衔接"
+                                  />
+                                </label>
+                                <label class="co-field"
+                                  ><span>环境声</span
+                                  ><input
+                                    v-model="s.sound"
+                                    @input="delete s.music"
+                                    maxlength="500"
+                                    placeholder="雨声、列车驶过的声音"
+                                /></label>
+                              </div>
+                            </details>
+                            <div class="co-stack co-instruction">
+                              <div class="co-row co-between">
+                                <strong>H3 拍摄指令</strong>
+                                <button
+                                  type="button"
+                                  class="co-btn co-ai co-small"
+                                  v-if="textProvider || allowExternal"
+                                  @click="prepareDirections(s)"
+                                >
+                                  <PhSparkle />{{
+                                    !textProvider
+                                      ? "设置文字服务"
+                                      : colabOneDramaDirection(s, p)
+                                        ? "细化本镜指令"
+                                        : "编写本镜指令"
+                                  }}
+                                </button>
+                              </div>
+                              <div class="co-row co-gap">
+                                <button
+                                  type="button"
+                                  class="co-btn co-small"
+                                  :class="{ 'is-chosen': autoCraft }"
+                                  :aria-pressed="autoCraft"
+                                  :disabled="s.locked"
+                                  @click="toggleCraft"
+                                >
+                                  自动补充摄影指导
+                                </button>
+                                <small class="co-hint">{{
+                                  autoCraft
+                                    ? "按本镜景别、机位与调度编写，直接随片提交。"
+                                    : "保留原摄影说明。"
+                                }}</small>
+                              </div>
+                              <details
+                                v-if="
+                                  colabOneDramaDirection(s, p) && s.direction
+                                "
+                              >
+                                <summary>查看英文画面与声音说明</summary>
+                                <p>{{ s.direction.action }}</p>
+                                <p v-if="actionNotes">{{ actionNotes }}</p>
+                                <p>{{ s.direction.ambience }}</p>
+                                <p
+                                  v-for="(v, i) in s.direction.voices"
+                                  :key="i"
+                                >
+                                  第 {{ i + 1 }} 句 · {{ v }}
+                                </p>
+                              </details>
+                              <p v-else>
+                                当前使用本镜原文。{{
+                                  textProvider
+                                    ? "可用 " +
+                                      names[textProvider] +
+                                      " 编写英文摄影和声音说明，只发送文字。"
+                                    : "可在场记单中批量编写英文摄影和声音说明。"
+                                }}对白保留原文。
+                              </p>
+                              <details
+                                v-if="
+                                  actionNotes && !colabOneDramaDirection(s, p)
+                                "
+                              >
+                                <summary>查看摄影与动作指令</summary>
+                                <p>{{ actionNotes }}</p>
+                              </details>
+                            </div>
+                          </template>
+                          <div class="co-row co-between">
+                            <button
+                              type="button"
+                              class="co-btn co-quiet co-small"
+                              @click="
+                                checkpoint();
+                                s.locked = true;
+                                advanced = false;
+                              "
+                            >
+                              <PhLock />锁定</button
+                            ><button
+                              type="button"
+                              class="co-btn co-small"
+                              @click="advanced = false"
+                            >
+                              <PhCheck />完成调整
+                            </button>
+                          </div>
+                        </div>
+                        <details
+                          v-if="s.kind !== 'card'"
+                          class="co-transition-frames"
+                          :open="!!(s.firstFrame || s.lastFrame)"
+                        >
+                          <summary>
+                            场景衔接 · 首尾帧<span>{{
+                              s.firstFrame || s.lastFrame
+                                ? [
+                                    s.firstFrame && "首帧",
+                                    s.lastFrame && "尾帧",
+                                  ]
+                                    .filter(Boolean)
+                                    .join("和") + "已指定"
+                                : "可选"
+                            }}</span>
+                          </summary>
+                          <p class="co-hint">
+                            切换场景或接续上一镜时，手动指定起点或落点。普通镜头留空即可。
+                          </p>
+                          <ColabOneDramaFrames
+                            :shot="s"
+                            :photos="photos"
+                            :previous="p.shots[p.index - 1]?.lastFrame"
+                            :allow-external="allowExternal"
+                            :provider="
+                              textProvider ? names[textProvider] : undefined
+                            "
+                            @upload="loadFrames"
+                            @update="setFrames"
+                            @infer="inferFrames()"
+                            @settings="open('settings')"
+                          />
+                          <button
+                            v-if="s.firstFrame && s.lastFrame"
+                            type="button"
+                            class="co-btn co-small co-quiet"
+                            @click="setFrames()"
+                          >
+                            清除本镜首尾帧
+                          </button>
+                        </details>
+                        <ColabOneDramaMotion
+                          v-if="s.kind !== 'card'"
+                          :key="s.id"
+                          :shot="s"
+                          :plan="p"
+                          :photos="photos"
+                          :outdated="motionOutdated"
+                          :native="nativeStage && !pendingCut"
+                          :ai="!!textProvider"
+                          @stage="stageCurrent($event, p.index)"
+                          @inspect="showStage"
+                          @attach="attachMotion"
+                          @checkpoint="checkpoint"
+                        />
+                      </fieldset>
+                    </div>
+                  </div>
+                  <div class="co-foot">
+                    <span class="co-hint"
+                      >当前第 {{ p.index + 1 }} / {{ count }} 镜 · 总计
+                      {{ clock(total) }}</span
+                    >
+                    <button
+                      type="button"
+                      class="co-btn co-primary"
+                      @click="triggerPrimaryCut"
+                    >
+                      <PhFilmSlate />{{ primaryCutLabel }}
+                    </button>
+                  </div>
+                </template>
+              </section>
+              <ColabOneDramaSheet
+                v-else-if="!['trial', 'audition', 'around'].includes(panel) && p.step === 4 && s"
+                :photos="photos"
+                :plan="p"
+                :has-ai="!!textProvider"
+                :can-export="!share || canDownload"
+                @edit="
+                  go(1);
+                  pick($event);
+                "
+                @review="
+                  pick($event);
+                  go(2);
+                "
+                @refs="openViews('', $event)"
+                @prepare="prepareDirections()"
+                @checkpoint="checkpoint"
+              />
+              <section v-else-if="watchable && frame.sh">
+                <div class="co-row co-between co-hero" v-if="reviewing">
+                  <div>
+                    <h2>
+                      {{
+                        version
+                          ? labels[colabOneDramaVersionKey(version)]
+                          : "检查分镜"
+                      }}
+                    </h2>
+                    <p>
+                      {{ singleReview ? version?.plan.title : p.title }} ·
+                      {{ p.format }} · {{ scenes.length }} 镜 ·
+                      {{ clock(previewDuration) }}
+                      <strong
+                        v-if="version && result && !showingOldTake"
+                        class="co-spark"
+                      >
+                        · {{ colabOneDramaMixLabel(version) }}</strong
+                      >
+                    </p>
+                  </div>
+                  <button class="co-btn co-small" @click="emit('outputs')">
+                    <PhFolderOpen />作品库
+                  </button>
+                </div>
+                <ColabOneDramaScore
+                  v-if="
+                    reviewing && !singleReview && !showingOldTake && !pendingCut
+                  "
+                  :plan="p"
+                  :disabled="!!busy || working"
+                  :outdated="scoreOutdated"
+                  :upgrade="!share && !needsUpgrade"
+                  :remix="remixAction"
+                  :can-remix="canShoot"
+                  :paid="!!result && version?.delivery === 'h3_1080'"
+                  :compare="
+                    otherMix
+                      ? otherMix.scoreMode === 'auto'
+                        ? '对比配乐版'
+                        : '对比原声版'
+                      : undefined
+                  "
+                  @upgrade="emit('upgrade')"
+                  @change="setScore"
+                  @remix="remixVersion"
+                  @compare="otherMix && showVersion(otherMix)"
+                  @seek="seek"
+                />
+                <label
+                  v-if="
+                    reviewing &&
+                    !singleReview &&
+                    !showingOldTake &&
+                    !pendingCut &&
+                    unknownGuide
+                  "
+                  class="co-row co-gap co-keep-audio"
+                >
+                  <input type="checkbox" v-model="reuseAudio" />
+                  <span
+                    >这版沿用初剪原声<small class="co-hint"
+                      >旧工程未记录此项。请按拍摄时的设置匹配分镜缓存。</small
+                    ></span
+                  >
+                </label>
+                <div class="co-review">
+                  <div>
+                    <div class="co-screen">
+                      <video
+                        v-if="movieUrl && reviewing"
+                        :src="movieUrl"
+                        ref="video"
+                        :key="movieUrl"
+                        playsinline
+                        controls
+                        preload="metadata"
+                        @timeupdate="timeUpdate"
+                        @ended="timeUpdate"
+                        @seeking="timeUpdate"
+                        @loadedmetadata="resumeVideo"
+                        @error="
+                          movieError = '无法播放该版本，请在作品库中打开。'
+                        "
+                      ></video>
+                      <template v-else>
+                        <button
+                          class="co-drama-monitor"
+                          :class="{
+                            'is-anchored':
+                              frame.sh.firstFrame || frame.sh.lastFrame,
+                          }"
+                          @click="play"
+                          :aria-label="playing ? '暂停预演' : '播放预演'"
+                        >
+                          <span
+                            v-if="frame.sh.kind === 'card'"
+                            class="co-title-frame"
+                            >{{ frame.sh.desc }}</span
+                          >
+                          <video
+                            v-else-if="frame.sh.motion"
+                            ref="rehearsal"
+                            :key="frame.sh.id"
+                            :src="photos[frame.sh.motion.key]"
+                            playsinline
+                            muted
+                            preload="auto"
+                            @loadeddata="syncRehearsal"
+                          />
+                          <ColabOneDramaCastPreview
+                            v-else-if="ensemble(frame.sh)"
+                            :shot="frame.sh"
+                            :roles="p.roles"
+                            :photos="photos"
+                          />
+                          <img
+                            v-else-if="previewPhoto(frame.sh, frame.progress)"
+                            :src="previewPhoto(frame.sh, frame.progress)"
+                            alt=""
+                          />
+                          <span v-else>{{
+                            frame.sh.desc || frame.sh.title
+                          }}</span>
+                          <span class="co-film-tag"
+                            >{{ frame.sh.motion ? "白模预演" : "参考图预演"
+                            }}{{
+                              frame.sh.motion
+                                ? ""
+                                : frame.sh.lastFrame && frame.progress >= 0.5
+                                  ? " · 尾帧"
+                                  : frame.sh.firstFrame && frame.progress < 0.5
+                                    ? " · 首帧"
+                                    : ""
+                            }}</span
+                          ><span class="co-staticline">{{
+                            frame.caption
+                          }}</span>
+                          <span class="co-bigplay" v-if="!playing"
+                            ><PhPlay weight="fill"
+                          /></span>
+                        </button>
+                        <div class="co-transport">
+                          <button
+                            class="co-btn co-tool"
+                            @click="play"
+                            :aria-label="playing ? '暂停' : '播放'"
+                          >
+                            <PhPause v-if="playing" /><PhPlay v-else />
+                          </button>
+                          {{ clock(previewTime)
+                          }}<input
+                            type="range"
+                            aria-label="预演进度"
+                            :max="previewDuration"
+                            min="0"
+                            step=".1"
+                            v-model.number="previewTime"
+                            @input="!panel && !singleReview && pick(frame.i)"
+                          />{{ clock(previewDuration) }}
+                        </div>
+                      </template>
+                    </div>
+                    <p class="co-meta" v-if="movieError">{{ movieError }}</p>
+                    <div
+                      v-if="reviewing && result && !singleReview && s"
+                      class="co-row co-gap co-shot-playback"
+                    >
+                      <button
+                        class="co-btn co-small"
+                        :disabled="!movieUrl"
+                        @click="replayShot"
+                      >
+                        <PhPlay />重看本镜
+                      </button>
+                      <button
+                        class="co-btn co-small"
+                        :aria-pressed="loopIndex === p.index"
+                        :class="{ 'is-chosen': loopIndex === p.index }"
+                        :disabled="!movieUrl"
+                        @click="toggleLoop"
+                      >
+                        <PhArrowsClockwise />单镜循环
+                      </button>
+                      <button
+                        class="co-btn co-small"
+                        :disabled="!movieUrl"
+                        :aria-expanded="inspectFrames"
+                        :class="{ 'is-chosen': inspectFrames }"
+                        @click="toggleFrames"
+                      >
+                        逐帧检查
+                      </button>
+                      <button
+                        v-if="previousTake"
+                        class="co-btn co-small"
+                        :class="{ 'is-chosen': showingOldTake }"
+                        :aria-pressed="showingOldTake"
+                        @click="compareTake"
+                      >
+                        {{ showingOldTake ? "回到当前条" : "对比上一条" }}
+                      </button>
+                    </div>
+                    <div
+                      v-if="
+                        inspectFrames &&
+                        reviewing &&
+                        movieUrl &&
+                        s &&
+                        !singleReview
+                      "
+                      class="co-row co-gap co-frame-step"
+                      role="group"
+                      aria-label="本镜逐帧检查"
+                    >
+                      <button
+                        class="co-btn co-small"
+                        :disabled="frameCheck.index === 0"
+                        @click="stepFrame(-1)"
+                      >
+                        前一帧
+                      </button>
+                      <span class="co-meta"
+                        >本镜 {{ (frameCheck.index / 24).toFixed(2) }} 秒 ·
+                        {{ frameCheck.index + 1 }} /
+                        {{ frameCheck.total }} 帧</span
+                      >
+                      <button
+                        class="co-btn co-small"
+                        :disabled="frameCheck.index === frameCheck.total - 1"
+                        @click="stepFrame(1)"
+                      >
+                        后一帧
+                      </button>
+                    </div>
+                    <ColabOneDramaBeatStrip
+                      v-if="
+                        movieUrl &&
+                        reviewing &&
+                        !showingOldTake &&
+                        (s || singleReview)
+                      "
+                      :shot="singleReview ? frame.sh : s"
+                      :enabled="true"
+                      :current-time="singleReview ? undefined : currentShotReviewTime"
+                      @seek="seekBeat"
+                    />
+                    <div
+                      class="co-row co-between"
+                      v-if="reviewing && displayedOutput"
+                    >
+                      <span class="co-meta">{{
+                        displayedOutput.filename
+                      }}</span>
+                      <button
+                        v-if="alternate && !showingOldTake"
+                        class="co-btn co-small"
+                        title="在同一时间点切换画质"
+                        @click="showVersion(alternate)"
+                      >
+                        <PhArrowsClockwise />{{
+                          alternate.pass === "draft" ? "对比初剪" : "对比正式版"
+                        }}
+                      </button>
+                      <button
+                        class="co-btn co-small"
+                        v-if="canDownload"
+                        @click="download"
+                      >
+                        <PhDownloadSimple />保存视频
+                      </button>
+                    </div>
+                    <p v-if="!movieUrl" class="co-meta">
+                      白模、参考图和字幕仅用于检查节奏，不占用 GPU。
+                    </p>
+                  </div>
+                  <div v-if="panel === 'audition'" class="co-stack">
+                    <h2>{{ actor.name }}</h2>
+                    <p>{{ actor.personality }}</p>
+                    <label class="co-field"
+                      ><span>试镜台词</span
+                      ><textarea
+                        v-model="auditionText"
+                        maxlength="200"
+                        rows="3"
+                      />
+                    </label>
+                    <div class="co-row co-gap">
+                      <button
+                        v-for="name in ['自然', '温柔', '克制', '激动']"
+                        :key="name"
+                        class="co-btn co-small"
+                        :class="{ 'is-chosen': acting === name }"
+                        @click="acting = name"
+                      >
+                        {{ name }}
+                      </button>
+                    </div>
+                    <div class="co-photogrid">
+                      <button
+                        class="co-imagepick"
+                        v-for="(key, i) in actor.photos"
+                        :key="key"
+                        :class="{ 'is-current': selectedPic === i }"
+                        :aria-label="'试镜照片 ' + (i + 1)"
+                        @click="selectedPic = i"
+                      >
+                        <span class="co-img"
+                          ><img :src="photos[key]" alt=""
+                        /></span>
+                      </button>
+                    </div>
+                    <button class="co-btn" @click="editRole(actor)">
+                      编辑人设
+                    </button>
+                  </div>
+                  <div class="co-stack" v-else>
+                    <div
+                      v-if="reviewing && version && !result"
+                      class="co-stack co-callout"
+                      role="status"
+                    >
+                      <strong>{{ cutStatus }}</strong>
+                      <progress
+                        v-if="working"
+                        max="1"
+                        :value="task?.progress || 0"
+                      ></progress>
+                      <p>
+                        {{
+                          task?.error ||
+                          task?.message ||
+                          "可以先回到工作流，稍后从作品库查看。"
+                        }}
+                      </p>
+                      <div class="co-row co-gap">
+                        <button
+                          v-if="working"
+                          class="co-btn co-small"
+                          @click="emit('cancel', version.task)"
+                        >
+                          取消任务
+                        </button>
+                        <button
+                          v-else
+                          class="co-btn co-small"
+                          @click="emit('sync')"
+                        >
+                          刷新
+                        </button>
+                        <button
+                          v-if="!working && remixSource"
+                          class="co-btn co-small"
+                          @click="showVersion(remixSource)"
+                        >
+                          返回原版
+                        </button>
+                        <button
+                          class="co-btn co-quiet co-small"
+                          @click="go(count ? 1 : 0)"
+                        >
+                          返回分镜
+                        </button>
+                      </div>
+                    </div>
+                    <div v-if="singleReview" class="co-stack co-callout">
+                      <h3>{{ version?.plan.title }}</h3>
+                      <p>{{ frame.sh.desc }}</p>
+                      <p v-for="line in frame.sh.lines" :key="line.id">
+                        {{ roleName(line.who) }}　{{ line.text }}
+                      </p>
+                    </div>
+                    <div
+                      v-else-if="showingOldTake && previousTake"
+                      class="co-callout co-stack"
+                    >
+                      <h3>对比中 · 第 {{ p.index + 1 }} 镜</h3>
+                      <b
+                        >正在看第
+                        {{ previousTake.plan.shots[p.index].take }} 条</b
+                      >
+                      <p>{{ previousTake.plan.shots[p.index].desc }}</p>
+                      <p>
+                        仅查看这条素材，当前第
+                        {{ s.take }} 条的分镜和场记保持不变。
+                      </p>
+                    </div>
+                    <template v-else-if="s">
+                      <div class="co-row co-between">
+                        <h3>
+                          {{ panel === "around" ? "前后衔接" : "当前镜头" }}
+                        </h3>
+                        <span class="co-meta"
+                          >第 {{ p.index + 1 }} 镜 · 第 {{ s.take }} 条</span
+                        >
+                      </div>
+                      <div class="co-callout co-stack">
+                        <b>{{ s.title }} · {{ s.seconds }} 秒</b>
+                        <p>{{ s.desc }}</p>
+                        <p v-for="l in s.lines" :key="l.id">
+                          {{ roleName(l.who) }}　{{ l.text }}
+                        </p>
+                        <span class="co-meta"
+                          >{{ s.frame }} ·
+                          {{ colabOneDramaCameraFor(s)?.name || s.camera }} ·
+                          {{ selectedImageCount }} 张参考图</span
+                        >
+                      </div>
+                      <ColabOneDramaReview
+                        v-if="reviewing"
+                        :key="s.id"
+                        :shot="s"
+                        :shots="p.shots"
+                        @checkpoint="checkpoint"
+                        @seek="seek"
+                        @pause="pauseReview"
+                      />
+                      <details
+                        v-if="reviewing && retakeNotes"
+                        :key="'fix-' + s.id"
+                        class="co-notes co-take-fix"
+                      >
+                        <summary>查看下条的动作与接戏指令</summary>
+                        <p lang="en">{{ retakeNotes }}</p>
+                        <small class="co-hint"
+                          >按勾选的问题调整。场记备注只留给剧组，不会送给模型。</small
+                        >
+                      </details>
+                      <div class="co-row co-gap">
+                        <button
+                          class="co-btn co-small"
+                          @click="
+                            go(1);
+                            advanced = true;
+                          "
+                        >
+                          <PhPencilSimple />改这一镜
+                        </button>
+                        <button
+                          v-if="reviewing && draft && s.kind !== 'card'"
+                          class="co-btn co-small"
+                          :disabled="s.locked || !canShoot || working"
+                          @click="shoot('draft', true)"
+                        >
+                          <PhArrowsClockwise />重拍本镜
+                        </button>
+                        <button
+                          class="co-btn co-small"
+                          @click="
+                            checkpoint();
+                            s.locked = !s.locked;
+                          "
+                        >
+                          <PhLock />{{ s.locked ? "解锁" : "锁定" }}
+                        </button>
+                      </div>
+                    </template>
+                    <div
+                      v-if="reviewing && versionsReady.length"
+                      class="co-versionbox"
+                    >
+                      <h3>版本</h3>
+                      <button
+                        v-for="v in versionsReady"
+                        :key="v.task"
+                        class="co-version"
+                        :class="{ 'is-current': version?.task === v.task }"
+                        @click="showVersion(v)"
+                      >
+                        <PhFilmSlate /><b>{{
+                          labels[colabOneDramaVersionKey(v)]
+                        }}</b
+                        ><span
+                          >{{ colabOneDramaMixLabel(v) }} ·
+                          {{ matched(v) ? "当前分镜" : "恢复这版" }}</span
+                        >
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div v-if="!canShoot" class="co-row co-between co-callout">
+                  <p>{{ blocked }}</p>
+                  <button
+                    v-if="needsUpgrade && !share"
+                    class="co-btn co-small"
+                    @click="emit('upgrade')"
+                  >
+                    热更新
+                  </button>
+                  <button
+                    v-else-if="state.runtime.state !== 'ready' && !share"
+                    class="co-btn co-small"
+                    @click="emit('device')"
+                  >
+                    前往算力
+                  </button>
+                </div>
+                <ColabOneDramaDeliveryPanel
+                  v-if="
+                    reviewing &&
+                    !singleReview &&
+                    draft &&
+                    !showingOldTake &&
+                    !pendingCut
+                  "
+                  :key="JSON.stringify([p.id, draft.task, state.runtime.id])"
+                  ref="deliveryPanel"
+                  :plan="p"
+                  :delivery="delivery"
+                  :supported="supportsHD"
+                  :official-allowed="officialAllowed"
+                  :share="share"
+                  :complete="!!finalCut"
+                  :disabled="!!busy || working"
+                  @change="selectDelivery"
+                  @upgrade="emit('upgrade')"
+                  @submit="shoot('final', false, undefined, $event)"
+                />
+                <div
+                  v-if="
+                    !home &&
+                    !['trial', 'audition', 'around'].includes(panel) &&
+                    p.step === 2 &&
+                    s &&
+                    !singleReview
+                  "
+                  class="co-stack co-drama-timeline"
+                >
+                  <div class="co-row co-between">
+                    <h3>镜头顺序</h3>
+                  </div>
+                  <div class="co-strip">
+                    <button
+                      v-for="(sh, i) in p.shots"
+                      :key="sh.id"
+                      type="button"
+                      class="co-thumb"
+                      :class="{ 'is-current': p.index === i }"
+                      :aria-label="'第 ' + (i + 1) + ' 镜 ' + sh.title"
+                      :aria-pressed="p.index === i"
+                      @click="seek(i)"
+                    >
+                      <ColabOneDramaCastPreview
+                        v-if="ensemble(sh)"
+                        :shot="sh"
+                        :roles="p.roles"
+                        :photos="photos"
+                      />
+                      <span class="co-img" v-else-if="previewPhoto(sh)"
+                        ><img :src="previewPhoto(sh)" alt=""
+                      /></span>
+                      <span class="co-title-frame" v-else
+                        ><span>{{
+                          sh.kind === "card" ? sh.desc : sh.title
+                        }}</span></span
+                      >
+                      <span class="co-idx">{{
+                        String(i + 1).padStart(2, "0")
+                      }}</span>
+                      <span
+                        v-if="sh.review"
+                        class="co-review-flag"
+                        :class="{ 'is-good': sh.review === 'retain' }"
+                      >
+                        {{ sh.review === "retain" ? "选用" : "待重拍" }}
+                      </span>
+                      <span class="co-sec"
+                        ><PhLock v-if="sh.locked" />{{ sh.seconds }}s</span
+                      >
+                    </button>
+                  </div>
+                </div>
+                <div class="co-foot">
+                  <span v-if="showingOldTake" class="co-hint"
+                    >当前正在对比上一条。</span
+                  >
+                  <span
+                    v-else-if="
+                      reviewing &&
+                      !singleReview &&
+                      markedTakes.length &&
+                      !pendingCut
+                    "
+                    class="co-hint co-retake-help"
+                  >
+                    重拍第
+                    {{ markedTakes.map((i) => i + 1).join("、") }}
+                    镜。已锁定的镜头不换条，同一设备有缓存时会复用未修改的镜头。
+                  </span>
+                  <label
+                    v-else-if="
+                      reviewing &&
+                      !singleReview &&
+                      draft &&
+                      !finalCut &&
+                      !pendingCut &&
+                      audioGuideAvailable
+                    "
+                    class="co-row co-gap co-keep-audio"
+                  >
+                    <input type="checkbox" v-model="reuseAudio" />
+                    <span
+                      >沿用初剪原声<small class="co-hint">{{
+                        reuseAudio
+                          ? "在原设备上按已确认的声音拍摄，保留对白与环境声。"
+                          : "重新生成声音，台词表现可能不同。"
+                      }}</small></span
+                    >
+                  </label>
+                  <span v-else class="co-hint"
+                    >{{ autoRelease ? "已启用完成后自动释放算力。 " : ""
+                    }}{{
+                      finalCut && reviewing
+                        ? "正式版已完成，可以在作品库查看。"
+                        : reviewing && draft
+                          ? "正式版保留分镜、台词和参考图，重新生成画面与声音。"
+                          : "视频由 Colab GPU 拍摄，首次使用需下载模型。"
+                    }}</span
+                  >
+                  <button
+                    class="co-btn co-primary"
+                    v-if="panel === 'audition'"
+                    :disabled="!canShoot"
+                    @click="shoot('audition')"
+                  >
+                    <PhFilmSlate />拍一条试镜
+                  </button>
+                  <button
+                    class="co-btn co-primary"
+                    v-else-if="panel === 'trial'"
+                    :disabled="!canShoot"
+                    @click="shoot('trial')"
+                  >
+                    拍摄这一镜 · 480P
+                  </button>
+                  <button
+                    class="co-btn co-primary"
+                    v-else-if="panel === 'around'"
+                    @click="open('')"
+                  >
+                    完成
+                  </button>
+                  <button
+                    v-else-if="
+                      version?.pass === 'audition' || version?.pass === 'trial'
+                    "
+                    class="co-btn co-primary"
+                    @click="go(version?.pass === 'audition' ? 0 : 1)"
+                  >
+                    返回创作
+                  </button>
+                  <button
+                    v-else-if="pendingCut"
+                    class="co-btn co-primary"
+                    :disabled="working"
+                    @click="showVersion(pendingCut)"
+                  >
+                    {{
+                      pendingCut.remixedFrom
+                        ? working
+                          ? "混音中"
+                          : "查看混音进度"
+                        : working
+                          ? "拍摄中"
+                          : "查看拍摄进度"
+                    }}
+                  </button>
+                  <button
+                    v-else-if="showingOldTake"
+                    class="co-btn co-primary"
+                    @click="compareTake"
+                  >
+                    退出对比
+                  </button>
+                  <button
+                    v-else-if="markedTakes.length && (draft || revisedDraft)"
+                    class="co-btn co-primary"
+                    :disabled="!canShoot || working"
+                    @click="shoot('draft', 'marked')"
+                  >
+                    <PhArrowsClockwise />{{
+                      revisedDraft
+                        ? "重拍标记并更新初剪"
+                        : "重拍标记的 " + markedTakes.length + " 镜"
+                    }}
+                  </button>
+                  <button
+                    v-else-if="result && version?.pass === 'final'"
+                    class="co-btn co-primary"
+                    @click="canDownload ? download() : go(1)"
+                  >
+                    {{ canDownload ? "保存正式版" : "返回分镜" }}
+                  </button>
+                  <button
+                    v-else-if="finalCut"
+                    class="co-btn co-primary"
+                    @click="showVersion(finalCut)"
+                  >
+                    查看正式版
+                  </button>
+                  <button
+                    v-else-if="draft"
+                    class="co-btn co-primary"
+                    :disabled="!canShoot || !deliveryPanel?.ready"
+                    @click="deliveryPanel?.request()"
+                  >
+                    <PhCheck />确认初剪，制作正式版 ·
+                    {{ delivery === "final" ? "768P" : "1080P" }}
+                  </button>
+                  <button
+                    v-else
+                    class="co-btn co-primary"
+                    :disabled="!canShoot || working"
+                    @click="shoot('draft')"
+                  >
+                    <PhFilmSlate />生成初剪 · 480P
+                  </button>
+                  <button
+                    v-if="
+                      reviewing &&
+                      draft &&
+                      !singleReview &&
+                      !showingOldTake &&
+                      !pendingCut &&
+                      !finalCut &&
+                      markedTakes.length
+                    "
+                    class="co-btn co-quiet co-small"
+                    :disabled="!canShoot || !deliveryPanel?.ready"
+                    title="沿用当前初剪，保留重拍标记"
+                    @click="deliveryPanel?.request()"
+                  >
+                    确认初剪，制作正式版 ·
+                    {{ delivery === "final" ? "768P" : "1080P" }}
+                  </button>
+                </div>
+              </section>
+            </div>
+          </div>
+          <!-- PRO MODE: Director's NLE 3-Pane Cockpit + Bottom Proportional Timeline -->
+          <section
+            v-else-if="s"
+            class="co-nle-cockpit co-written"
+            aria-label="专业导演台"
+            :key="'pro-' + s.id"
+          >
+            <div class="co-nle-main">
+              <!-- Left Collapsible Scene & Shot Outline -->
+              <aside
+                class="co-nle-outline"
+                :class="{ 'is-collapsed': proOutlineCollapsed }"
+                aria-label="场次与镜表"
+              >
+                <header class="co-nle-outline-head">
+                  <strong v-if="!proOutlineCollapsed">场次与镜表</strong>
+                  <div class="co-row co-gap">
+                    <button
+                      v-if="!proOutlineCollapsed"
+                      type="button"
+                      class="co-btn co-tool"
+                      aria-label="加一镜"
+                      title="加一镜"
+                      @click="insert('shot')"
+                    >
+                      <PhPlus />
+                    </button>
+                    <button
+                      type="button"
+                      class="co-btn co-tool"
+                      :aria-label="proOutlineCollapsed ? '展开场次大纲' : '收起场次大纲'"
+                      :title="proOutlineCollapsed ? '展开场次大纲' : '收起场次大纲'"
+                      @click="proOutlineCollapsed = !proOutlineCollapsed"
+                    >
+                      <PhSidebarSimple />
+                    </button>
+                  </div>
+                </header>
+                <div v-if="proOutlineCollapsed" class="co-nle-outline-mini">
+                  <button
+                    v-for="(sh, i) in p.shots"
+                    :key="sh.id"
+                    type="button"
+                    class="co-nle-mini-num"
+                    :class="{
+                      'is-current': p.index === i,
+                      'is-retake': sh.review === 'retake',
+                      'is-retain': sh.review === 'retain',
+                    }"
+                    :title="'第 ' + (i + 1) + ' 镜 · ' + sh.title"
+                    @click="seek(i)"
+                  >
+                    {{ String(i + 1).padStart(2, "0") }}
+                  </button>
+                </div>
+                <div v-else class="co-nle-outline-list">
+                  <div
+                    v-for="group in proScenes"
+                    :key="group.name"
+                    class="co-nle-scene-group"
+                  >
+                    <div class="co-nle-scene-name" :title="group.name">
+                      {{ group.name }}
+                    </div>
+                    <button
+                      v-for="item in group.items"
+                      :key="item.shot.id"
+                      type="button"
+                      class="co-nle-shot-row"
+                      :class="{ 'is-current': p.index === item.index }"
+                      :aria-pressed="p.index === item.index"
+                      @click="seek(item.index)"
+                    >
+                      <span class="co-nle-row-thumb">
+                        <ColabOneDramaCastPreview
+                          v-if="ensemble(item.shot)"
+                          :shot="item.shot"
+                          :roles="p.roles"
+                          :photos="photos"
+                        />
+                        <img
+                          v-else-if="previewPhoto(item.shot)"
+                          :src="previewPhoto(item.shot)"
+                          alt=""
+                        />
+                        <span v-else class="co-nle-row-fallback">{{
+                          item.shot.kind === "card" ? "字幕" : item.index + 1
+                        }}</span>
+                      </span>
+                      <span class="co-nle-row-info">
+                        <strong
+                          >{{ String(item.index + 1).padStart(2, "0") }}
+                          {{ item.shot.title }}</strong
+                        >
+                        <small>
+                          {{ item.shot.seconds }}s
+                          <template v-if="item.shot.lines.length">
+                            · {{ item.shot.lines.length }}词</template
+                          >
+                          <span
+                            v-if="item.shot.review === 'retake'"
+                            class="is-retake"
+                          >
+                            · 待重拍</span
+                          >
+                          <span
+                            v-else-if="item.shot.review === 'retain'"
+                            class="is-retain"
+                          >
+                            · 选用</span
+                          >
+                        </small>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              </aside>
+
+              <!-- Center Stage: Monitor Deck + Focused Story & Dialogue -->
+              <div class="co-nle-center">
+                <div class="co-nle-monitor-deck">
+                  <div class="co-row co-between co-nle-monitor-bar">
+                    <div class="co-nle-monitor-modes" role="group" aria-label="监视器预览模式">
+                      <button
+                        type="button"
+                        class="co-seg-opt"
+                        :class="{ 'is-active': proMonitorMode === 'frame' }"
+                        @click="proMonitorMode = 'frame'"
+                      >
+                        参考画面
+                      </button>
+                      <button
+                        v-if="s.kind !== 'card'"
+                        type="button"
+                        class="co-seg-opt"
+                        :class="{ 'is-active': proMonitorMode === 'previs' }"
+                        @click="proMonitorMode = 'previs'"
+                      >
+                        白模预演
+                      </button>
+                      <button
+                        v-if="s.kind !== 'card'"
+                        type="button"
+                        class="co-seg-opt"
+                        :class="{ 'is-active': proMonitorMode === 'anchors' }"
+                        @click="proMonitorMode = 'anchors'"
+                      >
+                        首尾帧对照
+                      </button>
+                    </div>
+                    <div class="co-row co-gap">
+                      <span class="co-meta"
+                        >{{
+                          s.kind === "card"
+                            ? "淡入淡出"
+                            : s.frame +
+                              " · " +
+                              (colabOneDramaCameraFor(s)?.name || s.camera)
+                        }}
+                        · {{ s.seconds }}s</span
+                      >
+                      <button
+                        type="button"
+                        class="co-btn co-small"
+                        :class="{ 'is-chosen': camerasOpen }"
+                        :aria-expanded="camerasOpen"
+                        @click="camerasOpen = !camerasOpen"
+                      >
+                        <PhVideoCamera />摄影设计
+                      </button>
+                      <button
+                        type="button"
+                        class="co-btn co-small"
+                        @click="rehearse('trial')"
+                      >
+                        <PhPlay />试演
+                      </button>
+                      <button
+                        type="button"
+                        class="co-btn co-small co-quiet"
+                        @click="rehearse('around')"
+                      >
+                        连看前后
+                      </button>
+                    </div>
+                  </div>
+                  <div class="co-nle-monitor-stage">
+                    <div
+                      v-if="proMonitorMode === 'previs' && s.kind !== 'card'"
+                      class="co-nle-previs-stage"
+                    >
+                      <video
+                        v-if="s.motion && photos[s.motion.key]"
+                        :key="s.motion.key"
+                        :src="photos[s.motion.key]"
+                        playsinline
+                        muted
+                        controls
+                        preload="auto"
+                      />
+                      <div v-else class="co-nle-stage-empty">
+                        <p>当前镜头尚未生成或导入白模预演。</p>
+                        <button
+                          type="button"
+                          class="co-btn co-small co-primary"
+                          @click="proInspectorTab = 'motion'"
+                        >
+                          前往右侧「参考/白模」配置
+                        </button>
+                      </div>
+                    </div>
+                    <div
+                      v-else-if="proMonitorMode === 'anchors' && s.kind !== 'card'"
+                      class="co-nle-anchors-stage"
+                    >
+                      <div class="co-nle-anchor-box">
+                        <span class="co-film-tag">首帧</span>
+                        <img
+                          v-if="s.firstFrame && photos[s.firstFrame]"
+                          :src="photos[s.firstFrame]"
+                          alt="首帧"
+                        />
+                        <span v-else class="co-hint">未指定首帧</span>
+                      </div>
+                      <div class="co-nle-anchor-box">
+                        <span class="co-film-tag">尾帧</span>
+                        <img
+                          v-if="s.lastFrame && photos[s.lastFrame]"
+                          :src="photos[s.lastFrame]"
+                          alt="尾帧"
+                        />
+                        <span v-else class="co-hint">未指定尾帧</span>
+                      </div>
+                    </div>
+                    <button
+                      v-else
+                      type="button"
+                      class="co-still co-nle-still"
+                      :class="{ 'is-anchored': s.firstFrame || s.lastFrame }"
+                      aria-label="试演这一镜"
+                      @click="rehearse('trial')"
+                    >
+                      <span class="co-title-frame" v-if="s.kind === 'card'"
+                        ><span>{{ s.desc }}</span></span
+                      >
+                      <ColabOneDramaCastPreview
+                        v-else-if="ensemble(s)"
+                        :shot="s"
+                        :roles="p.roles"
+                        :photos="photos"
+                      />
+                      <span class="co-img" v-else-if="previewPhoto(s)"
+                        ><img :src="previewPhoto(s)" alt=""
+                      /></span>
+                      <span v-else class="co-title-frame"
+                        ><span>{{ s.title }}</span></span
+                      >
+                      <span class="co-film-tag"
+                        >镜 {{ p.index + 1 }}　条 {{ s.take }}</span
+                      >
+                      <span class="co-bigplay"
+                        ><PhPlay weight="fill" :size="20"
+                      /></span>
+                      <span class="co-staticline">{{ s.lines[0]?.text }}</span>
+                    </button>
+                  </div>
+                  <ColabOneDramaCameras
+                    v-if="camerasOpen"
+                    :key="'pro-cam-' + s.id"
+                    :shots="p.shots"
+                    :index="p.index"
+                    @apply="applyCameras"
+                    @close="camerasOpen = false"
+                  />
+                </div>
+
+                <div class="co-nle-script-pane">
+                  <div v-if="unconfirmed.length" class="co-row co-gap co-nle-unconfirmed">
+                    <strong>白模待确认</strong>
+                    <button
+                      v-for="index in unconfirmed"
+                      :key="index"
+                      type="button"
+                      class="co-btn co-small"
+                      :disabled="!!busy"
+                      @click="showStage(index)"
+                    >
+                      第 {{ index + 1 }} 镜
+                    </button>
+                  </div>
+                  <div class="co-nle-script-card co-stack">
+                    <div class="co-row co-between">
+                      <strong class="co-beat"
+                        ><b>第 {{ p.index + 1 }} 镜</b>{{ s.title }}</strong
+                      >
+                      <div class="co-row co-gap">
+                        <button
+                          v-if="compactStory"
+                          type="button"
+                          class="co-btn co-small co-quiet"
+                          @click="go(3)"
+                        >
+                          <PhFileText />全剧剧本
+                        </button>
+                        <button
+                          type="button"
+                          class="co-btn co-small co-quiet"
+                          @click="
+                            checkpoint();
+                            s.locked = !s.locked;
+                          "
+                        >
+                          <PhLock />{{ s.locked ? "解锁" : "锁定" }}
+                        </button>
+                      </div>
+                    </div>
+                    <fieldset class="co-stack" :disabled="s.locked">
+                      <div v-if="s.kind !== 'shot'" class="co-row co-between">
+                        <strong>{{ colabOneDramaKinds[s.kind] }}</strong>
+                        <ASelect
+                          v-if="s.kind === 'reaction'"
+                          :disabled="s.locked"
+                          v-model:value="s.cast[0]"
+                          aria-label="反应角色"
+                          :options="roleOptions"
+                        />
+                        <ASelect
+                          :disabled="s.locked"
+                          v-model:value="s.seconds"
+                          aria-label="过场时长"
+                          :options="durations"
+                        />
+                      </div>
+                      <label
+                        v-if="s.kind !== 'card'"
+                        class="co-field co-script-scene"
+                        ><span>场景</span>
+                        <input
+                          v-model="s.scene"
+                          @input="delete s.music"
+                          maxlength="300"
+                          aria-label="场次与地点"
+                          placeholder="场次 · 内外景 · 地点 · 日夜"
+                        />
+                      </label>
+                      <textarea
+                        id="co-drama-desc"
+                        class="co-written-desc"
+                        :maxlength="s.kind === 'card' ? 80 : 3000"
+                        :rows="s.kind === 'card' ? 1 : 2"
+                        :placeholder="
+                          s.kind === 'card'
+                            ? '例如，三年后'
+                            : s.kind === 'cutaway'
+                              ? '例如，空荡的站台上，末班列车缓缓驶离。'
+                              : colabOneDramaFramePrompt(s) ||
+                                '写下这一镜的画面和动作'
+                        "
+                        :aria-label="
+                          s.kind === 'card' ? '时间字幕' : '本镜画面'
+                        "
+                        v-model="s.desc"
+                        @input="delete s.music"
+                      />
+                      <div
+                        v-if="s.kind === 'shot' && p.roles.length"
+                        class="co-row co-gap co-frame-cast"
+                      >
+                        <span class="co-meta">出场</span>
+                        <button
+                          v-for="a in p.roles"
+                          :key="a.id"
+                          type="button"
+                          class="co-btn co-small"
+                          :class="{
+                            'is-chosen':
+                              !s.excludeCast &&
+                              colabOneDramaCast(s).includes(a.id),
+                          }"
+                          :disabled="
+                            !s.excludeCast &&
+                            s.lines.some((l) => l.who === a.id)
+                          "
+                          @click="
+                            checkpoint();
+                            if (s.excludeCast) s.cast = [];
+                            delete s.excludeCast;
+                            s.cast = s.cast.includes(a.id)
+                              ? s.cast.filter((id) => id !== a.id)
+                              : [...s.cast, a.id];
+                          "
+                        >
+                          {{ a.name }}
+                        </button>
+                        <button
+                          type="button"
+                          class="co-btn co-small"
+                          :aria-pressed="!!s.excludeCast"
+                          :class="{ 'is-chosen': s.excludeCast }"
+                          @click="
+                            checkpoint();
+                            if (s.excludeCast) delete s.excludeCast;
+                            else s.excludeCast = true;
+                          "
+                        >
+                          <PhCheck v-if="s.excludeCast" />角色不出镜
+                        </button>
+                      </div>
+                    </fieldset>
+                    <ColabOneDramaLines
+                      :plan="p"
+                      :roles="p.roles"
+                      :shot="s"
+                      :index="p.index"
+                      :photos="photos"
+                      @rewrite="
+                        textProvider ? rewrite(p.index) : open('settings')
+                      "
+                      @library="library"
+                      @checkpoint="checkpoint"
+                      @insert="(kind, at) => insert(kind, p.index, at)"
+                      @error="fail"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <!-- Right Docked 4-Tab Inspector -->
+              <aside class="co-nle-inspector" aria-label="镜头检视器">
+                <div class="co-nle-insp-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="co-seg-opt"
+                    :class="{ 'is-active': proInspectorTab === 'basic' }"
+                    :aria-selected="proInspectorTab === 'basic'"
+                    @click="proInspectorTab = 'basic'"
+                  >
+                    基础
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="co-seg-opt"
+                    :class="{ 'is-active': proInspectorTab === 'camera' }"
+                    :aria-selected="proInspectorTab === 'camera'"
+                    @click="proInspectorTab = 'camera'"
+                  >
+                    摄影
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="co-seg-opt"
+                    :class="{ 'is-active': proInspectorTab === 'motion' }"
+                    :aria-selected="proInspectorTab === 'motion'"
+                    @click="proInspectorTab = 'motion'"
+                  >
+                    参考/白模
+                  </button>
+                  <button
+                    v-if="allowExternal"
+                    type="button"
+                    role="tab"
+                    class="co-seg-opt"
+                    :class="{ 'is-active': proInspectorTab === 'ai' }"
+                    :aria-selected="proInspectorTab === 'ai'"
+                    @click="proInspectorTab = 'ai'"
+                  >
+                    AI 副导
+                  </button>
+                </div>
+                <div class="co-nle-insp-body">
+                  <fieldset
+                    v-if="proInspectorTab === 'basic'"
+                    class="co-stack"
+                    :disabled="s.locked"
+                  >
+                    <label class="co-field"
+                      ><span>镜头名</span
+                      ><input
+                        v-model="s.title"
+                        @input="delete s.music"
+                        maxlength="60"
+                    /></label>
+                    <div v-if="s.kind !== 'card'" class="co-field">
+                      <span>时长</span>
+                      <ASelect
+                        :disabled="s.locked"
+                        aria-label="镜头时长"
+                        v-model:value="s.seconds"
+                        :options="durations"
+                      />
+                    </div>
+                    <ColabOneDramaBeats
+                      v-if="s.kind !== 'card'"
+                      :key="'pro-beats-' + s.id"
+                      :shot="s"
+                      :roles="p.roles"
+                      @checkpoint="checkpoint"
+                    />
+                    <div v-if="s.kind !== 'card'" class="co-stack">
+                      <label class="co-field"
+                        ><span>接戏说明</span
+                        ><textarea
+                          v-model="s.continuity"
+                          maxlength="500"
+                          rows="2"
+                          placeholder="站位、光线、眼神、道具或动作的衔接"
+                        />
+                      </label>
+                      <label class="co-field"
+                        ><span>环境声</span
+                        ><input
+                          v-model="s.sound"
+                          @input="delete s.music"
+                          maxlength="500"
+                          placeholder="雨声、列车驶过的声音"
+                      /></label>
+                    </div>
+                  </fieldset>
+                  <fieldset
+                    v-else-if="proInspectorTab === 'camera'"
+                    class="co-stack"
+                    :disabled="s.locked"
+                  >
+                    <template v-if="s.kind !== 'card'">
+                      <ColabOneDramaSetup
+                        :plan="p"
+                        :key="'pro-setup-' + s.id"
+                        :shot="s"
+                        :previous="p.shots[p.index - 1]"
+                        @checkpoint="checkpoint"
+                      />
+                      <div class="co-stack co-instruction">
+                        <div class="co-row co-between">
+                          <strong>H3 拍摄指令</strong>
+                          <button
+                            type="button"
+                            class="co-btn co-ai co-small"
+                            v-if="textProvider || allowExternal"
+                            @click="prepareDirections(s)"
+                          >
+                            <PhSparkle />{{
+                              !textProvider
+                                ? "设置文字服务"
+                                : colabOneDramaDirection(s, p)
+                                  ? "细化指令"
+                                  : "编写指令"
+                            }}
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          class="co-btn co-small"
+                          :class="{ 'is-chosen': autoCraft }"
+                          :aria-pressed="autoCraft"
+                          :disabled="s.locked"
+                          @click="toggleCraft"
+                        >
+                          自动补充摄影指导
+                        </button>
+                        <details
+                          v-if="colabOneDramaDirection(s, p) && s.direction"
+                        >
+                          <summary>查看英文画面与声音说明</summary>
+                          <p>{{ s.direction.action }}</p>
+                          <p v-if="actionNotes">{{ actionNotes }}</p>
+                          <p>{{ s.direction.ambience }}</p>
+                        </details>
+                      </div>
+                    </template>
+                    <p v-else class="co-hint">时间字幕无需摄影机设置。</p>
+                  </fieldset>
+                  <div
+                    v-else-if="proInspectorTab === 'motion'"
+                    class="co-stack co-shot-right"
+                  >
+                    <template v-if="s.kind !== 'card'">
+                      <div class="co-row co-between">
+                        <strong>参考图（{{ selectedImageCount }} / 9）</strong>
+                        <div class="co-row co-gap">
+                          <input
+                            ref="shotInput"
+                            type="file"
+                            hidden
+                            accept="image/png,image/jpeg,image/webp"
+                            @change="readPhotos(shotInput?.files || null, true)"
+                          />
+                          <button
+                            type="button"
+                            :disabled="s.locked"
+                            class="co-btn co-small"
+                            @click="shotInput?.click()"
+                          >
+                            <PhUploadSimple />{{ s.image ? "换构图" : "传构图" }}
+                          </button>
+                          <button
+                            type="button"
+                            class="co-btn co-small co-ai"
+                            @click="openViews()"
+                          >
+                            <PhImage />挑图
+                          </button>
+                        </div>
+                      </div>
+                      <div v-if="refs.length || s.image" class="co-refs">
+                        <div v-if="s.image">
+                          <span class="co-img"
+                            ><img :src="photos[s.image]" alt="" /></span
+                          ><b>构图</b>
+                        </div>
+                        <div v-for="r in refs" :key="r.photo">
+                          <span class="co-img"
+                            ><img :src="photos[r.photo]" :alt="r.name" /></span
+                          ><b>{{ r.name }}</b>
+                        </div>
+                      </div>
+                      <fieldset class="co-stack" :disabled="s.locked">
+                        <ColabOneDramaFrames
+                          :shot="s"
+                          :photos="photos"
+                          :previous="p.shots[p.index - 1]?.lastFrame"
+                          :allow-external="allowExternal"
+                          :provider="
+                            textProvider ? names[textProvider] : undefined
+                          "
+                          @upload="loadFrames"
+                          @update="setFrames"
+                          @infer="inferFrames()"
+                          @settings="open('settings')"
+                        />
+                        <ColabOneDramaMotion
+                          :key="'pro-motion-' + s.id"
+                          :shot="s"
+                          :plan="p"
+                          :photos="photos"
+                          :outdated="motionOutdated"
+                          :native="nativeStage && !pendingCut"
+                          :ai="!!textProvider"
+                          @stage="stageCurrent($event, p.index)"
+                          @inspect="showStage"
+                          @attach="attachMotion"
+                          @checkpoint="checkpoint"
+                        />
+                      </fieldset>
+                    </template>
+                    <p v-else class="co-hint">时间字幕无需参考图或白模。</p>
+                  </div>
+                  <ColabOneDramaDirector
+                    v-else-if="proInspectorTab === 'ai' && allowExternal"
+                    :key="p.id + '-docked'"
+                    presentation="docked"
+                    :open="true"
+                    :active="!!directorRun"
+                    :provider="textProvider ? names[textProvider] : ''"
+                    :messages="p.director?.messages || []"
+                    :reports="directorReports"
+                    :busy="busy"
+                    :can-shoot="canShoot"
+                    :score-outdated="scoreOutdated"
+                    :can-review="!!draft"
+                    :has-shots="!!count || !!p.story.trim()"
+                    :has-cast="!!p.roles.length"
+                    :previs="nativeStage && !!count && !pendingCut"
+                    @stage="stageCurrent('auto')"
+                    @toggle="proInspectorTab = 'basic'"
+                    @score="setScore"
+                    @settings="open('settings')"
+                    @run="runDirector"
+                    @stop="directorRun?.abort()"
+                    @seek="directorSeek"
+                  />
+                </div>
+              </aside>
+            </div>
+
+            <!-- Bottom Fixed Proportional Timeline + Integrated Music Mood Ribbon -->
+            <footer class="co-nle-timeline">
+              <div class="co-row co-between co-nle-timeline-head">
+                <div class="co-row co-gap">
+                  <strong>时间轴 · {{ clock(total) }}</strong>
+                  <span class="co-meta"
+                    >{{ count }} 镜 · {{ lineCount }} 句对白 ·
+                    {{ saveState }}</span
+                  >
+                </div>
+                <div class="co-row co-gap">
+                  <button
+                    type="button"
+                    class="co-btn co-tool"
+                    :disabled="!p.index || s.locked"
+                    aria-label="前移一镜"
+                    title="向左前移一镜"
+                    @click="move(-1)"
+                  >
+                    <PhCaretLeft />
+                  </button>
+                  <button
+                    type="button"
+                    class="co-btn co-tool"
+                    :disabled="p.index === count - 1 || s.locked"
+                    aria-label="后移一镜"
+                    title="向右后移一镜"
+                    @click="move(1)"
+                  >
+                    <PhCaretRight />
+                  </button>
+                  <button
+                    type="button"
+                    class="co-btn co-tool"
+                    aria-label="复制本镜"
+                    title="复制本镜"
+                    @click="duplicate"
+                  >
+                    <PhCopy />
+                  </button>
+                  <button
+                    type="button"
+                    class="co-btn co-tool"
+                    aria-label="删除本镜"
+                    title="删除本镜"
+                    :disabled="s.locked"
+                    @click="remove"
+                  >
+                    <PhTrash />
+                  </button>
+                  <button
+                    type="button"
+                    class="co-btn co-small"
+                    @click="insert('shot')"
+                  >
+                    <PhPlus />加一镜
+                  </button>
+                </div>
+              </div>
+              <div class="co-nle-clips">
+                <button
+                  v-for="(sh, i) in p.shots"
+                  :key="sh.id"
+                  type="button"
+                  class="co-nle-clip"
+                  :class="{
+                    'is-current': p.index === i,
+                    'is-retain': sh.review === 'retain',
+                    'is-retake': sh.review === 'retake',
+                  }"
+                  :style="{ flex: sh.seconds + ' 1 0' }"
+                  :aria-label="'第 ' + (i + 1) + ' 镜 ' + sh.title"
+                  :aria-pressed="p.index === i"
+                  @click="seek(i)"
+                >
+                  <span class="co-nle-clip-top">
+                    <strong
+                      >{{ String(i + 1).padStart(2, "0") }}
+                      {{ sh.title }}</strong
+                    >
+                    <span><PhLock v-if="sh.locked" />{{ sh.seconds }}s</span>
+                  </span>
+                  <span class="co-nle-clip-sub">{{
+                    sh.kind === "card" ? "字幕卡" : sh.frame
+                  }}</span>
+                </button>
+              </div>
+              <ColabOneDramaScore
+                variant="ribbon"
+                :plan="p"
+                :disabled="!!busy || !!pendingCut"
+                :outdated="scoreOutdated"
+                :upgrade="!share && !needsUpgrade"
+                @upgrade="emit('upgrade')"
+                @change="setScore"
+                @seek="seek"
+              />
+            </footer>
+          </section>
+          </div>
+          <div
+            v-if="isOverlayPanel"
+            class="co-subdrawer-backdrop"
+            @click.self="leavePanel()"
+          >
+            <aside
+              class="co-subdrawer-pane"
+              :class="['is-panel-' + panel, { 'is-wide': ['library', 'refs', 'actor'].includes(panel) }]"
+              :inert="!!busy || undefined"
+              role="region"
+              :aria-label="activePanelTitle"
+            >
+              <header class="co-subdrawer-head">
+                <div class="co-row co-gap">
+                  <button
+                    type="button"
+                    class="co-btn co-quiet co-small"
+                    @click="
+                      panel === 'library' && libraryDetails
+                        ? library()
+                        : leavePanel()
+                    "
+                  >
+                    <PhCaretLeft />
+                    <template v-if="panel === 'library' && libraryDetails"
+                      >全部角色</template
+                    >
+                    <template v-else-if="backToLibrary">返回角色库</template>
+                    <template v-else>{{
+                      home ? "返回工程列表" : "返回创作"
+                    }}</template>
+                  </button>
+                  <h2>{{ activePanelTitle }}</h2>
+                </div>
+                <div class="co-row co-gap">
+                  <button
+                    v-if="panel === 'library' && !galleryId && !libraryDetails"
+                    type="button"
+                    class="co-btn co-small"
+                    @click="editRole(undefined, true)"
+                  >
+                    <PhPlus />添加角色
+                  </button>
+                  <button
+                    v-else-if="panel === 'library' && galleryId"
+                    type="button"
+                    class="co-btn co-small"
+                    @click="library"
+                  >
+                    <PhUsers />全部角色
+                  </button>
+                  <button
+                    type="button"
+                    class="co-btn co-tool"
+                    aria-label="关闭抽屉"
+                    title="关闭"
+                    @click="leavePanel()"
+                  >
+                    <PhX />
+                  </button>
+                </div>
+              </header>
+              <div class="co-subdrawer-body">
+              <section
+                v-if="panel === 'projects'"
                 class="co-stack co-centerform"
               >
                 <div class="co-row co-gap">
@@ -3297,6 +6359,43 @@ const clock = (time: number) =>
                 v-else-if="panel === 'settings'"
                 class="co-centerform co-stack"
               >
+                <div class="co-callout co-stack">
+                  <div class="co-row co-between">
+                    <div>
+                      <h3>片场界面模式</h3>
+                      <p>记住你的偏好，下次进入自动沿用；按 Alt + M 可随时互切。</p>
+                    </div>
+                    <div
+                      class="co-drama-mode-switch"
+                      role="radiogroup"
+                      aria-label="默认片场界面模式"
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        class="co-mode-opt"
+                        :class="{ 'is-active': preferredLayout === 'standard' }"
+                        :aria-checked="preferredLayout === 'standard'"
+                        @click="setLayoutMode('standard')"
+                      >
+                        <PhListChecks :size="14" aria-hidden="true" /><span>标准模式</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        class="co-mode-opt"
+                        :class="{ 'is-active': preferredLayout === 'pro' }"
+                        :aria-checked="preferredLayout === 'pro'"
+                        @click="setLayoutMode('pro')"
+                      >
+                        <PhColumns :size="14" aria-hidden="true" /><span>专业导演台</span>
+                      </button>
+                    </div>
+                  </div>
+                  <p class="co-hint">
+                    标准模式采用五步向导与舒展两栏布局；专业模式采用三栏监视器、常驻 AI 副导与比例时间轴（窗口小于 960px 时自动回退为标准布局）。
+                  </p>
+                </div>
                 <template v-if="allowExternal">
                   <div class="co-field">
                     <span>人物小传、性格、剧情与台词</span>
@@ -3799,207 +6898,6 @@ const clock = (time: number) =>
                   </div>
                 </div>
               </section>
-              <section v-else-if="!panel && p.step === 0">
-                <div class="co-row co-between co-hero">
-                  <div>
-                    <h2>选角与定妆</h2>
-                    <p>
-                      {{
-                        p.roles.length
-                          ? p.roles.length +
-                            " 位角色 · " +
-                            p.roles.reduce((n, r) => n + r.photos.length, 0) +
-                            " 张定妆照。点击照片组查看全部。"
-                          : "从角色库选人，或批量导入定妆文件夹。"
-                      }}
-                    </p>
-                  </div>
-                  <div class="co-row co-gap" v-if="p.roles.length">
-                    <button class="co-btn" @click="editRole()">
-                      <PhPlus />添加角色</button
-                    ><button class="co-btn co-quiet" @click="library">
-                      <PhUsers />从角色库选
-                    </button>
-                    <button
-                      class="co-btn co-quiet"
-                      @click="folderInput?.click()"
-                    >
-                      <PhFolderOpen />导入定妆文件夹
-                    </button>
-                  </div>
-                </div>
-                <div v-if="p.roles.length" class="co-castgrid">
-                  <article class="co-actor" v-for="r in p.roles" :key="r.id">
-                    <button class="co-cover" @click="editRole(r)">
-                      <span v-if="photos[r.photos[0]]" class="co-img"
-                        ><img :src="photos[r.photos[0]]" :alt="r.name"
-                      /></span>
-                      <span v-else class="co-blank"><PhUser :size="52" /></span>
-                      <span class="co-cardedit"><PhPencilSimple />人设</span>
-                      <span class="co-caps"
-                        ><strong>{{ r.name }}</strong
-                        ><span>{{
-                          r.personality || r.intro || "补充人物介绍与性格"
-                        }}</span></span
-                      >
-                    </button>
-                    <div class="co-actorfoot">
-                      <button
-                        class="co-faces"
-                        :aria-label="'查看' + r.name + '的全部定妆照'"
-                        @click="viewRole(r)"
-                      >
-                        <span
-                          v-for="key in contactViews(r)"
-                          :key="key"
-                          class="co-img"
-                          ><img :src="photos[key]" alt="" /></span
-                        ><span>{{ r.photos.length }} 张参考图</span>
-                      </button>
-                      <button class="co-btn co-small" @click="audition(r)">
-                        <PhPlay />试镜
-                      </button>
-                    </div>
-                  </article>
-                </div>
-                <div v-else class="co-empty">
-                  <PhUserPlus :size="40" />
-                  <h3>选择出场角色，也可以直接从画面开始</h3>
-                  <div class="co-row">
-                    <button class="co-btn co-primary" @click="editRole()">
-                      <PhPlus />添加角色
-                    </button>
-                    <button class="co-btn" @click="library">
-                      <PhUsers />从角色库选
-                    </button>
-                    <button class="co-btn" @click="folderInput?.click()">
-                      <PhFolderOpen />导入定妆文件夹
-                    </button>
-                  </div>
-                  <button
-                    class="co-btn co-quiet co-small"
-                    @click="projectInput?.click()"
-                  >
-                    <PhFolderOpen />打开工程
-                  </button>
-                </div>
-                <div class="co-foot">
-                  <span class="co-hint"
-                    >定妆照用于人物参考。首尾帧由你在需要转场时单独指定。</span
-                  ><button class="co-btn co-primary" @click="go(count ? 1 : 3)">
-                    {{
-                      count
-                        ? "返回分镜"
-                        : p.roles.length
-                          ? "下一步，写剧本"
-                          : "先写剧情或传首尾帧"
-                    }}
-                  </button>
-                </div>
-              </section>
-              <section
-                v-else-if="!panel && p.step === 3 && count"
-                class="co-stack co-written"
-              >
-                <div class="co-row co-between">
-                  <div>
-                    <h2>分场剧本</h2>
-                    <p>
-                      {{ count }} 镜 · {{ lineCount }} 句对白 ·
-                      {{ total }} 秒。每处修改都同步到对应分镜。
-                    </p>
-                  </div>
-                  <div class="co-row co-gap">
-                    <ASelect
-                      aria-label="按角色筛选剧本"
-                      v-model:value="dialogueRole"
-                      :options="[
-                        { label: '全部角色', value: '' },
-                        ...p.roles.map((r) => ({ label: r.name, value: r.id })),
-                      ]"
-                    />
-                    <button
-                      class="co-btn"
-                      @click="
-                        go(1);
-                        editingStory = true;
-                      "
-                    >
-                      编辑原始剧情
-                    </button>
-                    <button class="co-btn co-primary" @click="go(1)">
-                      查看分镜
-                    </button>
-                  </div>
-                </div>
-                <ColabOneDramaInsert
-                  label="在开头插入"
-                  :photos="photos"
-                  @insert="insert($event, -1)"
-                />
-                <article
-                  class="co-stack co-talkscene"
-                  v-for="(sh, i) in p.shots"
-                  v-show="
-                    !dialogueRole ||
-                    colabOneDramaCast(sh).includes(dialogueRole)
-                  "
-                  :key="sh.id"
-                >
-                  <div class="co-row co-between">
-                    <strong class="co-beat"
-                      ><b>第 {{ i + 1 }} 镜</b>{{ sh.title }}</strong
-                    ><button
-                      class="co-btn co-quiet co-small"
-                      @click="
-                        go(1);
-                        pick(i);
-                      "
-                    >
-                      查看本镜
-                    </button>
-                  </div>
-                  <label class="co-field co-script-scene"
-                    ><span>场景</span
-                    ><input
-                      :aria-label="'第 ' + (i + 1) + ' 镜场景'"
-                      :disabled="sh.locked"
-                      v-model="sh.scene"
-                      maxlength="300"
-                      placeholder="内景 · 地点 · 日夜"
-                  /></label>
-                  <textarea
-                    v-model="sh.desc"
-                    @input="delete sh.music"
-                    :rows="sh.kind === 'card' ? 1 : 2"
-                    :aria-label="'第 ' + (i + 1) + ' 镜动作'"
-                    :maxlength="sh.kind === 'card' ? 80 : 3000"
-                    :disabled="sh.locked"
-                    placeholder="动作与画面"
-                  />
-                  <span class="co-meta" v-if="colabOneDramaCast(sh).length"
-                    >{{ sh.excludeCast ? "画外音" : "出场" }} ·
-                    {{ colabOneDramaCast(sh).map(roleName).join("、") }}</span
-                  >
-                  <ColabOneDramaLines
-                    :plan="p"
-                    :roles="p.roles"
-                    :shot="sh"
-                    :index="i"
-                    :photos="photos"
-                    @rewrite="textProvider ? rewrite(i) : open('settings')"
-                    @library="library"
-                    @checkpoint="checkpoint"
-                    @insert="(kind, at) => insert(kind, i, at)"
-                    @error="fail"
-                  />
-                </article>
-                <div class="co-foot co-end">
-                  <button class="co-btn co-primary" @click="go(1)">
-                    完成对白，查看分镜
-                  </button>
-                </div>
-              </section>
               <section v-else-if="panel === 'refs' && s" class="co-stack">
                 <h3>
                   第 {{ p.index + 1 }} 镜 · 实际使用 {{ selectedImageCount }} /
@@ -4063,1643 +6961,8 @@ const clock = (time: number) =>
                   </button>
                 </div>
               </section>
-              <section v-else-if="!panel && (p.step === 1 || p.step === 3)">
-                <button
-                  v-if="compactStory"
-                  class="co-storybox co-story-summary"
-                  aria-label="编辑整段剧情"
-                  @click="editingStory = true"
-                >
-                  <PhFileText /><span>{{ p.story }}</span
-                  ><strong><PhPencilSimple />编辑剧情</strong>
-                </button>
-                <div
-                  v-if="!compactStory"
-                  class="co-row co-between co-hero co-script-intro"
-                >
-                  <div>
-                    <h2>{{ count ? "原始剧情" : "剧本与场次" }}</h2>
-                    <p v-if="!p.roles.length">
-                      可以直接粘贴剧情，没有固定角色也能拍。
-                    </p>
-                    <p v-else-if="textProvider">
-                      粘贴整段剧情，AI 会按角色性格自动编排分镜和台词。
-                    </p>
-                    <p v-else>
-                      可直接粘贴现成剧本，空行换镜，用「角色名：台词」标明对白。
-                    </p>
-                  </div>
-                  <div class="co-row co-gap">
-                    <input
-                      ref="scriptInput"
-                      hidden
-                      type="file"
-                      accept="text/plain,.txt"
-                      @change="importText"
-                    />
-                    <button
-                      class="co-btn co-small co-quiet"
-                      @click="scriptInput?.click()"
-                    >
-                      <PhUploadSimple />导入 TXT
-                    </button>
-                    <button
-                      class="co-btn co-small"
-                      :class="{ 'is-chosen': p.autoCamera }"
-                      :aria-pressed="!!p.autoCamera"
-                      title="拆分剧本时，按镜头内容安排景别、摄影机运动和构图"
-                      @click="p.autoCamera = !p.autoCamera"
-                    >
-                      <PhCheck v-if="p.autoCamera" /><PhVideoCamera
-                        v-else
-                      />自动设计镜头
-                    </button>
-                    <button
-                      class="co-btn co-small co-quiet"
-                      @click="open('projects')"
-                    >
-                      {{ p.format }} · {{ p.style }}<PhPencilSimple />
-                    </button>
-                  </div>
-                </div>
-                <section v-if="!compactStory" class="co-storybox">
-                  <p v-if="count" class="co-hint">
-                    重新编排会重建分镜。只改一句台词或一场动作时，可直接编辑分场剧本。
-                  </p>
-                  <textarea
-                    v-model="p.story"
-                    :rows="count ? 4 : 7"
-                    maxlength="40000"
-                    aria-label="整段剧情"
-                    placeholder="粘贴完整剧情或现成剧本。可用「内景 · 会客室 · 夜」分场，空行换镜。角色名后加冒号即可写入指定台词。"
-                    @paste="pasteStory"
-                  />
-                  <div class="co-row co-between co-storytools">
-                    <div class="co-row co-gap co-cast-tags">
-                      <button
-                        class="co-person co-personality"
-                        v-for="r in p.roles"
-                        :key="r.id"
-                        @click="editRole(r)"
-                      >
-                        <span v-if="photos[r.photos[0]]" class="co-img"
-                          ><img :src="photos[r.photos[0]]" alt="" /></span
-                        ><span class="co-blank" v-else><PhUser /></span>
-                        <strong>{{ r.name }}</strong><span>{{
-                          r.personality.slice(0, 10) || "设定性格"
-                        }}</span
-                        ><PhPencilSimple />
-                      </button>
-                    </div>
-                    <div class="co-row co-gap">
-                      <button
-                        v-if="!p.story && !count"
-                        class="co-btn co-quiet co-small"
-                        @click="loadExample"
-                      >
-                        试试示例
-                      </button>
-                      <button
-                        v-if="p.story"
-                        class="co-btn co-quiet co-small"
-                        @click="
-                          checkpoint();
-                          p.story = '';
-                        "
-                      >
-                        清空
-                      </button>
-                      <button
-                        v-if="count && p.story.trim()"
-                        class="co-btn co-small co-quiet"
-                        @click="editingStory = false"
-                      >
-                        收起剧情
-                      </button>
-                      <button
-                        v-if="p.story.trim()"
-                        class="co-btn co-small"
-                        @click="arrange(false)"
-                      >
-                        按原文分镜
-                      </button>
-                      <button
-                        v-if="textProvider"
-                        class="co-btn co-ai co-small"
-                        :disabled="!p.story.trim()"
-                        @click="arrange()"
-                      >
-                        <PhSparkle />{{ count ? "重新编排" : "AI 编排" }}
-                      </button>
-                      <button
-                        v-else-if="allowExternal"
-                        class="co-btn co-small co-ai"
-                        @click="open('settings')"
-                      >
-                        <PhSparkle />设置 AI 编排
-                      </button>
-                    </div>
-                  </div>
-                  <p v-if="p.autoCamera" class="co-hint">
-                    自动拆镜会结合人物调度，给出景别和拍摄手法。可在分镜阶段逐镜修改。
-                  </p>
-                  <span v-if="textProvider && !count" class="co-hint"
-                    >首次粘贴或导入会把剧情与文字人设发送至{{
-                      names[textProvider]
-                    }}。可在创作设置中关闭。</span
-                  >
-                </section>
-                <div v-if="!count" class="co-frame-start co-stack">
-                  <div class="co-row co-between">
-                    <div>
-                      <h3>从画面开始</h3>
-                      <p>需要衔接场景时，可单独指定首帧或尾帧。</p>
-                    </div>
-                    <button class="co-btn co-small" @click="insert('shot', -1)">
-                      <PhPencilSimple />手动写分镜
-                    </button>
-                  </div>
-                  <ColabOneDramaFrames
-                    :photos="photos"
-                    :allow-external="allowExternal"
-                    @upload="loadFrames"
-                    @update="setFrames"
-                  />
-                </div>
-                <template v-else-if="s">
-                  <div class="co-row co-between co-arranged">
-                    <div class="co-row co-gap">
-                      <h3><PhFilmSlate />分镜与对白</h3>
-                      <span class="co-meta"
-                        >{{ count }} 镜 · {{ lineCount }} 句对白 ·
-                        {{ total }} 秒</span
-                      >
-                    </div>
-                    <div class="co-row co-gap">
-                      <button
-                        class="co-btn co-small"
-                        :class="{ 'is-chosen': camerasOpen }"
-                        :aria-expanded="camerasOpen"
-                        @click="camerasOpen = !camerasOpen"
-                      >
-                        <PhVideoCamera />摄影设计
-                      </button>
-                      <button class="co-btn co-quiet co-small" @click="go(3)">
-                        <PhFileText />全剧对白
-                      </button>
-                      <button class="co-btn co-quiet co-small" @click="go(4)">
-                        拍摄检查
-                      </button>
-                      <button
-                        class="co-btn co-primary"
-                        @click="
-                          draft || finalCut || pendingCut || !canShoot
-                            ? go(2)
-                            : shoot('draft')
-                        "
-                      >
-                        <PhFilmSlate />{{
-                          pendingCut
-                            ? pendingCut.remixedFrom
-                              ? "查看混音进度"
-                              : "查看拍摄进度"
-                            : finalCut
-                              ? "查看正式版"
-                              : draft
-                                ? "查看初剪"
-                                : canShoot
-                                  ? revisedDraft
-                                    ? "重拍标记并更新初剪"
-                                    : "生成初剪"
-                                  : "预演全片"
-                        }}
-                      </button>
-                    </div>
-                  </div>
-                  <ColabOneDramaScore
-                    :plan="p"
-                    :disabled="!!busy || !!pendingCut"
-                    :outdated="scoreOutdated"
-                    :upgrade="!share && !needsUpgrade"
-                    @upgrade="emit('upgrade')"
-                    @change="setScore"
-                  />
-                  <div v-if="unconfirmed.length" class="co-row co-gap">
-                    <strong>白模待确认</strong>
-                    <button
-                      v-for="index in unconfirmed"
-                      :key="index"
-                      class="co-btn co-small"
-                      :disabled="!!busy"
-                      @click="showStage(index)"
-                    >
-                      第 {{ index + 1 }} 镜
-                    </button>
-                  </div>
-                  <ColabOneDramaCameras
-                    v-if="camerasOpen"
-                    :key="s.id"
-                    :shots="p.shots"
-                    :index="p.index"
-                    @apply="applyCameras"
-                    @close="camerasOpen = false"
-                  />
-                  <div
-                    v-else-if="textProvider && framed.length > 1"
-                    class="co-row co-between co-drama-batch"
-                  >
-                    <span class="co-hint"
-                      >只改有首尾帧且未锁定的画面描述。每镜向{{
-                        names[textProvider]
-                      }}发送一次图片和剧情。</span
-                    >
-                    <button
-                      class="co-btn co-small co-ai"
-                      @click="inferFrames(true)"
-                    >
-                      <PhSparkle />一起推演 {{ framed.length }} 镜
-                    </button>
-                  </div>
-                  <div class="co-editpair co-written" :key="s.id">
-                    <div class="co-stack">
-                      <div class="co-row co-between">
-                        <strong class="co-beat"
-                          ><b>第 {{ p.index + 1 }} 镜</b>{{ s.title }}</strong
-                        >
-                        <div v-if="count > 1" class="co-row co-gap co-shot-nav">
-                          <button
-                            class="co-btn co-small"
-                            :disabled="!p.index"
-                            @click="seek(p.index - 1)"
-                          >
-                            上一镜
-                          </button>
-                          <button
-                            class="co-btn co-small"
-                            :disabled="p.index === count - 1"
-                            @click="seek(p.index + 1)"
-                          >
-                            下一镜
-                          </button>
-                        </div>
-                        <button
-                          v-if="s.locked"
-                          class="co-btn co-small co-quiet"
-                          @click="
-                            checkpoint();
-                            s.locked = false;
-                          "
-                        >
-                          <PhLock />解锁
-                        </button>
-                        <button
-                          v-else
-                          class="co-btn co-small co-quiet"
-                          :aria-expanded="advanced"
-                          @click="advanced = !advanced"
-                        >
-                          <PhSlidersHorizontal />{{
-                            advanced ? "收起调整" : "调整本镜"
-                          }}
-                        </button>
-                      </div>
-                      <fieldset class="co-stack" :disabled="s.locked">
-                        <div v-if="s.kind !== 'shot'" class="co-row co-between">
-                          <strong>{{ colabOneDramaKinds[s.kind] }}</strong>
-                          <ASelect
-                            v-if="s.kind === 'reaction'"
-                            :disabled="s.locked"
-                            v-model:value="s.cast[0]"
-                            aria-label="反应角色"
-                            :options="roleOptions"
-                          />
-                          <ASelect
-                            :disabled="s.locked"
-                            v-model:value="s.seconds"
-                            aria-label="过场时长"
-                            :options="durations"
-                          />
-                        </div>
-                        <details
-                          v-if="s.kind !== 'card'"
-                          class="co-transition-frames"
-                          :open="!!(s.firstFrame || s.lastFrame)"
-                        >
-                          <summary>
-                            场景衔接 · 首尾帧<span>{{
-                              s.firstFrame || s.lastFrame
-                                ? [
-                                    s.firstFrame && "首帧",
-                                    s.lastFrame && "尾帧",
-                                  ]
-                                    .filter(Boolean)
-                                    .join("和") + "已指定"
-                                : "可选"
-                            }}</span>
-                          </summary>
-                          <p class="co-hint">
-                            切换场景或接续上一镜时，手动指定起点或落点。普通镜头留空即可。
-                          </p>
-                          <ColabOneDramaFrames
-                            :shot="s"
-                            :photos="photos"
-                            :previous="p.shots[p.index - 1]?.lastFrame"
-                            :allow-external="allowExternal"
-                            :provider="
-                              textProvider ? names[textProvider] : undefined
-                            "
-                            @upload="loadFrames"
-                            @update="setFrames"
-                            @infer="inferFrames()"
-                            @settings="open('settings')"
-                          />
-                          <button
-                            v-if="s.firstFrame && s.lastFrame"
-                            class="co-btn co-small co-quiet"
-                            @click="setFrames()"
-                          >
-                            清除本镜首尾帧
-                          </button>
-                        </details>
-                        <ColabOneDramaMotion
-                          v-if="s.kind !== 'card'"
-                          :key="s.id"
-                          :shot="s"
-                          :plan="p"
-                          :photos="photos"
-                          :outdated="motionOutdated"
-                          :native="nativeStage && !pendingCut"
-                          :ai="!!textProvider"
-                          @stage="stageCurrent($event, p.index)"
-                          @inspect="showStage"
-                          @attach="attachMotion"
-                          @checkpoint="checkpoint"
-                        />
-                        <div
-                          v-if="s.kind === 'shot' && p.roles.length"
-                          class="co-row co-gap co-frame-cast"
-                        >
-                          <button
-                            class="co-btn co-small"
-                            :aria-pressed="!!s.excludeCast"
-                            :class="{ 'is-chosen': s.excludeCast }"
-                            @click="
-                              checkpoint();
-                              if (s.excludeCast) delete s.excludeCast;
-                              else s.excludeCast = true;
-                            "
-                          >
-                            <PhCheck v-if="s.excludeCast" />角色不出镜
-                          </button>
-                          <span class="co-hint" v-if="s.excludeCast">{{
-                            s.lines.length
-                              ? "保留画外音，不带入角色照片。"
-                              : "只按画面拍摄。"
-                          }}</span>
-                          <span class="co-hint" v-else>{{
-                            colabOneDramaCast(s).map(roleName).join("、") ||
-                            "未指定出场角色"
-                          }}</span>
-                          <button
-                            class="co-btn co-quiet co-small"
-                            v-if="!advanced"
-                            @click="advanced = true"
-                          >
-                            选出场角色
-                          </button>
-                        </div>
-                        <label
-                          v-if="s.kind !== 'card'"
-                          class="co-field co-script-scene"
-                          ><span>场景</span>
-                          <input
-                            v-model="s.scene"
-                            @input="delete s.music"
-                            maxlength="300"
-                            aria-label="场次与地点"
-                            placeholder="场次 · 内外景 · 地点 · 日夜"
-                          />
-                        </label>
-                        <textarea
-                          id="co-drama-desc"
-                          class="co-written-desc"
-                          :maxlength="s.kind === 'card' ? 80 : 3000"
-                          :rows="s.kind === 'card' ? 1 : 2"
-                          :placeholder="
-                            s.kind === 'card'
-                              ? '例如，三年后'
-                              : s.kind === 'cutaway'
-                                ? '例如，空荡的站台上，末班列车缓缓驶离。'
-                                : colabOneDramaFramePrompt(s) ||
-                                  '写下这一镜的画面和动作'
-                          "
-                          :aria-label="
-                            s.kind === 'card' ? '时间字幕' : '本镜画面'
-                          "
-                          v-model="s.desc"
-                          @input="delete s.music"
-                        />
-                        <div class="co-stack co-callout" v-if="advanced">
-                          <label class="co-field"
-                            ><span>镜头名</span
-                            ><input
-                              v-model="s.title"
-                              @input="delete s.music"
-                              maxlength="60"
-                          /></label>
-                          <template v-if="s.kind !== 'card'">
-                            <div class="co-row co-gap" v-if="s.kind === 'shot'">
-                              <span class="co-meta">出场</span>
-                              <button
-                                v-for="a in p.roles"
-                                :key="a.id"
-                                class="co-btn co-small"
-                                :class="{
-                                  'is-chosen':
-                                    !s.excludeCast &&
-                                    colabOneDramaCast(s).includes(a.id),
-                                }"
-                                :disabled="
-                                  !s.excludeCast &&
-                                  s.lines.some((l) => l.who === a.id)
-                                "
-                                @click="
-                                  checkpoint();
-                                  if (s.excludeCast) s.cast = [];
-                                  delete s.excludeCast;
-                                  s.cast = s.cast.includes(a.id)
-                                    ? s.cast.filter((id) => id !== a.id)
-                                    : [...s.cast, a.id];
-                                "
-                              >
-                                {{ a.name }}
-                              </button>
-                            </div>
-                            <div class="co-row co-gap">
-                              <div class="co-field">
-                                <span>时长</span>
-                                <ASelect
-                                  :disabled="s.locked"
-                                  aria-label="镜头时长"
-                                  v-model:value="s.seconds"
-                                  :options="durations"
-                                />
-                              </div>
-                            </div>
-                            <ColabOneDramaBeats
-                              :key="s.id + '-beats'"
-                              :shot="s"
-                              :roles="p.roles"
-                              @checkpoint="checkpoint"
-                            />
-                            <ColabOneDramaSetup
-                              :plan="p"
-                              :key="s.id"
-                              :shot="s"
-                              :previous="p.shots[p.index - 1]"
-                              @checkpoint="checkpoint"
-                            />
-                            <details class="co-notes">
-                              <summary>场记与接戏 · 第 {{ s.take }} 条</summary>
-                              <div class="co-stack">
-                                <p
-                                  v-if="
-                                    p.index && p.shots[p.index - 1].continuity
-                                  "
-                                >
-                                  上镜结束　{{
-                                    p.shots[p.index - 1].continuity
-                                  }}
-                                </p>
-                                <label class="co-field"
-                                  ><span>接戏说明</span
-                                  ><textarea
-                                    v-model="s.continuity"
-                                    maxlength="500"
-                                    rows="2"
-                                    placeholder="站位、光线、眼神、道具或动作的衔接"
-                                  />
-                                </label>
-                                <label class="co-field"
-                                  ><span>环境声</span
-                                  ><input
-                                    v-model="s.sound"
-                                    @input="delete s.music"
-                                    maxlength="500"
-                                    placeholder="雨声、列车驶过的声音"
-                                /></label>
-                              </div>
-                            </details>
-                            <div class="co-stack co-instruction">
-                              <div class="co-row co-between">
-                                <strong>H3 拍摄指令</strong>
-                                <button
-                                  class="co-btn co-ai co-small"
-                                  v-if="textProvider || allowExternal"
-                                  @click="prepareDirections(s)"
-                                >
-                                  <PhSparkle />{{
-                                    !textProvider
-                                      ? "设置文字服务"
-                                      : colabOneDramaDirection(s, p)
-                                        ? "细化本镜指令"
-                                        : "编写本镜指令"
-                                  }}
-                                </button>
-                              </div>
-                              <div class="co-row co-gap">
-                                <button
-                                  type="button"
-                                  class="co-btn co-small"
-                                  :class="{ 'is-chosen': autoCraft }"
-                                  :aria-pressed="autoCraft"
-                                  :disabled="s.locked"
-                                  @click="toggleCraft"
-                                >
-                                  自动补充摄影指导
-                                </button>
-                                <small class="co-hint">{{
-                                  autoCraft
-                                    ? "按本镜景别、机位与调度编写，直接随片提交。"
-                                    : "保留原摄影说明。"
-                                }}</small>
-                              </div>
-                              <details
-                                v-if="
-                                  colabOneDramaDirection(s, p) && s.direction
-                                "
-                              >
-                                <summary>查看英文画面与声音说明</summary>
-                                <p>{{ s.direction.action }}</p>
-                                <p v-if="actionNotes">{{ actionNotes }}</p>
-                                <p>{{ s.direction.ambience }}</p>
-                                <p
-                                  v-for="(v, i) in s.direction.voices"
-                                  :key="i"
-                                >
-                                  第 {{ i + 1 }} 句 · {{ v }}
-                                </p>
-                              </details>
-                              <p v-else>
-                                当前使用本镜原文。{{
-                                  textProvider
-                                    ? "可用 " +
-                                      names[textProvider] +
-                                      " 编写英文摄影和声音说明，只发送文字。"
-                                    : "可在场记单中批量编写英文摄影和声音说明。"
-                                }}对白保留原文。
-                              </p>
-                              <details
-                                v-if="
-                                  actionNotes && !colabOneDramaDirection(s, p)
-                                "
-                              >
-                                <summary>查看摄影与动作指令</summary>
-                                <p>{{ actionNotes }}</p>
-                              </details>
-                            </div>
-                          </template>
-                          <div class="co-row co-between">
-                            <button
-                              class="co-btn co-quiet co-small"
-                              @click="
-                                checkpoint();
-                                s.locked = true;
-                                advanced = false;
-                              "
-                            >
-                              <PhLock />锁定</button
-                            ><button
-                              class="co-btn co-small"
-                              @click="advanced = false"
-                            >
-                              <PhCheck />完成调整
-                            </button>
-                          </div>
-                        </div>
-                      </fieldset>
-                      <ColabOneDramaLines
-                        :plan="p"
-                        :roles="p.roles"
-                        :shot="s"
-                        :index="p.index"
-                        :photos="photos"
-                        @rewrite="
-                          textProvider ? rewrite(p.index) : open('settings')
-                        "
-                        @library="library"
-                        @checkpoint="checkpoint"
-                        @insert="(kind, at) => insert(kind, p.index, at)"
-                        @error="fail"
-                      />
-                    </div>
-                    <div class="co-stack co-shot-right">
-                      <button
-                        class="co-still"
-                        :class="{ 'is-anchored': s.firstFrame || s.lastFrame }"
-                        aria-label="试演这一镜"
-                        @click="rehearse('trial')"
-                      >
-                        <span class="co-title-frame" v-if="s.kind === 'card'"
-                          ><span>{{ s.desc }}</span></span
-                        >
-                        <ColabOneDramaCastPreview
-                          v-else-if="ensemble(s)"
-                          :shot="s"
-                          :roles="p.roles"
-                          :photos="photos"
-                        />
-                        <span class="co-img" v-else-if="previewPhoto(s)"
-                          ><img :src="previewPhoto(s)" alt=""
-                        /></span>
-                        <span v-else class="co-title-frame"
-                          ><span>{{ s.title }}</span></span
-                        >
-                        <span class="co-film-tag"
-                          >镜 {{ p.index + 1 }}　条 {{ s.take
-                          }}{{
-                            s.firstFrame
-                              ? " · 首帧"
-                              : s.lastFrame
-                                ? " · 尾帧"
-                                : ensemble(s)
-                                  ? " · " +
-                                    colabOneDramaCast(s).length +
-                                    " 人出场"
-                                  : ""
-                          }}</span
-                        >
-                        <span class="co-bigplay"
-                          ><PhPlay weight="fill" :size="22"
-                        /></span>
-                        <span class="co-staticline">{{
-                          s.lines[0]?.text
-                        }}</span>
-                      </button>
-                      <div class="co-row co-between">
-                        <button
-                          v-if="s.kind !== 'card'"
-                          class="co-btn co-small co-quiet"
-                          @click="openViews()"
-                        >
-                          <PhImage />{{ selectedImageCount }}
-                          张参考图
-                        </button>
-                        <span class="co-meta" :title="s.camera"
-                          >{{
-                            s.kind === "card"
-                              ? "淡入淡出"
-                              : s.frame +
-                                " · " +
-                                (colabOneDramaCameraFor(s)?.name || s.camera)
-                          }}
-                          · {{ s.seconds }} 秒</span
-                        >
-                      </div>
-                      <div
-                        v-if="
-                          s.setup?.angle ||
-                          s.setup?.composition ||
-                          s.setup?.focus ||
-                          s.setup?.lens
-                        "
-                        class="co-meta"
-                      >
-                        {{
-                          [
-                            s.setup.angle,
-                            s.setup.composition,
-                            s.setup.lens,
-                            s.setup.focus,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")
-                        }}
-                      </div>
-                      <div class="co-row co-gap">
-                        <input
-                          ref="shotInput"
-                          type="file"
-                          hidden
-                          accept="image/png,image/jpeg,image/webp"
-                          @change="readPhotos(shotInput?.files || null, true)"
-                        />
-                        <button
-                          v-if="s.kind !== 'card'"
-                          :disabled="s.locked"
-                          class="co-btn co-small"
-                          @click="shotInput?.click()"
-                        >
-                          <PhUploadSimple />{{
-                            s.image ? "替换构图" : "传构图"
-                          }}
-                        </button>
-                        <button
-                          v-if="s.image"
-                          :disabled="s.locked"
-                          class="co-btn co-tool"
-                          aria-label="移除构图"
-                          @click="
-                            checkpoint();
-                            s.image = '';
-                            delete s.direction;
-                          "
-                        >
-                          <PhX />
-                        </button>
-                        <button
-                          class="co-btn co-small"
-                          @click="rehearse('around')"
-                        >
-                          <PhPlay />连看前后
-                        </button>
-                        <button
-                          class="co-btn co-small"
-                          @click="rehearse('trial')"
-                        >
-                          试演本镜
-                        </button>
-                      </div>
-                      <div class="co-h3-check" v-if="s.kind !== 'card'">
-                        <div class="co-row co-between">
-                          <b>{{
-                            s.motion?.enabled
-                              ? "H3 · 运动参考"
-                              : refs.length || s.image
-                                ? "H3 · 多参考"
-                                : s.firstFrame || s.lastFrame
-                                  ? "H3 · 关键帧"
-                                  : "H3 · 文生视频"
-                          }}</b>
-                          <button
-                            class="co-btn co-quiet co-small"
-                            @click="go(4)"
-                          >
-                            {{
-                              colabOneDramaDirection(s, p)
-                                ? "拍摄指令就绪"
-                                : "检查拍摄指令"
-                            }}
-                          </button>
-                        </div>
-                        <p v-if="s.review === 'retake'">
-                          场记已标为待重拍。{{ s.memo }}
-                        </p>
-                        <p v-if="actionNotes && action?.pace === '迅速'">
-                          {{
-                            action.drop
-                              ? "随警示立即下蹲，不等台词说完。"
-                              : "动作跟随信号立即开始，按实速完成。"
-                          }}
-                        </p>
-                        <button
-                          v-if="riskPhoto && !s.locked"
-                          class="co-btn co-small co-review-ref-alert"
-                          @click="
-                            openViews(
-                              riskPhoto.role.id,
-                              p.index,
-                              riskPhoto.photo,
-                            )
-                          "
-                        >
-                          <PhImage />检查{{
-                            riskPhoto.role.name
-                          }}的参考照，避免带入原图道具
-                        </button>
-                        <p
-                          v-if="
-                            state.runtime.state === 'ready' &&
-                            (!supportsViewHints ||
-                              (!supportsLineCue &&
-                                colabOneDramaLineCue(
-                                  s,
-                                  colabOneDramaDirection(s, p) ?? null,
-                                ))) &&
-                            !needsUpgrade
-                          "
-                        >
-                          当前设备使用旧版拍摄服务。{{
-                            !supportsViewHints
-                              ? "更新后可识别定妆角度并优化采样。"
-                              : "更新后可按指定时机安排首句台词。"
-                          }}
-                          <button
-                            v-if="!share"
-                            @click="emit('upgrade')"
-                            class="co-btn co-small"
-                          >
-                            热更新
-                          </button>
-                        </p>
-                      </div>
-                      <p
-                        class="co-hint"
-                        v-if="
-                          s.kind !== 'card' &&
-                          !s.motion?.enabled &&
-                          !selectedImageCount
-                        "
-                      >
-                        当前按文字拍摄。人物照片或场景构图能帮助保持画面一致。
-                      </p>
-                    </div>
-                  </div>
-                </template>
-              </section>
-              <ColabOneDramaSheet
-                v-else-if="!panel && p.step === 4 && s"
-                :plan="p"
-                :has-ai="!!textProvider"
-                :can-export="!share || canDownload"
-                @edit="
-                  go(1);
-                  pick($event);
-                "
-                @review="
-                  pick($event);
-                  go(2);
-                "
-                @refs="openViews('', $event)"
-                @prepare="prepareDirections()"
-                @checkpoint="checkpoint"
-              />
-              <section v-else-if="watchable && frame.sh">
-                <div class="co-row co-between co-hero" v-if="reviewing">
-                  <div>
-                    <h2>
-                      {{
-                        version
-                          ? labels[colabOneDramaVersionKey(version)]
-                          : "检查分镜"
-                      }}
-                    </h2>
-                    <p>
-                      {{ singleReview ? version?.plan.title : p.title }} ·
-                      {{ p.format }} · {{ scenes.length }} 镜 ·
-                      {{ clock(previewDuration) }}
-                      <strong
-                        v-if="version && result && !showingOldTake"
-                        class="co-spark"
-                      >
-                        · {{ colabOneDramaMixLabel(version) }}</strong
-                      >
-                    </p>
-                  </div>
-                  <button class="co-btn co-small" @click="emit('outputs')">
-                    <PhFolderOpen />作品库
-                  </button>
-                </div>
-                <ColabOneDramaScore
-                  v-if="
-                    reviewing && !singleReview && !showingOldTake && !pendingCut
-                  "
-                  :plan="p"
-                  :disabled="!!busy || working"
-                  :outdated="scoreOutdated"
-                  :upgrade="!share && !needsUpgrade"
-                  :remix="remixAction"
-                  :can-remix="canShoot"
-                  :paid="!!result && version?.delivery === 'h3_1080'"
-                  :compare="
-                    otherMix
-                      ? otherMix.scoreMode === 'auto'
-                        ? '对比配乐版'
-                        : '对比原声版'
-                      : undefined
-                  "
-                  @upgrade="emit('upgrade')"
-                  @change="setScore"
-                  @remix="remixVersion"
-                  @compare="otherMix && showVersion(otherMix)"
-                />
-                <label
-                  v-if="
-                    reviewing &&
-                    !singleReview &&
-                    !showingOldTake &&
-                    !pendingCut &&
-                    unknownGuide
-                  "
-                  class="co-row co-gap co-keep-audio"
-                >
-                  <input type="checkbox" v-model="reuseAudio" />
-                  <span
-                    >这版沿用初剪原声<small class="co-hint"
-                      >旧工程未记录此项。请按拍摄时的设置匹配分镜缓存。</small
-                    ></span
-                  >
-                </label>
-                <div class="co-review">
-                  <div>
-                    <div class="co-screen">
-                      <video
-                        v-if="movieUrl && reviewing"
-                        :src="movieUrl"
-                        ref="video"
-                        :key="movieUrl"
-                        playsinline
-                        controls
-                        preload="metadata"
-                        @timeupdate="timeUpdate"
-                        @ended="timeUpdate"
-                        @seeking="timeUpdate"
-                        @loadedmetadata="resumeVideo"
-                        @error="
-                          movieError = '无法播放该版本，请在作品库中打开。'
-                        "
-                      ></video>
-                      <template v-else>
-                        <button
-                          class="co-drama-monitor"
-                          :class="{
-                            'is-anchored':
-                              frame.sh.firstFrame || frame.sh.lastFrame,
-                          }"
-                          @click="play"
-                          :aria-label="playing ? '暂停预演' : '播放预演'"
-                        >
-                          <span
-                            v-if="frame.sh.kind === 'card'"
-                            class="co-title-frame"
-                            >{{ frame.sh.desc }}</span
-                          >
-                          <video
-                            v-else-if="frame.sh.motion"
-                            ref="rehearsal"
-                            :key="frame.sh.id"
-                            :src="photos[frame.sh.motion.key]"
-                            playsinline
-                            muted
-                            preload="auto"
-                            @loadeddata="syncRehearsal"
-                          />
-                          <ColabOneDramaCastPreview
-                            v-else-if="ensemble(frame.sh)"
-                            :shot="frame.sh"
-                            :roles="p.roles"
-                            :photos="photos"
-                          />
-                          <img
-                            v-else-if="previewPhoto(frame.sh, frame.progress)"
-                            :src="previewPhoto(frame.sh, frame.progress)"
-                            alt=""
-                          />
-                          <span v-else>{{
-                            frame.sh.desc || frame.sh.title
-                          }}</span>
-                          <span class="co-film-tag"
-                            >{{ frame.sh.motion ? "白模预演" : "参考图预演"
-                            }}{{
-                              frame.sh.motion
-                                ? ""
-                                : frame.sh.lastFrame && frame.progress >= 0.5
-                                  ? " · 尾帧"
-                                  : frame.sh.firstFrame && frame.progress < 0.5
-                                    ? " · 首帧"
-                                    : ""
-                            }}</span
-                          ><span class="co-staticline">{{
-                            frame.caption
-                          }}</span>
-                          <span class="co-bigplay" v-if="!playing"
-                            ><PhPlay weight="fill"
-                          /></span>
-                        </button>
-                        <div class="co-transport">
-                          <button
-                            class="co-btn co-tool"
-                            @click="play"
-                            :aria-label="playing ? '暂停' : '播放'"
-                          >
-                            <PhPause v-if="playing" /><PhPlay v-else />
-                          </button>
-                          {{ clock(previewTime)
-                          }}<input
-                            type="range"
-                            aria-label="预演进度"
-                            :max="previewDuration"
-                            min="0"
-                            step=".1"
-                            v-model.number="previewTime"
-                            @input="!panel && !singleReview && pick(frame.i)"
-                          />{{ clock(previewDuration) }}
-                        </div>
-                      </template>
-                    </div>
-                    <p class="co-meta" v-if="movieError">{{ movieError }}</p>
-                    <div
-                      v-if="reviewing && result && !singleReview && s"
-                      class="co-row co-gap co-shot-playback"
-                    >
-                      <button
-                        class="co-btn co-small"
-                        :disabled="!movieUrl"
-                        @click="replayShot"
-                      >
-                        <PhPlay />重看本镜
-                      </button>
-                      <button
-                        class="co-btn co-small"
-                        :aria-pressed="loopIndex === p.index"
-                        :class="{ 'is-chosen': loopIndex === p.index }"
-                        :disabled="!movieUrl"
-                        @click="toggleLoop"
-                      >
-                        <PhArrowsClockwise />单镜循环
-                      </button>
-                      <button
-                        class="co-btn co-small"
-                        :disabled="!movieUrl"
-                        :aria-expanded="inspectFrames"
-                        :class="{ 'is-chosen': inspectFrames }"
-                        @click="toggleFrames"
-                      >
-                        逐帧检查
-                      </button>
-                      <button
-                        v-if="previousTake"
-                        class="co-btn co-small"
-                        :class="{ 'is-chosen': showingOldTake }"
-                        :aria-pressed="showingOldTake"
-                        @click="compareTake"
-                      >
-                        {{ showingOldTake ? "回到当前条" : "对比上一条" }}
-                      </button>
-                    </div>
-                    <div
-                      v-if="
-                        inspectFrames &&
-                        reviewing &&
-                        movieUrl &&
-                        s &&
-                        !singleReview
-                      "
-                      class="co-row co-gap co-frame-step"
-                      role="group"
-                      aria-label="本镜逐帧检查"
-                    >
-                      <button
-                        class="co-btn co-small"
-                        :disabled="frameCheck.index === 0"
-                        @click="stepFrame(-1)"
-                      >
-                        前一帧
-                      </button>
-                      <span class="co-meta"
-                        >本镜 {{ (frameCheck.index / 24).toFixed(2) }} 秒 ·
-                        {{ frameCheck.index + 1 }} /
-                        {{ frameCheck.total }} 帧</span
-                      >
-                      <button
-                        class="co-btn co-small"
-                        :disabled="frameCheck.index === frameCheck.total - 1"
-                        @click="stepFrame(1)"
-                      >
-                        后一帧
-                      </button>
-                    </div>
-                    <ColabOneDramaBeatStrip
-                      v-if="
-                        movieUrl &&
-                        reviewing &&
-                        !showingOldTake &&
-                        (s || singleReview)
-                      "
-                      :shot="singleReview ? frame.sh : s"
-                      :enabled="true"
-                      @seek="seekBeat"
-                    />
-                    <div
-                      class="co-row co-between"
-                      v-if="reviewing && displayedOutput"
-                    >
-                      <span class="co-meta">{{
-                        displayedOutput.filename
-                      }}</span>
-                      <button
-                        v-if="alternate && !showingOldTake"
-                        class="co-btn co-small"
-                        title="在同一时间点切换画质"
-                        @click="showVersion(alternate)"
-                      >
-                        <PhArrowsClockwise />{{
-                          alternate.pass === "draft" ? "对比初剪" : "对比正式版"
-                        }}
-                      </button>
-                      <button
-                        class="co-btn co-small"
-                        v-if="canDownload"
-                        @click="download"
-                      >
-                        <PhDownloadSimple />保存视频
-                      </button>
-                    </div>
-                    <p v-if="!movieUrl" class="co-meta">
-                      白模、参考图和字幕仅用于检查节奏，不占用 GPU。
-                    </p>
-                  </div>
-                  <div v-if="panel === 'audition'" class="co-stack">
-                    <h2>{{ actor.name }}</h2>
-                    <p>{{ actor.personality }}</p>
-                    <label class="co-field"
-                      ><span>试镜台词</span
-                      ><textarea
-                        v-model="auditionText"
-                        maxlength="200"
-                        rows="3"
-                      />
-                    </label>
-                    <div class="co-row co-gap">
-                      <button
-                        v-for="name in ['自然', '温柔', '克制', '激动']"
-                        :key="name"
-                        class="co-btn co-small"
-                        :class="{ 'is-chosen': acting === name }"
-                        @click="acting = name"
-                      >
-                        {{ name }}
-                      </button>
-                    </div>
-                    <div class="co-photogrid">
-                      <button
-                        class="co-imagepick"
-                        v-for="(key, i) in actor.photos"
-                        :key="key"
-                        :class="{ 'is-current': selectedPic === i }"
-                        :aria-label="'试镜照片 ' + (i + 1)"
-                        @click="selectedPic = i"
-                      >
-                        <span class="co-img"
-                          ><img :src="photos[key]" alt=""
-                        /></span>
-                      </button>
-                    </div>
-                    <button class="co-btn" @click="editRole(actor)">
-                      编辑人设
-                    </button>
-                  </div>
-                  <div class="co-stack" v-else>
-                    <div
-                      v-if="reviewing && version && !result"
-                      class="co-stack co-callout"
-                      role="status"
-                    >
-                      <strong>{{ cutStatus }}</strong>
-                      <progress
-                        v-if="working"
-                        max="1"
-                        :value="task?.progress || 0"
-                      ></progress>
-                      <p>
-                        {{
-                          task?.error ||
-                          task?.message ||
-                          "可以先回到工作流，稍后从作品库查看。"
-                        }}
-                      </p>
-                      <div class="co-row co-gap">
-                        <button
-                          v-if="working"
-                          class="co-btn co-small"
-                          @click="emit('cancel', version.task)"
-                        >
-                          取消任务
-                        </button>
-                        <button
-                          v-else
-                          class="co-btn co-small"
-                          @click="emit('sync')"
-                        >
-                          刷新
-                        </button>
-                        <button
-                          v-if="!working && remixSource"
-                          class="co-btn co-small"
-                          @click="showVersion(remixSource)"
-                        >
-                          返回原版
-                        </button>
-                        <button
-                          class="co-btn co-quiet co-small"
-                          @click="go(count ? 1 : 0)"
-                        >
-                          返回分镜
-                        </button>
-                      </div>
-                    </div>
-                    <div v-if="singleReview" class="co-stack co-callout">
-                      <h3>{{ version?.plan.title }}</h3>
-                      <p>{{ frame.sh.desc }}</p>
-                      <p v-for="line in frame.sh.lines" :key="line.id">
-                        {{ roleName(line.who) }}　{{ line.text }}
-                      </p>
-                    </div>
-                    <div
-                      v-else-if="showingOldTake && previousTake"
-                      class="co-callout co-stack"
-                    >
-                      <h3>对比中 · 第 {{ p.index + 1 }} 镜</h3>
-                      <b
-                        >正在看第
-                        {{ previousTake.plan.shots[p.index].take }} 条</b
-                      >
-                      <p>{{ previousTake.plan.shots[p.index].desc }}</p>
-                      <p>
-                        仅查看这条素材，当前第
-                        {{ s.take }} 条的分镜和场记保持不变。
-                      </p>
-                    </div>
-                    <template v-else-if="s">
-                      <div class="co-row co-between">
-                        <h3>
-                          {{ panel === "around" ? "前后衔接" : "当前镜头" }}
-                        </h3>
-                        <span class="co-meta"
-                          >第 {{ p.index + 1 }} 镜 · 第 {{ s.take }} 条</span
-                        >
-                      </div>
-                      <div class="co-callout co-stack">
-                        <b>{{ s.title }} · {{ s.seconds }} 秒</b>
-                        <p>{{ s.desc }}</p>
-                        <p v-for="l in s.lines" :key="l.id">
-                          {{ roleName(l.who) }}　{{ l.text }}
-                        </p>
-                        <span class="co-meta"
-                          >{{ s.frame }} ·
-                          {{ colabOneDramaCameraFor(s)?.name || s.camera }} ·
-                          {{ selectedImageCount }} 张参考图</span
-                        >
-                      </div>
-                      <ColabOneDramaReview
-                        v-if="reviewing"
-                        :key="s.id"
-                        :shot="s"
-                        :shots="p.shots"
-                        @checkpoint="checkpoint"
-                        @seek="seek"
-                        @pause="pauseReview"
-                      />
-                      <details
-                        v-if="reviewing && retakeNotes"
-                        :key="'fix-' + s.id"
-                        class="co-notes co-take-fix"
-                      >
-                        <summary>查看下条的动作与接戏指令</summary>
-                        <p lang="en">{{ retakeNotes }}</p>
-                        <small class="co-hint"
-                          >按勾选的问题调整。场记备注只留给剧组，不会送给模型。</small
-                        >
-                      </details>
-                      <div class="co-row co-gap">
-                        <button
-                          class="co-btn co-small"
-                          @click="
-                            go(1);
-                            advanced = true;
-                          "
-                        >
-                          <PhPencilSimple />改这一镜
-                        </button>
-                        <button
-                          v-if="reviewing && draft && s.kind !== 'card'"
-                          class="co-btn co-small"
-                          :disabled="s.locked || !canShoot || working"
-                          @click="shoot('draft', true)"
-                        >
-                          <PhArrowsClockwise />重拍本镜
-                        </button>
-                        <button
-                          class="co-btn co-small"
-                          @click="
-                            checkpoint();
-                            s.locked = !s.locked;
-                          "
-                        >
-                          <PhLock />{{ s.locked ? "解锁" : "锁定" }}
-                        </button>
-                      </div>
-                    </template>
-                    <div
-                      v-if="reviewing && versionsReady.length"
-                      class="co-versionbox"
-                    >
-                      <h3>版本</h3>
-                      <button
-                        v-for="v in versionsReady"
-                        :key="v.task"
-                        class="co-version"
-                        :class="{ 'is-current': version?.task === v.task }"
-                        @click="showVersion(v)"
-                      >
-                        <PhFilmSlate /><b>{{
-                          labels[colabOneDramaVersionKey(v)]
-                        }}</b
-                        ><span
-                          >{{ colabOneDramaMixLabel(v) }} ·
-                          {{ matched(v) ? "当前分镜" : "恢复这版" }}</span
-                        >
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <div v-if="!canShoot" class="co-row co-between co-callout">
-                  <p>{{ blocked }}</p>
-                  <button
-                    v-if="needsUpgrade && !share"
-                    class="co-btn co-small"
-                    @click="emit('upgrade')"
-                  >
-                    热更新
-                  </button>
-                  <button
-                    v-else-if="state.runtime.state !== 'ready' && !share"
-                    class="co-btn co-small"
-                    @click="emit('device')"
-                  >
-                    前往算力
-                  </button>
-                </div>
-                <ColabOneDramaDeliveryPanel
-                  v-if="
-                    reviewing &&
-                    !singleReview &&
-                    draft &&
-                    !showingOldTake &&
-                    !pendingCut
-                  "
-                  :key="JSON.stringify([p.id, draft.task, state.runtime.id])"
-                  ref="deliveryPanel"
-                  :plan="p"
-                  :delivery="delivery"
-                  :supported="supportsHD"
-                  :official-allowed="officialAllowed"
-                  :share="share"
-                  :complete="!!finalCut"
-                  :disabled="!!busy || working"
-                  @change="selectDelivery"
-                  @upgrade="emit('upgrade')"
-                  @submit="shoot('final', false, undefined, $event)"
-                />
-                <div class="co-foot">
-                  <span v-if="showingOldTake" class="co-hint"
-                    >当前正在对比上一条。</span
-                  >
-                  <span
-                    v-else-if="
-                      reviewing &&
-                      !singleReview &&
-                      markedTakes.length &&
-                      !pendingCut
-                    "
-                    class="co-hint co-retake-help"
-                  >
-                    重拍第
-                    {{ markedTakes.map((i) => i + 1).join("、") }}
-                    镜。已锁定的镜头不换条，同一设备有缓存时会复用未修改的镜头。
-                  </span>
-                  <label
-                    v-else-if="
-                      reviewing &&
-                      !singleReview &&
-                      draft &&
-                      !finalCut &&
-                      !pendingCut &&
-                      audioGuideAvailable
-                    "
-                    class="co-row co-gap co-keep-audio"
-                  >
-                    <input type="checkbox" v-model="reuseAudio" />
-                    <span
-                      >沿用初剪原声<small class="co-hint">{{
-                        reuseAudio
-                          ? "在原设备上按已确认的声音拍摄，保留对白与环境声。"
-                          : "重新生成声音，台词表现可能不同。"
-                      }}</small></span
-                    >
-                  </label>
-                  <span v-else class="co-hint"
-                    >{{ autoRelease ? "已启用完成后自动释放算力。 " : ""
-                    }}{{
-                      finalCut && reviewing
-                        ? "正式版已完成，可以在作品库查看。"
-                        : reviewing && draft
-                          ? "正式版保留分镜、台词和参考图，重新生成画面与声音。"
-                          : "视频由 Colab GPU 拍摄，首次使用需下载模型。"
-                    }}</span
-                  >
-                  <button
-                    class="co-btn co-primary"
-                    v-if="panel === 'audition'"
-                    :disabled="!canShoot"
-                    @click="shoot('audition')"
-                  >
-                    <PhFilmSlate />拍一条试镜
-                  </button>
-                  <button
-                    class="co-btn co-primary"
-                    v-else-if="panel === 'trial'"
-                    :disabled="!canShoot"
-                    @click="shoot('trial')"
-                  >
-                    拍摄这一镜 · 480P
-                  </button>
-                  <button
-                    class="co-btn co-primary"
-                    v-else-if="panel === 'around'"
-                    @click="open('')"
-                  >
-                    完成
-                  </button>
-                  <button
-                    v-else-if="
-                      version?.pass === 'audition' || version?.pass === 'trial'
-                    "
-                    class="co-btn co-primary"
-                    @click="go(version?.pass === 'audition' ? 0 : 1)"
-                  >
-                    返回创作
-                  </button>
-                  <button
-                    v-else-if="pendingCut"
-                    class="co-btn co-primary"
-                    :disabled="working"
-                    @click="showVersion(pendingCut)"
-                  >
-                    {{
-                      pendingCut.remixedFrom
-                        ? working
-                          ? "混音中"
-                          : "查看混音进度"
-                        : working
-                          ? "拍摄中"
-                          : "查看拍摄进度"
-                    }}
-                  </button>
-                  <button
-                    v-else-if="showingOldTake"
-                    class="co-btn co-primary"
-                    @click="compareTake"
-                  >
-                    退出对比
-                  </button>
-                  <button
-                    v-else-if="markedTakes.length && (draft || revisedDraft)"
-                    class="co-btn co-primary"
-                    :disabled="!canShoot || working"
-                    @click="shoot('draft', 'marked')"
-                  >
-                    <PhArrowsClockwise />{{
-                      revisedDraft
-                        ? "重拍标记并更新初剪"
-                        : "重拍标记的 " + markedTakes.length + " 镜"
-                    }}
-                  </button>
-                  <button
-                    v-else-if="result && version?.pass === 'final'"
-                    class="co-btn co-primary"
-                    @click="canDownload ? download() : go(1)"
-                  >
-                    {{ canDownload ? "保存正式版" : "返回分镜" }}
-                  </button>
-                  <button
-                    v-else-if="finalCut"
-                    class="co-btn co-primary"
-                    @click="showVersion(finalCut)"
-                  >
-                    查看正式版
-                  </button>
-                  <button
-                    v-else-if="draft"
-                    class="co-btn co-primary"
-                    :disabled="!canShoot || !deliveryPanel?.ready"
-                    @click="deliveryPanel?.request()"
-                  >
-                    <PhCheck />确认初剪，制作正式版 ·
-                    {{ delivery === "final" ? "768P" : "1080P" }}
-                  </button>
-                  <button
-                    v-else
-                    class="co-btn co-primary"
-                    :disabled="!canShoot || working"
-                    @click="shoot('draft')"
-                  >
-                    <PhFilmSlate />生成初剪 · 480P
-                  </button>
-                  <button
-                    v-if="
-                      reviewing &&
-                      draft &&
-                      !singleReview &&
-                      !showingOldTake &&
-                      !pendingCut &&
-                      !finalCut &&
-                      markedTakes.length
-                    "
-                    class="co-btn co-quiet co-small"
-                    :disabled="!canShoot || !deliveryPanel?.ready"
-                    title="沿用当前初剪，保留重拍标记"
-                    @click="deliveryPanel?.request()"
-                  >
-                    确认初剪，制作正式版 ·
-                    {{ delivery === "final" ? "768P" : "1080P" }}
-                  </button>
-                </div>
-              </section>
-              <div
-                v-if="
-                  !home &&
-                  !panel &&
-                  [1, 2].includes(p.step) &&
-                  s &&
-                  !singleReview
-                "
-                class="co-stack co-drama-timeline"
-              >
-                <div class="co-row co-between">
-                  <h3>镜头顺序</h3>
-                  <div class="co-row co-gap" v-if="p.step === 1">
-                    <button
-                      class="co-btn co-tool"
-                      :disabled="!p.index || s.locked"
-                      aria-label="前移一镜"
-                      title="前移一镜"
-                      @click="move(-1)"
-                    >
-                      <PhArrowUp />
-                    </button>
-                    <button
-                      class="co-btn co-tool"
-                      :disabled="p.index === count - 1 || s.locked"
-                      aria-label="后移一镜"
-                      title="后移一镜"
-                      @click="move(1)"
-                    >
-                      <PhArrowDown />
-                    </button>
-                    <button
-                      class="co-btn co-tool"
-                      aria-label="复制本镜"
-                      title="复制本镜"
-                      @click="duplicate"
-                    >
-                      <PhCopy />
-                    </button>
-                    <button
-                      class="co-btn co-tool"
-                      aria-label="删除本镜"
-                      title="删除本镜"
-                      :disabled="s.locked"
-                      @click="remove"
-                    >
-                      <PhTrash />
-                    </button>
-                    <button class="co-btn co-small" @click="insert('shot')">
-                      <PhPlus />加一镜
-                    </button>
-                  </div>
-                </div>
-                <div class="co-strip">
-                  <button
-                    v-for="(sh, i) in p.shots"
-                    :key="sh.id"
-                    class="co-thumb"
-                    :class="{ 'is-current': p.index === i }"
-                    :aria-label="'第 ' + (i + 1) + ' 镜 ' + sh.title"
-                    :aria-pressed="p.index === i"
-                    @click="seek(i)"
-                  >
-                    <ColabOneDramaCastPreview
-                      v-if="ensemble(sh)"
-                      :shot="sh"
-                      :roles="p.roles"
-                      :photos="photos"
-                    />
-                    <span class="co-img" v-else-if="previewPhoto(sh)"
-                      ><img :src="previewPhoto(sh)" alt=""
-                    /></span>
-                    <span class="co-title-frame" v-else
-                      ><span>{{
-                        sh.kind === "card" ? sh.desc : sh.title
-                      }}</span></span
-                    >
-                    <span class="co-idx">{{
-                      String(i + 1).padStart(2, "0")
-                    }}</span>
-                    <span
-                      v-if="sh.review"
-                      class="co-review-flag"
-                      :class="{ 'is-good': sh.review === 'retain' }"
-                    >
-                      {{ sh.review === "retain" ? "选用" : "待重拍" }}
-                    </span>
-                    <span class="co-sec"
-                      ><PhLock v-if="sh.locked" />{{ sh.seconds }}s</span
-                    >
-                  </button>
-                </div>
               </div>
-            </div>
+            </aside>
           </div>
         </div>
         <dialog
@@ -5710,7 +6973,11 @@ const clock = (time: number) =>
           aria-labelledby="co-delete-dialog-title"
           aria-describedby="co-delete-dialog-scope"
           @cancel.stop.prevent="cancelDelete"
-          @click.self="cancelDelete"
+          @click.stop="
+            (e: MouseEvent) => {
+              if (e.target === deleteDialog) cancelDelete();
+            }
+          "
         >
           <div v-if="deleteTarget" class="co-stack">
             <template v-if="deleteTarget.kind === 'project'">
@@ -5833,7 +7100,18 @@ const clock = (time: number) =>
           </div>
         </dialog>
         <div role="status" v-if="notice" class="co-feedback">{{ notice }}</div>
-        <footer class="co-tail">
+        <footer
+          v-if="
+            !(
+              isPro &&
+              p.step === 1 &&
+              count &&
+              s &&
+              !['trial', 'audition', 'around'].includes(panel)
+            )
+          "
+          class="co-tail"
+        >
           <span>{{ saveState }}</span><span>MiniMax H3-Base　/　Colab GPU</span>
         </footer>
       </div>

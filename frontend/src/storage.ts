@@ -6,6 +6,7 @@ export const COLABONE_STORAGE_KEYS = {
   outputShareLocale: "colabone.gallery.locale",
   logsWidth: "colabone.logs.width",
   monitorLayout: "colabone.monitor.layout",
+  shortDramaLayout: "colabone.short_drama.layout",
   cuUsageMetric: "colabone.cu_usage.metric",
   privacyMaskDefault: "colabone.privacy.default",
   privacyMaskSession: "colabone.privacy.session",

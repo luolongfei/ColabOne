@@ -72,7 +72,7 @@ function assign(at: Position, value: unknown) {
     <summary>
       动作分拍 ·
       {{ choice === "自动" && beat ? "自动识别" + beat.name : choice }}
-      <span v-if="beat" class="co-hint">　{{ beat.term }}</span>
+      <span v-if="beat" class="co-hint">{{ beat.term }}</span>
     </summary>
     <div class="co-stack">
       <div class="co-row co-gap" role="group" aria-label="动作分拍">
@@ -130,15 +130,16 @@ function assign(at: Position, value: unknown) {
 #co-short-drama .co-app .co-beats {
   & .co-beat-parts {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr));
-    gap: 5px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
   }
   & .co-beat-parts div {
-    background: var(--co-fill);
-    border-radius: 8px;
-    padding: 9px 10px;
-    line-height: 1.6;
-    font-size: 13px;
+    background: var(--co-subtle);
+    border: 1px solid var(--co-border-secondary);
+    border-radius: var(--co-radius-sm, 8px);
+    padding: 8px 10px;
+    line-height: 1.55;
+    font-size: 12.5px;
   }
   & .co-beat-parts small {
     display: block;

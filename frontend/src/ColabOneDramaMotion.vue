@@ -182,7 +182,8 @@ async function load(file?: File) {
           @change="picker?.files?.[0] && load(picker.files[0])"
         />
         <button
-          v-if="plan.format === '9:16'"
+          v-if="plan.format === '9:16' && !motion"
+          type="button"
           class="co-btn co-small"
           :disabled="pending"
           @click="load()"
@@ -202,7 +203,7 @@ async function load(file?: File) {
         导入 Blender 导出的 {{ plan.format }} MP4 或 WebM，最长 15 秒，最大 12
         MB。未启用参考时只在本机预演。
       </p>
-      <p v-if="error" role="alert">{{ error }}</p>
+      <p v-if="error" role="alert" class="co-motion-error">{{ error }}</p>
       <div v-if="motion" class="co-motion-preview">
         <video
           ref="video"
@@ -288,7 +289,13 @@ async function load(file?: File) {
           </button>
         </div>
       </template>
-      <ColabOneDramaBeatStrip :shot="shot" :enabled="!!duration" @seek="seek" />
+      <ColabOneDramaBeatStrip
+        v-if="motion || range"
+        :shot="shot"
+        :enabled="!!duration"
+        :current-time="duration ? position : undefined"
+        @seek="seek"
+      />
       <p v-if="beat || range" class="co-hint">
         {{
           handoff
@@ -310,6 +317,14 @@ async function load(file?: File) {
     margin-top: 10px;
     container-type: inline-size;
   }
+  .co-motion-error {
+    padding: 8px 12px;
+    border-radius: var(--co-radius-sm, 8px);
+    background: var(--co-danger-bg);
+    border: 1px solid var(--co-danger-border);
+    color: var(--co-danger-text);
+    font-size: 13px;
+  }
   .co-motion-preview {
     display: grid;
     grid-template-columns: minmax(118px, 38%) minmax(0, 1fr);
@@ -320,17 +335,19 @@ async function load(file?: File) {
   .co-motion-preview video {
     display: block;
     width: 100%;
-    max-height: 286px;
+    height: auto;
+    min-height: 0;
+    max-height: 260px;
     object-fit: contain;
-    background: #17191c;
-    border-radius: 8px;
+    background: var(--co-cinema);
+    border-radius: var(--co-radius-sm, 8px);
   }
   .co-motion-preview input[type="checkbox"] {
-    width: 15px;
-    height: 15px;
+    width: 16px;
+    height: 16px;
     padding: 0;
     flex-shrink: 0;
-    accent-color: var(--co-action);
+    accent-color: var(--co-accent);
   }
   .co-motion-mark {
     white-space: nowrap;

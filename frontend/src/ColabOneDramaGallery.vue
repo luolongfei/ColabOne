@@ -139,13 +139,34 @@ function assign(key?: string, primary = false) {
   if (!sh || sh.locked || !who) return;
   if (key && [sh.firstFrame, sh.lastFrame, sh.image].includes(key))
     return emit("error", "这张图片已用于场景，请选择其他定妆照。");
-  const keys =
-    !key || primary
-      ? []
-      : chosen.value.includes(key)
-        ? chosen.value.filter((k) => k !== key)
-        : [...chosen.value, key];
-  apply(keys, primary ? key : undefined);
+  // Reset back to automatic selection.
+  if (!key) {
+    apply([], undefined);
+    return;
+  }
+  const currentPriority = who.photos.includes(sh.priority[who.id])
+    ? sh.priority[who.id]
+    : undefined;
+  if (primary) {
+    // Decoupled: setting primary preserves pinned photos (moving primary first),
+    // or stays in auto-fill mode if no photos were manually pinned yet.
+    const nextKeys = chosen.value.length
+      ? [key, ...chosen.value.filter((k) => k !== key)]
+      : [];
+    apply(nextKeys, key);
+    return;
+  }
+  // Toggling a pin preserves the primary photo cleanly without wiping it.
+  const removing = chosen.value.includes(key);
+  const nextKeys = removing
+    ? chosen.value.filter((k) => k !== key)
+    : [...chosen.value, key];
+  const nextPriority = removing
+    ? currentPriority === key
+      ? nextKeys[0]
+      : currentPriority
+    : currentPriority || key;
+  apply(nextKeys, nextPriority);
 }
 function apply(keys: string[], priority?: string) {
   const sh = props.shot,
@@ -236,18 +257,24 @@ function switchViews() {
           </strong>
           <button
             v-if="shot"
+            type="button"
             class="co-btn co-primary"
             :disabled="shot.locked || shot.priority[role.id] === image.key"
             @click="assign(image.key, true)"
           >
             {{
               shot.priority[role.id] === image.key
-                ? "已优先，自动补齐"
-                : "优先这张，自动补齐"
+                ? chosen.length
+                  ? "已设为主图（保留手选）"
+                  : "已优先，自动补齐"
+                : chosen.length
+                  ? "设为主图（保留已选）"
+                  : "优先这张，自动补齐"
             }}
           </button>
           <button
             v-if="shot"
+            type="button"
             class="co-btn"
             :disabled="shot.locked"
             @click="assign(image.key)"
@@ -309,16 +336,18 @@ function switchViews() {
           >
             本镜 {{ used.size }}
           </button>
-          <button
-            v-if="groups.length > 1"
-            class="co-btn co-small co-quiet"
-            v-for="[name, n] of groups"
-            :key="name"
-            :class="{ 'is-chosen': group === name }"
-            @click="group = name"
-          >
-            {{ name }} {{ n }}
-          </button>
+          <template v-if="groups.length > 1">
+            <button
+              class="co-btn co-small co-quiet"
+              v-for="[name, n] of groups"
+              :key="name"
+              type="button"
+              :class="{ 'is-chosen': group === name }"
+              @click="group = name"
+            >
+              {{ name }} {{ n }}
+            </button>
+          </template>
         </div>
         <div v-if="shot && riskyCount" class="co-row co-between co-hint">
           <span

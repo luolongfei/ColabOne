@@ -7,21 +7,26 @@ import {
 } from "./colabOneDramaMusic";
 import type { ColabOneDramaPlan } from "./colabOneShortDrama";
 
-const props = defineProps<{
-  plan: ColabOneDramaPlan;
-  outdated: boolean;
-  upgrade: boolean;
-  disabled: boolean;
-  remix?: string;
-  canRemix?: boolean;
-  compare?: string;
-  paid?: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    plan: ColabOneDramaPlan;
+    outdated: boolean;
+    upgrade: boolean;
+    disabled: boolean;
+    remix?: string;
+    canRemix?: boolean;
+    compare?: string;
+    paid?: boolean;
+    variant?: "bar" | "ribbon";
+  }>(),
+  { variant: "bar" },
+);
 const emit = defineEmits<{
   upgrade: [];
   change: [mode: "off" | "auto"];
   remix: [];
   compare: [];
+  seek: [index: number];
 }>();
 const expanded = ref(false);
 const enabled = computed(() => props.plan.scoreMode !== "off");
@@ -40,8 +45,10 @@ const segments = computed(() => {
     for (let j = cue.start - 1; j < end; ++j) t += props.plan.shots[j].seconds;
     return {
       ...cue,
+      shotIndex: Math.max(0, cue.start - 1),
       time: clock(start),
-      duration: t - start,
+      duration: Math.max(1, t - start),
+      level: cue.mood === "silence" ? 0 : Math.max(1, Math.min(5, cue.intensity)),
       shots:
         cue.start === end
           ? "第 " + end + " 镜"
@@ -51,7 +58,63 @@ const segments = computed(() => {
 });
 </script>
 <template>
-  <div class="co-score" role="group" aria-label="全片配乐">
+  <div
+    v-if="variant === 'ribbon'"
+    class="co-score-ribbon"
+    role="group"
+    aria-label="全片配乐"
+  >
+    <label class="co-score-ribbon-toggle" :title="enabled ? '点击关闭自动配乐' : '点击开启 AI 自动配乐'">
+      <input
+        type="checkbox"
+        :checked="enabled"
+        :disabled="disabled"
+        @change="emit('change', enabled ? 'off' : 'auto')"
+      />
+      <PhMusicNotes :size="14" />
+      <span>{{ enabled ? "AI 配乐" : "仅原声" }}</span>
+    </label>
+    <div class="co-score-ribbon-track" aria-label="配乐分段">
+      <button
+        v-for="s in segments"
+        :key="s.start"
+        type="button"
+        class="co-score-ribbon-seg"
+        :data-level="enabled ? s.level : 0"
+        :style="{ flex: s.duration + ' 1 0' }"
+        :title="
+          s.time +
+          ' · ' +
+          s.shots +
+          ' · ' +
+          (enabled
+            ? colabOneDramaMusicLabels[s.mood] +
+              (s.mood === 'silence' ? '' : '（' + intensity[s.intensity] + '）')
+            : '仅原声')
+        "
+        @click="emit('seek', s.shotIndex)"
+      >
+        <span>{{
+          enabled
+            ? s.mood === "silence"
+              ? "仅原声"
+              : colabOneDramaMusicLabels[s.mood]
+            : "仅原声"
+        }}</span>
+      </button>
+    </div>
+    <button
+      v-if="outdated && enabled && upgrade"
+      type="button"
+      class="co-btn co-small"
+      :disabled="disabled"
+      @click="emit('upgrade')"
+    >
+      热更新
+    </button>
+  </div>
+
+  <div v-else class="co-score" role="group" aria-label="全片配乐">
     <div class="co-row co-between">
       <div class="co-row">
         <label class="co-row co-gap co-score-choice">
@@ -73,32 +136,36 @@ const segments = computed(() => {
       </div>
       <div class="co-row co-gap co-score-actions">
         <button
-          class="co-btn co-quiet co-small"
           v-if="enabled"
+          type="button"
+          class="co-btn co-quiet co-small"
           :aria-expanded="expanded"
           @click="expanded = !expanded"
         >
           {{ expanded ? "收起乐段" : "查看配乐设计" }}
         </button>
         <button
-          class="co-btn co-small"
           v-if="outdated && enabled && upgrade"
+          type="button"
+          class="co-btn co-small"
           :disabled="disabled"
           @click="emit('upgrade')"
         >
           热更新配乐功能
         </button>
         <button
-          class="co-btn co-small"
           v-if="compare"
+          type="button"
+          class="co-btn co-small"
           :disabled="disabled"
           @click="emit('compare')"
         >
           {{ compare }}
         </button>
         <button
-          class="co-btn co-small co-ai"
           v-if="remix"
+          type="button"
+          class="co-btn co-small co-ai"
           :disabled="disabled || !canRemix"
           @click="emit('remix')"
         >
@@ -114,21 +181,24 @@ const segments = computed(() => {
     </p>
     <template v-if="expanded && enabled">
       <div class="co-score-cues" aria-label="配乐分段">
-        <div
-          class="co-score-cue"
+        <button
           v-for="s in segments"
           :key="s.start"
+          type="button"
+          class="co-score-cue"
+          :data-level="s.level"
           :style="{ flexGrow: s.duration }"
+          @click="emit('seek', s.shotIndex)"
         >
           <span class="co-hint">{{ s.time }} · {{ s.shots }}</span>
           <b>{{ colabOneDramaMusicLabels[s.mood] }}</b>
           <span class="co-hint">{{
             s.mood === "silence" ? "仅原声" : intensity[s.intensity]
           }}</span>
-        </div>
+        </button>
       </div>
       <p class="co-hint">
-        初剪与正式版使用这份设计。试镜和单镜试演只保留原声。
+        初剪与正式版使用这份设计，点击乐段可跳转对应镜头。试镜和单镜试演只保留原声。
       </p>
     </template>
   </div>
@@ -139,8 +209,8 @@ const segments = computed(() => {
   margin: 0 0 14px;
   padding: 10px 14px;
   background: var(--co-surface);
-  border-radius: var(--co-radius, 10px);
-  border: 1px solid var(--co-border);
+  border-radius: var(--co-radius-md, 12px);
+  border: 1px solid var(--co-border-secondary);
   box-shadow: var(--co-card-shadow);
   & .co-score-choice {
     font-weight: 600;
@@ -148,8 +218,8 @@ const segments = computed(() => {
     white-space: nowrap;
   }
   & .co-score-choice input[type="checkbox"] {
-    width: 17px;
-    height: 17px;
+    width: 16px;
+    height: 16px;
     padding: 0;
     cursor: pointer;
     accent-color: var(--co-accent);
@@ -161,16 +231,37 @@ const segments = computed(() => {
     margin-top: 10px;
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-    max-height: 158px;
+    gap: 8px;
+    max-height: 164px;
     overflow: auto;
   }
   & .co-score-cue {
     flex-basis: 136px;
-    border-top: 2px solid var(--co-action);
+    text-align: left;
+    border: 1px solid var(--co-border-secondary);
+    border-top: 2.5px solid var(--co-action);
     background: var(--co-soft);
-    padding: 6px 9px;
-    border-radius: 4px 4px 7px 7px;
+    padding: 8px 10px;
+    border-radius: var(--co-radius-sm, 8px);
+    &[data-level="0"] {
+      border-top-color: var(--co-border);
+      background: var(--co-track);
+    }
+    &[data-level="1"],
+    &[data-level="2"] {
+      background: color-mix(in srgb, var(--co-accent) 9%, var(--co-surface));
+    }
+    &[data-level="3"],
+    &[data-level="4"] {
+      background: color-mix(in srgb, var(--co-accent) 16%, var(--co-surface));
+    }
+    &[data-level="5"] {
+      border-top-color: var(--co-accent);
+      background: color-mix(in srgb, var(--co-accent) 24%, var(--co-surface));
+    }
+    &:hover {
+      border-color: color-mix(in srgb, var(--co-accent) 48%, var(--co-border));
+    }
   }
   & .co-score-cue span:first-child {
     display: block;
@@ -189,6 +280,88 @@ const segments = computed(() => {
     }
     & .co-score-actions .co-quiet {
       padding-inline: 2px;
+    }
+  }
+}
+
+#co-short-drama .co-app .co-score-ribbon {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+  & .co-score-ribbon-toggle {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: var(--co-radius-sm, 8px);
+    border: 1px solid var(--co-border-secondary);
+    background: var(--co-subtle);
+    color: var(--co-secondary-text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    & input {
+      width: 13px;
+      height: 13px;
+      margin: 0;
+      accent-color: var(--co-accent);
+      cursor: pointer;
+    }
+    &:has(input:checked) {
+      background: var(--co-selected);
+      border-color: color-mix(in srgb, var(--co-accent) 30%, transparent);
+      color: var(--co-accent-strong);
+    }
+  }
+  & .co-score-ribbon-track {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: stretch;
+    gap: 4px;
+    height: 24px;
+  }
+  & .co-score-ribbon-seg {
+    min-width: 36px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    font-size: 11.5px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    color: var(--co-secondary-text);
+    & span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    &[data-level="0"] {
+      background: var(--co-track);
+      color: var(--co-muted);
+    }
+    &[data-level="1"],
+    &[data-level="2"] {
+      background: color-mix(in srgb, var(--co-accent) 12%, var(--co-surface));
+      color: var(--co-accent-strong);
+    }
+    &[data-level="3"],
+    &[data-level="4"] {
+      background: color-mix(in srgb, var(--co-accent) 22%, var(--co-surface));
+      color: var(--co-accent-strong);
+    }
+    &[data-level="5"] {
+      background: color-mix(in srgb, var(--co-accent) 34%, var(--co-surface));
+      color: var(--co-accent-strong);
+      font-weight: 600;
+    }
+    &:hover {
+      border-color: color-mix(in srgb, var(--co-accent) 45%, transparent);
     }
   }
 }

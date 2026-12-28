@@ -130,7 +130,7 @@
   }
   & .co-director-fields {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px 12px;
   }
   & .co-director-fields .co-field {
@@ -280,17 +280,18 @@
   }
   & .co-pin {
     position: absolute;
-    top: 5px;
-    right: 5px;
+    top: 6px;
+    right: 6px;
     display: grid;
     place-items: center;
     border-radius: 50%;
     border: 1.5px solid white;
-    background: #1115;
+    background: rgba(15, 23, 42, 0.56);
     color: white;
-    width: 24px;
-    height: 24px;
-    box-shadow: 0 1px 3px #0004;
+    width: 26px;
+    height: 26px;
+    min-height: 26px !important;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
   }
   & .co-pin[aria-pressed="true"],
   & .co-pin:enabled:hover {

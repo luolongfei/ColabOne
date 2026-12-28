@@ -65,7 +65,7 @@ function updateScript(event: Event) {
   const code = (event.target as HTMLTextAreaElement).value;
   const l = layout.value;
   if (!l || !stage.value?.notes || l.script === code) return;
-  if (rendered.value) emit("checkpoint");
+  emit("checkpoint");
   l.script = code;
   stage.value.use = true;
   if (props.shot.motion?.generated) props.shot.motion.enabled = false;
@@ -339,7 +339,7 @@ function use(on: boolean) {
                     layout.action === "handoff"
                       ? k === "start"
                         ? "接稳"
-                        : "撤手"
+                        : "松手"
                       : k === "start"
                         ? "动作开始"
                         : "动作结束"
@@ -387,55 +387,57 @@ function use(on: boolean) {
     </template>
   </section>
 </template>
-<style scoped>
-.co-stage {
-  padding: 12px;
-  background: var(--co-surface);
-  border: 1px solid var(--co-border);
-  border-radius: var(--co-radius, 10px);
-}
-.co-script-code,
-.co-script-notes {
-  display: block;
-  box-sizing: border-box;
-  width: 100%;
-  margin-block: 6px;
-  resize: vertical;
-  padding: 8px 10px;
-  line-height: 1.55;
-}
-.co-script-code {
-  font: 12px/1.6 var(--co-font-mono);
-  overflow: auto;
-  white-space: pre;
-}
-.co-stage-edit summary {
-  cursor: pointer;
-  font-weight: 600;
-  padding-block: 4px;
-}
-.co-stage-fields {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
-  gap: 8px;
-  margin: 7px 0;
-}
-.co-stage-field,
-.co-stage-fields label {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-  font-size: 12px;
-}
-.co-stage-fields input {
-  width: 100%;
-  min-width: 0;
-  min-height: 31px;
-  color: inherit;
-  font: inherit;
-  border: 1px solid var(--co-line);
-  background: var(--co-bg);
-  border-radius: 6px;
-  padding: 4px 6px;
+<style>
+#co-short-drama .co-app .co-stage {
+  padding: 14px;
+  background: var(--co-subtle);
+  border: 1px solid var(--co-border-secondary);
+  border-radius: var(--co-radius-md, 12px);
+  & .co-script-code,
+  & .co-script-notes {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin-block: 6px;
+    resize: vertical;
+    padding: 8px 10px;
+    line-height: 1.55;
+    max-height: 420px;
+  }
+  & .co-script-code {
+    font: 12px/1.6 var(--co-font-mono);
+    overflow: auto;
+    white-space: pre;
+    min-height: 150px;
+  }
+  & .co-stage-edit summary {
+    cursor: pointer;
+    font-weight: 600;
+    padding-block: 4px;
+  }
+  & .co-stage-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(135px, 100%), 1fr));
+    gap: 8px;
+    margin: 8px 0;
+  }
+  & .co-stage-field,
+  & .co-stage-fields label {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+    font-size: 12px;
+  }
+  & .co-stage-fields input {
+    width: 100%;
+    min-width: 0;
+    min-height: 32px;
+    color: inherit;
+    font: inherit;
+    border: 1px solid var(--co-input-border);
+    background: var(--co-input-bg);
+    border-radius: var(--co-radius-sm, 8px);
+    padding: 4px 8px;
+  }
 }
 </style>

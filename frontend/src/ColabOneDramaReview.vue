@@ -12,6 +12,10 @@ import type { ColabOneDramaShot } from "./colabOneShortDrama";
 import "./colabOneDramaProduction.css";
 import "./colabOneDramaReview.css";
 
+// Preserve tagged retake reasons per shot/take so switching to "选用" and back
+// never silently wipes the director's already checked retake reasons.
+const stashedRetakeIssues = new Map<string, readonly string[]>();
+
 const props = defineProps<{
   shot: ColabOneDramaShot;
   shots?: ColabOneDramaShot[];
@@ -48,15 +52,49 @@ watch(
     writing.value = false;
   },
 );
+function stashKey() {
+  return props.shot.id + ":" + props.shot.take;
+}
 function mark(action: Parameters<typeof colabOneDramaReviewChange>[1]) {
+  const key = stashKey();
+  const prevIssues = note.value.issues;
+  const wasRetake = props.shot.review === "retake";
   const update = colabOneDramaReviewChange(props.shot, action);
   if (!update) return;
   emit("pause");
   emit("checkpoint");
+  if (wasRetake && update.review !== "retake" && prevIssues.length) {
+    stashedRetakeIssues.set(key, [...prevIssues]);
+  }
   if (update.review) props.shot.review = update.review;
   else delete props.shot.review;
   if (update.memo) props.shot.memo = update.memo;
   else delete props.shot.memo;
+
+  // Restore stashed reasons seamlessly when switching back to "待重拍".
+  if (action === "retake" && props.shot.review === "retake") {
+    const saved = stashedRetakeIssues.get(key);
+    if (saved?.length) {
+      for (const issue of saved) {
+        const next = colabOneDramaReviewChange(
+          props.shot,
+          issue as (typeof colabOneDramaReviewIssues)[number],
+        );
+        if (next) {
+          if (next.review) props.shot.review = next.review;
+          if (next.memo) props.shot.memo = next.memo;
+        }
+      }
+    }
+  } else if (
+    action !== "retain" &&
+    action !== "retake" &&
+    props.shot.review === "retake"
+  ) {
+    const current = colabOneDramaReviewNote(props.shot).issues;
+    if (current.length) stashedRetakeIssues.set(key, [...current]);
+    else stashedRetakeIssues.delete(key);
+  }
 }
 function jump(index?: number) {
   if (index === undefined) return;
@@ -69,6 +107,19 @@ async function editMemo() {
   await nextTick();
   input.value?.focus();
 }
+function onMemoKeydown(event: KeyboardEvent) {
+  if (event.isComposing) return;
+  if (event.key === "Escape") {
+    event.stopPropagation();
+    event.preventDefault();
+    writing.value = false;
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    writing.value = false;
+  }
+}
 </script>
 <template>
   <div class="co-take-review" role="group" aria-label="审片标记">
@@ -79,6 +130,7 @@ async function editMemo() {
           state !== 'retake' || shot.kind !== 'card' || shot.review === 'retake'
         "
         :key="state"
+        type="button"
         class="co-btn co-small"
         :class="{
           'is-chosen': shot.review === state,
@@ -93,11 +145,14 @@ async function editMemo() {
         }}
       </button>
       <button
+        type="button"
         class="co-btn co-quiet co-small"
         :aria-expanded="writing"
         @click="writing ? (writing = false) : editMemo()"
       >
-        <PhNotePencil />{{ writing ? "收起" : memo ? "编辑备注" : "添加备注" }}
+        <PhNotePencil />{{
+          writing ? "完成备注" : memo ? "编辑备注" : "添加备注"
+        }}
       </button>
     </div>
     <div
@@ -114,6 +169,7 @@ async function editMemo() {
       <button
         v-for="{ issue, selected, disabled } in options"
         :key="issue"
+        type="button"
         class="co-btn co-small"
         :class="{ 'is-chosen': selected }"
         :aria-pressed="selected"
@@ -148,11 +204,15 @@ async function editMemo() {
       rows="2"
       :maxlength="note.limit"
       aria-label="场记备注"
-      placeholder="记下接戏问题或重拍要求，不影响已生成的视频"
-      @keydown.esc.stop.prevent="!$event.isComposing && (writing = false)"
-      @keydown.ctrl.enter.prevent="!$event.isComposing && (writing = false)"
+      placeholder="记下接戏问题或重拍要求（Ctrl / ⌘ + Enter 完成），不影响已生成的视频"
+      @keydown="onMemoKeydown"
     />
-    <button v-else-if="memo" class="co-take-memo" @click="editMemo()">
+    <button
+      v-else-if="memo"
+      type="button"
+      class="co-take-memo"
+      @click="editMemo()"
+    >
       {{ memo }}
     </button>
     <div
@@ -170,6 +230,7 @@ async function editMemo() {
       <div class="co-row">
         <button
           v-if="nav.previous !== nav.next && nav.previous !== undefined"
+          type="button"
           class="co-btn co-small co-quiet"
           :title="'上一处待重拍 · 第 ' + (nav.previous + 1) + ' 镜'"
           @click="jump(nav.previous)"
@@ -177,6 +238,7 @@ async function editMemo() {
           上一处
         </button>
         <button
+          type="button"
           class="co-btn co-small co-quiet"
           :title="'下一处待重拍 · 第 ' + (nav.next + 1) + ' 镜'"
           @click="jump(nav.next)"
