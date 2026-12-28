@@ -1,0 +1,6 @@
+interface:
+  display_name: "ColabOne 短剧角色导入"
+  short_description: "按姓名查找 GTA 定妆资料，校验照片并导入本机短剧角色库"
+  default_prompt: "请用 $colabone-import-character 把名为「角色名」的角色从 GTA 导入当前 ColabOne 短剧角色库。"
+policy:
+  allow_implicit_invocation: true
