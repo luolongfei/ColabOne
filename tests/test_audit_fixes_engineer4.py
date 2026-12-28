@@ -1435,6 +1435,7 @@ def test_release_update_manifest_validation_and_partial_headings(tmp_path):
         "version": "0.1.25",
         "notes": "### 更新内容\n- test",
         "signature": "sig-placeholder-ed25519",
+        "signature2": "sig2-placeholder-ed25519",
         "url": "https://github.com/org/repo/releases/download/v0.1.25/ColabOne.exe",
         "sha256": "a" * 64,
         "size": True,
