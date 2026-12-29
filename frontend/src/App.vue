@@ -1966,6 +1966,8 @@ function handleWebBrowserPermissionRefresh() {
   webBrowserNotify.refreshPermission();
 }
 
+const cancellingStart = ref(false);
+
 if (isWebBrowserConsole) {
   watch(
     () =>
@@ -3309,7 +3311,6 @@ async function setupPublicApiQuota(options: { autoStart?: boolean } = {}) {
 const confirmingDriveAuth = ref(false);
 let lastDriveProbeAt = 0;
 
-const cancellingStart = ref(false);
 const startCancelPendingToast = ref(false);
 const cancellingGoogleLogin = ref(false);
 const googleLoginCancelPendingToast = ref(false);

@@ -12,6 +12,7 @@ export const COLABONE_STORAGE_KEYS = {
   privacyMaskSession: "colabone.privacy.session",
   comfyDrafts: "colabone.comfy.drafts",
   comfyPinnedWorkflows: "colabone.comfy.pinned_workflows",
+  comfyOutputsViewMode: "colabone.comfy.outputs.view_mode",
   workflowShareDraftsPrefix: "colabone.share.drafts.",
   comfyDigitalHumanEngine: "colabone.comfy.digital_human.engine",
   workflowShareDigitalHumanEnginePrefix: "colabone.share.digital_human.engine.",

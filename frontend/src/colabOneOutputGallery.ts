@@ -1,4 +1,5 @@
 import type { ColabOneOutputShareGroupInput } from "./colabOneOutputShare";
+import { COLABONE_STORAGE_KEYS } from "./storage";
 import type { WorkflowOutput } from "./types";
 
 const LEGACY_NON_COMMERCIAL_WORKFLOW_NAME_MAP: Readonly<
@@ -678,4 +679,322 @@ export function buildColabOneOutputWorkflowFilterSummary(
     unreadByKey,
     options,
   };
+}
+
+export type ColabOneOutputsViewMode = "cards" | "list";
+
+export type ColabOneOutputKindFilter =
+  | "all"
+  | "image"
+  | "video"
+  | "audio"
+  | "album";
+
+export type ColabOneOutputSortField =
+  | "createdAt"
+  | "size"
+  | "elapsed"
+  | "cu"
+  | "name";
+
+export type ColabOneOutputSortDirection = "desc" | "asc";
+
+export type ColabOneOutputSortKey =
+  | "createdAt:desc"
+  | "createdAt:asc"
+  | "size:desc"
+  | "size:asc"
+  | "elapsed:desc"
+  | "elapsed:asc"
+  | "cu:desc"
+  | "cu:asc"
+  | "name:asc"
+  | "name:desc";
+
+export const COLABONE_OUTPUT_LIST_DRAWER_MAX_WIDTH = 1100;
+export const COLABONE_OUTPUT_LIST_DRAWER_GUTTER = 40;
+
+export function parseColabOneOutputsViewMode(
+  raw: unknown,
+): ColabOneOutputsViewMode {
+  return raw === "list" ? "list" : "cards";
+}
+
+export function readColabOneOutputsViewMode(
+  storage: Pick<Storage, "getItem"> | null | undefined =
+    typeof globalThis !== "undefined" ? globalThis.localStorage : null,
+): ColabOneOutputsViewMode {
+  try {
+    return parseColabOneOutputsViewMode(
+      storage?.getItem(COLABONE_STORAGE_KEYS.comfyOutputsViewMode),
+    );
+  } catch {
+    return "cards";
+  }
+}
+
+export function saveColabOneOutputsViewMode(
+  mode: ColabOneOutputsViewMode,
+  storage: Pick<Storage, "setItem"> | null | undefined =
+    typeof globalThis !== "undefined" ? globalThis.localStorage : null,
+): void {
+  try {
+    storage?.setItem(
+      COLABONE_STORAGE_KEYS.comfyOutputsViewMode,
+      parseColabOneOutputsViewMode(mode),
+    );
+  } catch {
+    // Ignore storage quota or private browsing errors.
+  }
+}
+
+export function computeColabOneOutputsDrawerWidth(
+  viewportWidth: number,
+  viewMode: ColabOneOutputsViewMode,
+  baseDrawerWidth: number,
+): number {
+  const safeBase =
+    Number.isFinite(baseDrawerWidth) && baseDrawerWidth > 0
+      ? Math.round(baseDrawerWidth)
+      : 720;
+  if (viewMode !== "list") {
+    return safeBase;
+  }
+  const safeViewport =
+    Number.isFinite(viewportWidth) && viewportWidth > 0
+      ? Math.round(viewportWidth)
+      : 1280;
+  if (safeViewport <= 440) {
+    return safeViewport;
+  }
+  const targetListWidth = Math.min(
+    COLABONE_OUTPUT_LIST_DRAWER_MAX_WIDTH,
+    Math.max(safeBase, safeViewport - COLABONE_OUTPUT_LIST_DRAWER_GUTTER),
+  );
+  return Math.min(safeViewport, targetListWidth);
+}
+
+export function parseColabOneOutputSortKey(key: string | undefined | null): {
+  field: ColabOneOutputSortField;
+  direction: ColabOneOutputSortDirection;
+} {
+  switch (key) {
+    case "createdAt:asc":
+      return { field: "createdAt", direction: "asc" };
+    case "size:desc":
+      return { field: "size", direction: "desc" };
+    case "size:asc":
+      return { field: "size", direction: "asc" };
+    case "elapsed:desc":
+      return { field: "elapsed", direction: "desc" };
+    case "elapsed:asc":
+      return { field: "elapsed", direction: "asc" };
+    case "cu:desc":
+      return { field: "cu", direction: "desc" };
+    case "cu:asc":
+      return { field: "cu", direction: "asc" };
+    case "name:asc":
+      return { field: "name", direction: "asc" };
+    case "name:desc":
+      return { field: "name", direction: "desc" };
+    default:
+      return { field: "createdAt", direction: "desc" };
+  }
+}
+
+export function formatColabOneOutputSortKey(
+  field: ColabOneOutputSortField,
+  direction: ColabOneOutputSortDirection,
+): ColabOneOutputSortKey {
+  return `${field}:${direction}` as ColabOneOutputSortKey;
+}
+
+export function toggleColabOneOutputColumnSort(
+  currentKey: ColabOneOutputSortKey,
+  field: ColabOneOutputSortField,
+): ColabOneOutputSortKey {
+  const current = parseColabOneOutputSortKey(currentKey);
+  if (current.field === field) {
+    return formatColabOneOutputSortKey(
+      field,
+      current.direction === "desc" ? "asc" : "desc",
+    );
+  }
+  return formatColabOneOutputSortKey(field, field === "name" ? "asc" : "desc");
+}
+
+export function matchesColabOneOutputKindFilter(
+  group: ColabOneOutputGroup,
+  kindFilter: ColabOneOutputKindFilter,
+): boolean {
+  switch (kindFilter) {
+    case "album":
+      return group.isAlbum;
+    case "image":
+      return group.hasImage;
+    case "video":
+      return group.hasVideo;
+    case "audio":
+      return group.hasAudio;
+    default:
+      return true;
+  }
+}
+
+function buildColabOneOutputGroupSearchHaystack(
+  group: ColabOneOutputGroup,
+  extraSearchText = "",
+): string {
+  const parts: string[] = [
+    group.title,
+    group.workflowName,
+    group.workflowId,
+    group.taskId,
+    extraSearchText,
+  ];
+  for (const item of group.items) {
+    if (!item) continue;
+    parts.push(
+      item.filename,
+      item.workflow_name,
+      item.extension,
+      item.kind,
+      item.gpu_name || "",
+      item.provider_name || "",
+      item.engine || "",
+      item.engine_label || "",
+      item.model_name || "",
+      item.fashion_model_name || "",
+      item.hand_refiner_label || "",
+      item.share_label || "",
+      item.drive_path || "",
+      item.run_config?.workflow_name || "",
+      item.run_config?.gpu_name || "",
+      item.run_config?.engine || "",
+      item.run_config?.engine_label || "",
+      item.run_config?.model_name || "",
+      item.run_config?.fashion_model_name || "",
+    );
+    if (
+      typeof item.output_seq === "number" &&
+      Number.isFinite(item.output_seq) &&
+      item.output_seq > 0
+    ) {
+      const seq = Math.floor(item.output_seq);
+      parts.push(`#${String(seq).padStart(3, "0")}`, `#${seq}`);
+    }
+  }
+  return parts.filter(Boolean).join(" ").toLowerCase();
+}
+
+export function matchesColabOneOutputSearchQuery(
+  group: ColabOneOutputGroup,
+  query: string | undefined | null,
+  extraSearchText = "",
+): boolean {
+  const clean = typeof query === "string" ? query.trim().toLowerCase() : "";
+  if (!clean) {
+    return true;
+  }
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return true;
+  }
+  const haystack = buildColabOneOutputGroupSearchHaystack(
+    group,
+    extraSearchText,
+  );
+  return tokens.every((token) => haystack.includes(token));
+}
+
+export interface ColabOneOutputQueryOptions {
+  searchQuery?: string;
+  kindFilter?: ColabOneOutputKindFilter;
+  unreadOnly?: boolean;
+  sortKey?: ColabOneOutputSortKey;
+  isGroupUnread?: (group: ColabOneOutputGroup) => boolean;
+  getExtraSearchText?: (group: ColabOneOutputGroup) => string;
+  getSortName?: (group: ColabOneOutputGroup) => string;
+}
+
+export function filterAndSortColabOneOutputGroups(
+  groups: readonly ColabOneOutputGroup[],
+  opts: ColabOneOutputQueryOptions = {},
+): ColabOneOutputGroup[] {
+  const kindFilter = opts.kindFilter || "all";
+  const unreadOnly = Boolean(opts.unreadOnly);
+  const searchQuery = typeof opts.searchQuery === "string" ? opts.searchQuery : "";
+  const { field, direction } = parseColabOneOutputSortKey(opts.sortKey);
+
+  const filtered: Array<{
+    group: ColabOneOutputGroup;
+    order: number;
+    cuTotal: number;
+    sortName: string;
+  }> = [];
+
+  for (let idx = 0; idx < groups.length; idx += 1) {
+    const group = groups[idx];
+    if (!group) continue;
+    if (!matchesColabOneOutputKindFilter(group, kindFilter)) continue;
+    if (unreadOnly && !(opts.isGroupUnread && opts.isGroupUnread(group))) {
+      continue;
+    }
+    if (searchQuery.trim()) {
+      const extra = opts.getExtraSearchText
+        ? opts.getExtraSearchText(group)
+        : "";
+      if (!matchesColabOneOutputSearchQuery(group, searchQuery, extra)) {
+        continue;
+      }
+    }
+    filtered.push({
+      group,
+      order: idx,
+      cuTotal: field === "cu" ? computeColabOneGroupCU(group.items).total : 0,
+      sortName:
+        field === "name"
+          ? (
+              (opts.getSortName ? opts.getSortName(group) : "") ||
+              group.items[0]?.filename ||
+              group.title ||
+              ""
+            ).trim()
+          : "",
+    });
+  }
+
+  if (field === "createdAt" && direction === "desc") {
+    return filtered.map((entry) => entry.group);
+  }
+
+  const sign = direction === "asc" ? 1 : -1;
+  filtered.sort((a, b) => {
+    let cmp = 0;
+    if (field === "createdAt") {
+      cmp = (a.group.createdAt - b.group.createdAt) * sign;
+    } else if (field === "size") {
+      cmp = (a.group.totalSize - b.group.totalSize) * sign;
+    } else if (field === "elapsed") {
+      cmp = (a.group.totalElapsed - b.group.totalElapsed) * sign;
+    } else if (field === "cu") {
+      cmp = (a.cuTotal - b.cuTotal) * sign;
+    } else if (field === "name") {
+      cmp =
+        a.sortName.localeCompare(b.sortName, undefined, {
+          numeric: true,
+          sensitivity: "base",
+        }) * sign;
+    }
+    if (cmp !== 0) {
+      return cmp;
+    }
+    const createdTie = b.group.createdAt - a.group.createdAt;
+    if (createdTie !== 0) {
+      return createdTie;
+    }
+    return a.order - b.order;
+  });
+
+  return filtered.map((entry) => entry.group);
 }

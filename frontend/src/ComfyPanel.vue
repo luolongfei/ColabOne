@@ -19,6 +19,7 @@ import {
   Popconfirm as APopconfirm,
   Popover as APopover,
   Progress as AProgress,
+  Segmented as ASegmented,
   Select as ASelect,
   SelectOption as ASelectOption,
   Space as ASpace,
@@ -119,6 +120,7 @@ import {
   PhCaretDown,
   PhCaretRight,
   PhCaretUp,
+  PhCaretUpDown,
   PhCheck,
   PhCheckCircle,
   PhClock,
@@ -130,6 +132,7 @@ import {
   PhDotsThree,
   PhDownloadSimple,
   PhExport,
+  PhEye,
   PhFileArchive,
   PhFileCode,
   PhFilmSlate,
@@ -143,7 +146,9 @@ import {
   PhKey,
   PhLightning,
   PhLink,
+  PhListBullets,
   PhLock,
+  PhMagnifyingGlass,
   PhMagnifyingGlassPlus,
   PhPlay,
   PhPlus,
@@ -155,6 +160,7 @@ import {
   PhShieldCheck,
   PhSlidersHorizontal,
   PhSparkle,
+  PhSquaresFour,
   PhStack,
   PhStop,
   PhTShirt,
@@ -226,12 +232,22 @@ import {
   COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER,
   buildColabOneOutputWorkflowFilterSummary,
   computeColabOneGroupCU,
+  computeColabOneOutputsDrawerWidth,
+  filterAndSortColabOneOutputGroups,
   filterColabOneOutputGroupsByWorkflow,
   groupColabOneOutputs,
   isColabOneInspectOutput,
+  parseColabOneOutputSortKey,
+  readColabOneOutputsViewMode,
   resolveColabOneOutputWorkflowBucketKey,
+  saveColabOneOutputsViewMode,
+  toggleColabOneOutputColumnSort,
   type ColabOneOutputGroup,
+  type ColabOneOutputKindFilter,
+  type ColabOneOutputSortField,
+  type ColabOneOutputSortKey,
   type ColabOneOutputWorkflowBucketRef,
+  type ColabOneOutputsViewMode,
 } from "./colabOneOutputGallery";
 import {
   findColabOneGroupForCompletedBanner,
@@ -1077,6 +1093,13 @@ const outputsWorkflowFilterKey = ref<string>(
   COLABONE_OUTPUT_WORKFLOW_FILTER_ALL,
 );
 const outputsWorkflowFilterMenuOpen = ref(false);
+const outputsViewMode = ref<ColabOneOutputsViewMode>(
+  readColabOneOutputsViewMode(),
+);
+const outputsSearchQuery = ref("");
+const outputsKindFilter = ref<ColabOneOutputKindFilter>("all");
+const outputsUnreadOnly = ref(false);
+const outputsSortKey = ref<ColabOneOutputSortKey>("createdAt:desc");
 const mobileAutoReleasePopoverOpen = ref(false);
 const advancedExpanded = ref(false);
 const viewportWidth = ref(
@@ -1089,7 +1112,11 @@ const paramDrawerWidth = computed(() =>
   ),
 );
 const outputsDrawerWidth = computed(() =>
-  computeColabOneModelDrawerWidth(viewportWidth.value),
+  computeColabOneOutputsDrawerWidth(
+    viewportWidth.value,
+    outputsViewMode.value,
+    computeColabOneModelDrawerWidth(viewportWidth.value),
+  ),
 );
 
 function onWindowResize() {
@@ -8025,6 +8052,7 @@ function openOutputsDrawerWithScope(
     ? fallbackLabel.trim()
     : "";
   outputsWorkflowFilterKey.value = COLABONE_OUTPUT_WORKFLOW_FILTER_ALL;
+  resetOutputsLocalFilters();
   outputsDrawerOpen.value = true;
 }
 
@@ -8050,7 +8078,61 @@ function handleOutputsDrawerAfterOpenChange(open: boolean) {
     outputsWorkflowScopeFallbackLabel.value = "";
     outputsWorkflowFilterKey.value = COLABONE_OUTPUT_WORKFLOW_FILTER_ALL;
     outputsWorkflowFilterMenuOpen.value = false;
+    resetOutputsLocalFilters();
   }
+}
+
+function resetOutputsLocalFilters() {
+  outputsSearchQuery.value = "";
+  outputsKindFilter.value = "all";
+  outputsUnreadOnly.value = false;
+  outputsSortKey.value = "createdAt:desc";
+}
+
+function setOutputsViewMode(mode: ColabOneOutputsViewMode) {
+  const next: ColabOneOutputsViewMode = mode === "list" ? "list" : "cards";
+  if (outputsViewMode.value === next) {
+    saveColabOneOutputsViewMode(next);
+    return;
+  }
+  if (next === "list") {
+    clearInlineAutoplay();
+    pauseOutputsDrawerMedia();
+  }
+  deleteConfirmOutputId.value = "";
+  outputsViewMode.value = next;
+  saveColabOneOutputsViewMode(next);
+}
+
+function handleOutputsViewModeChange(val: string | number) {
+  setOutputsViewMode(val === "list" ? "list" : "cards");
+}
+
+function handleOutputsKindFilterChange(val: unknown) {
+  if (
+    val === "image" ||
+    val === "video" ||
+    val === "audio" ||
+    val === "album"
+  ) {
+    outputsKindFilter.value = val;
+  } else {
+    outputsKindFilter.value = "all";
+  }
+}
+
+function handleOutputsSortChange(val: unknown) {
+  const parsed = parseColabOneOutputSortKey(
+    typeof val === "string" ? val : "",
+  );
+  outputsSortKey.value = `${parsed.field}:${parsed.direction}` as ColabOneOutputSortKey;
+}
+
+function handleOutputsColumnSort(field: ColabOneOutputSortField) {
+  outputsSortKey.value = toggleColabOneOutputColumnSort(
+    outputsSortKey.value,
+    field,
+  );
 }
 
 function handleOutputsWorkflowFilterChange(val: unknown) {
@@ -10283,7 +10365,7 @@ const selectedOutputGroupIdSet = computed(
 );
 
 const multiSelectSummaryCounts = computed(() => {
-  const selected = filteredGroupedOutputs.value.filter((g) =>
+  const selected = displayedGroupedOutputs.value.filter((g) =>
     selectedOutputGroupIdSet.value.has(g.id),
   );
   const items = selected.reduce((sum, g) => sum + g.items.length, 0);
@@ -10643,7 +10725,7 @@ function toggleOutputGroupSelection(groupId: string) {
 }
 
 function selectAllOutputGroups() {
-  selectedOutputGroupIds.value = filteredGroupedOutputs.value.map((g) => g.id);
+  selectedOutputGroupIds.value = displayedGroupedOutputs.value.map((g) => g.id);
 }
 
 function clearOutputGroupSelection() {
@@ -10737,6 +10819,9 @@ function onPanelStorageEvent(evt: StorageEvent) {
     (!evt.key || evt.key === COLABONE_STORAGE_KEYS.comfyPinnedWorkflows)
   ) {
     pinnedWorkflowKeys.value = readColabOnePinnedWorkflows();
+  }
+  if (!evt.key || evt.key === COLABONE_STORAGE_KEYS.comfyOutputsViewMode) {
+    outputsViewMode.value = readColabOneOutputsViewMode();
   }
   if (evt.key && evt.key !== outputsReadStorageKey.value) return;
   outputsReadState.value = loadColabOneOutputsReadState(
@@ -10833,6 +10918,213 @@ const visibleOutputsUnreadCount = computed(() => {
   );
 });
 
+const outputsViewModeOptions = computed(() => [
+  {
+    value: "cards" as const,
+    payload: {
+      label: t("comfy.outputsViewCards"),
+      tooltip: t("comfy.outputsViewCardsTooltip"),
+    },
+  },
+  {
+    value: "list" as const,
+    payload: {
+      label: t("comfy.outputsViewList"),
+      tooltip: t("comfy.outputsViewListTooltip"),
+    },
+  },
+]);
+
+const outputsSortState = computed(() =>
+  parseColabOneOutputSortKey(outputsSortKey.value),
+);
+
+const outputsSortOptions = computed<
+  Array<{ value: ColabOneOutputSortKey; label: string }>
+>(() => {
+  const opts: Array<{ value: ColabOneOutputSortKey; label: string }> = [
+    { value: "createdAt:desc", label: t("comfy.outputsSortNewest") },
+    { value: "createdAt:asc", label: t("comfy.outputsSortOldest") },
+    { value: "size:desc", label: t("comfy.outputsSortSizeDesc") },
+  ];
+  if (outputsSortKey.value === "size:asc") {
+    opts.push({ value: "size:asc", label: t("comfy.outputsSortSizeAsc") });
+  }
+  opts.push({
+    value: "elapsed:desc",
+    label: t("comfy.outputsSortElapsedDesc"),
+  });
+  if (outputsSortKey.value === "elapsed:asc") {
+    opts.push({
+      value: "elapsed:asc",
+      label: t("comfy.outputsSortElapsedAsc"),
+    });
+  }
+  if (!isShareMode.value) {
+    opts.push({ value: "cu:desc", label: t("comfy.outputsSortCuDesc") });
+    if (outputsSortKey.value === "cu:asc") {
+      opts.push({ value: "cu:asc", label: t("comfy.outputsSortCuAsc") });
+    }
+  }
+  opts.push({ value: "name:asc", label: t("comfy.outputsSortNameAsc") });
+  if (outputsSortKey.value === "name:desc") {
+    opts.push({ value: "name:desc", label: t("comfy.outputsSortNameDesc") });
+  }
+  return opts;
+});
+
+const hasActiveOutputsLocalFilter = computed(
+  () =>
+    outputsSearchQuery.value.trim().length > 0 ||
+    outputsKindFilter.value !== "all" ||
+    outputsUnreadOnly.value,
+);
+
+const hasActiveOutputsQueryReset = computed(
+  () =>
+    hasActiveOutputsLocalFilter.value ||
+    outputsSortKey.value !== "createdAt:desc",
+);
+
+const showOutputsQueryBar = computed(
+  () =>
+    filteredGroupedOutputs.value.length > 0 ||
+    hasActiveOutputsQueryReset.value,
+);
+
+const displayedGroupedOutputs = computed<ColabOneOutputGroup[]>(() =>
+  filterAndSortColabOneOutputGroups(filteredGroupedOutputs.value, {
+    searchQuery: outputsSearchQuery.value,
+    kindFilter: outputsKindFilter.value,
+    unreadOnly: outputsUnreadOnly.value,
+    sortKey: outputsSortKey.value,
+    isGroupUnread: isOutputGroupUnread,
+    getExtraSearchText: (group) => {
+      const primary = group.items[0];
+      const titleInfo = group.isAlbum
+        ? getOutputGroupTitleInfo(group)
+        : primary
+          ? getOutputItemTitleInfo(primary)
+          : null;
+      const summary = group.taskId
+        ? tb(taskSummaryById.value.get(group.taskId) || "")
+        : primary?.task_id
+          ? tb(taskSummaryById.value.get(primary.task_id) || "")
+          : "";
+      const provHint = primary ? getOutputProvenanceSummaryHint(primary) : "";
+      const wfTranslated = group.workflowName ? tb(group.workflowName) : "";
+      return [
+        titleInfo?.compactTitle || "",
+        titleInfo?.fullTooltip || "",
+        summary,
+        provHint,
+        wfTranslated,
+      ]
+        .filter(Boolean)
+        .join(" ");
+    },
+    getSortName: (group) => {
+      const primary = group.items[0];
+      if (group.isAlbum) {
+        return getOutputGroupTitleInfo(group).compactTitle || group.title;
+      }
+      return (
+        primary?.filename ||
+        (primary ? getOutputItemTitleInfo(primary).compactTitle : "") ||
+        group.title
+      );
+    },
+  }),
+);
+
+function getOutputListRowTitleInfo(group: ColabOneOutputGroup) {
+  if (group.isAlbum || !group.items[0]) {
+    return getOutputGroupTitleInfo(group);
+  }
+  return getOutputItemTitleInfo(group.items[0]);
+}
+
+function getOutputListRowTaskSummary(group: ColabOneOutputGroup): string {
+  const tid = group.taskId || group.items[0]?.task_id || "";
+  if (!tid) return "";
+  const raw = taskSummaryById.value.get(tid) || "";
+  return raw ? tb(raw) : "";
+}
+
+function getOutputListRowCoverItem(
+  group: ColabOneOutputGroup,
+): WorkflowOutput | null {
+  return group.coverItems[0] || group.items[0] || null;
+}
+
+function getOutputListRowProvenanceKey(group: ColabOneOutputGroup): string {
+  return group.isAlbum ? group.id : group.items[0]?.id || group.id;
+}
+
+function getOutputListRowProvenanceHint(group: ColabOneOutputGroup): string {
+  const item = group.items[0];
+  if (!item) return "";
+  const rc = resolveColabOneOutputRunConfig(item);
+  const eng = formatColabOneShortEngineName(rc?.engine, rc?.engine_label);
+  const gpu = formatColabOneShortGPUName(
+    rc?.gpu_name || item.gpu_name || item.provider_name,
+  );
+  const compactTitle = getOutputListRowTitleInfo(group).compactTitle.toLowerCase();
+  const engAlreadyInTitle = Boolean(
+    eng && compactTitle.includes(eng.toLowerCase()),
+  );
+  if (engAlreadyInTitle && gpu) {
+    return gpu;
+  }
+  if (gpu && !eng) {
+    return gpu;
+  }
+  if (eng && gpu && gpu.toLowerCase() !== eng.toLowerCase()) {
+    return `${eng} · ${gpu}`;
+  }
+  return gpu || eng || getOutputProvenanceSummaryHint(item);
+}
+
+function getOutputListRowElapsed(group: ColabOneOutputGroup): number {
+  return group.isAlbum ? group.totalElapsed : group.items[0]?.elapsed || 0;
+}
+
+function getOutputListRowCUBadge(group: ColabOneOutputGroup): string {
+  if (group.isAlbum) return formatGroupCUBadge(group);
+  return group.items[0] ? formatOutputCUBadge(group.items[0]) : "";
+}
+
+function getOutputListRowCUTooltip(group: ColabOneOutputGroup): string {
+  if (group.isAlbum) return formatGroupCUTooltip(group);
+  return group.items[0] ? formatOutputCUTooltip(group.items[0]) : "";
+}
+
+function formatOutputCreatedAtParts(epochSeconds: number | null | undefined): {
+  date: string;
+  time: string;
+} | null {
+  const formatted = formatOutputCreatedAt(epochSeconds);
+  if (!formatted) return null;
+  const idx = formatted.indexOf(" ");
+  if (idx > 0) {
+    return {
+      date: formatted.slice(0, idx),
+      time: formatted.slice(idx + 1),
+    };
+  }
+  return { date: formatted, time: "" };
+}
+
+function openOutputListRowPreview(group: ColabOneOutputGroup) {
+  if (outputMultiSelectMode.value) {
+    toggleOutputGroupSelection(group.id);
+    return;
+  }
+  const first = group.items[0];
+  if (!first) return;
+  openOutputGallery(group, first.id, "stage");
+}
+
 watch(activeOutputsWorkflowFilterKey, () => {
   deleteConfirmOutputId.value = "";
   outputsQueueStripExpanded.value = false;
@@ -10855,10 +11147,14 @@ watch(isOutputsWorkflowScoped, (scoped) => {
 });
 
 watch(
-  [activeOutputsWorkflowFilterKey, () => filteredGroupedOutputs.value.map((g) => g.id).join(",")],
+  [
+    activeOutputsWorkflowFilterKey,
+    outputsViewMode,
+    () => displayedGroupedOutputs.value.map((g) => g.id).join(","),
+  ],
   () => {
     if (selectedOutputGroupIds.value.length > 0) {
-      const visibleSet = new Set(filteredGroupedOutputs.value.map((g) => g.id));
+      const visibleSet = new Set(displayedGroupedOutputs.value.map((g) => g.id));
       const kept = selectedOutputGroupIds.value.filter((id) =>
         visibleSet.has(id),
       );
@@ -10868,7 +11164,7 @@ watch(
     }
     if (
       outputMultiSelectMode.value &&
-      filteredGroupedOutputs.value.length === 0
+      displayedGroupedOutputs.value.length === 0
     ) {
       outputMultiSelectMode.value = false;
     }
@@ -12660,18 +12956,20 @@ function triggerRecentImagePreviews(_list?: WorkflowOutput[]) {
   }
 
   // 2. Currently visible album covers / single images (via IntersectionObserver)
+  const coverLimit = outputsViewMode.value === "list" ? 1 : 4;
   if (visibleOutputGroupIds.value.size > 0) {
-    for (const group of filteredGroupedOutputs.value) {
+    for (const group of displayedGroupedOutputs.value) {
       if (!visibleOutputGroupIds.value.has(group.id)) continue;
-      for (const cover of group.coverItems) {
+      for (const cover of group.coverItems.slice(0, coverLimit)) {
         enqueue(cover);
       }
     }
   }
 
-  // 3. Top 6 groups fallback so initial drawer open populates crisply
-  for (const group of filteredGroupedOutputs.value.slice(0, 6)) {
-    for (const cover of group.coverItems) {
+  // 3. Top groups fallback so initial drawer open populates crisply
+  const initialGroupLimit = outputsViewMode.value === "list" ? 12 : 6;
+  for (const group of displayedGroupedOutputs.value.slice(0, initialGroupLimit)) {
+    for (const cover of group.coverItems.slice(0, coverLimit)) {
       enqueue(cover);
     }
   }
@@ -18046,7 +18344,7 @@ defineExpose({
       "
     >
       <template #title>
-        <div class="co-comfy-drawer-title">
+        <div class="co-comfy-drawer-title co-comfy-outputs-drawer-title">
           <PhVideoCamera
             v-if="
               isOutputsWorkflowScoped &&
@@ -18124,7 +18422,14 @@ defineExpose({
             class="co-comfy-count-tag co-sk-reveal"
             data-testid="comfy-outputs-count-tag"
           >
-            {{ t("comfy.outputCount", { count: filteredGroupedOutputs.length }) }}
+            {{
+              hasActiveOutputsLocalFilter
+                ? t("comfy.outputCountFiltered", {
+                    shown: displayedGroupedOutputs.length,
+                    total: filteredGroupedOutputs.length,
+                  })
+                : t("comfy.outputCount", { count: filteredGroupedOutputs.length })
+            }}
           </ATag>
           <template v-if="!props.loading && visibleOutputsUnreadCount > 0">
             <span
@@ -18419,88 +18724,232 @@ defineExpose({
           </template>
         </AAlert>
 
-        <!-- Global Outputs Drawer: Workflow Filter Dropdown -->
+        <!-- Global Outputs Drawer: Workflow Filter + View Mode Switcher -->
         <div
           v-if="showOutputsWorkflowFilterBar"
-          class="co-comfy-outputs-filter-bar"
-          data-testid="comfy-outputs-filter-bar"
+          class="co-comfy-outputs-toolbar"
+          data-testid="comfy-outputs-toolbar"
         >
-          <span class="co-comfy-outputs-filter-label">
-            <PhFunnel :size="14" weight="duotone" aria-hidden="true" />
-            <span>{{ t("comfy.outputsFilterLabel") }}</span>
-          </span>
-          <ASelect
-            :value="outputsWorkflowFilterKey"
-            :open="outputsWorkflowFilterMenuOpen"
-            size="small"
-            class="co-comfy-outputs-filter-select"
-            :dropdown-match-select-width="false"
-            :aria-label="t('comfy.outputsFilterAria')"
-            data-testid="comfy-outputs-workflow-filter"
-            @dropdown-visible-change="
-              (open) => {
-                outputsWorkflowFilterMenuOpen = Boolean(open);
-              }
-            "
-            @update:value="handleOutputsWorkflowFilterChange"
+          <div
+            class="co-comfy-outputs-filter-bar"
+            data-testid="comfy-outputs-filter-bar"
           >
-            <ASelectOption :value="COLABONE_OUTPUT_WORKFLOW_FILTER_ALL">
-              <span
-                class="co-comfy-outputs-filter-opt"
-                :data-co-full-title="t('comfy.outputsFilterAll')"
-              >
-                <span class="co-comfy-outputs-filter-opt-name">{{
-                  t("comfy.outputsFilterAll")
-                }}</span>
-                <span class="co-comfy-outputs-filter-opt-meta">
-                  <span
-                    v-if="outputWorkflowSummary.totalUnreadCount > 0"
-                    class="co-comfy-outputs-filter-opt-dot"
-                    aria-hidden="true"
-                  />
-                  <span class="co-comfy-outputs-filter-opt-count co-comfy-mono">{{
-                    outputWorkflowSummary.totalCount
-                  }}</span>
-                </span>
-              </span>
-            </ASelectOption>
-            <ASelectOption
-              v-for="opt in outputWorkflowSummary.options"
-              :key="opt.key"
-              :value="opt.key"
+            <span class="co-comfy-outputs-filter-label">
+              <PhFunnel :size="14" weight="duotone" aria-hidden="true" />
+              <span>{{ t("comfy.outputsFilterLabel") }}</span>
+            </span>
+            <ASelect
+              :value="outputsWorkflowFilterKey"
+              :open="outputsWorkflowFilterMenuOpen"
+              size="small"
+              class="co-comfy-outputs-filter-select"
+              :dropdown-match-select-width="false"
+              :aria-label="t('comfy.outputsFilterAria')"
+              data-testid="comfy-outputs-workflow-filter"
+              @dropdown-visible-change="
+                (open) => {
+                  outputsWorkflowFilterMenuOpen = Boolean(open);
+                }
+              "
+              @update:value="handleOutputsWorkflowFilterChange"
             >
-              <span
-                class="co-comfy-outputs-filter-opt"
-                :data-co-full-title="opt.label"
+              <ASelectOption :value="COLABONE_OUTPUT_WORKFLOW_FILTER_ALL">
+                <span
+                  class="co-comfy-outputs-filter-opt"
+                  :data-co-full-title="t('comfy.outputsFilterAll')"
+                >
+                  <span class="co-comfy-outputs-filter-opt-name">{{
+                    t("comfy.outputsFilterAll")
+                  }}</span>
+                  <span class="co-comfy-outputs-filter-opt-meta">
+                    <span
+                      v-if="outputWorkflowSummary.totalUnreadCount > 0"
+                      class="co-comfy-outputs-filter-opt-dot"
+                      aria-hidden="true"
+                    />
+                    <span class="co-comfy-outputs-filter-opt-count co-comfy-mono">{{
+                      outputWorkflowSummary.totalCount
+                    }}</span>
+                  </span>
+                </span>
+              </ASelectOption>
+              <ASelectOption
+                v-for="opt in outputWorkflowSummary.options"
+                :key="opt.key"
+                :value="opt.key"
               >
-                <span class="co-comfy-outputs-filter-opt-name">{{
-                  opt.label
-                }}</span>
-                <span class="co-comfy-outputs-filter-opt-meta">
-                  <span
-                    v-if="opt.unreadCount > 0"
-                    class="co-comfy-outputs-filter-opt-dot"
+                <span
+                  class="co-comfy-outputs-filter-opt"
+                  :data-co-full-title="opt.label"
+                >
+                  <span class="co-comfy-outputs-filter-opt-name">{{
+                    opt.label
+                  }}</span>
+                  <span class="co-comfy-outputs-filter-opt-meta">
+                    <span
+                      v-if="opt.unreadCount > 0"
+                      class="co-comfy-outputs-filter-opt-dot"
+                      aria-hidden="true"
+                    />
+                    <span class="co-comfy-outputs-filter-opt-count co-comfy-mono">{{
+                      opt.count
+                    }}</span>
+                  </span>
+                </span>
+              </ASelectOption>
+            </ASelect>
+            <AButton
+              v-if="isOutputsWorkflowFiltered"
+              type="link"
+              size="small"
+              class="co-inline-link co-comfy-outputs-filter-reset"
+              data-testid="comfy-outputs-filter-reset"
+              @click="
+                outputsWorkflowFilterKey = COLABONE_OUTPUT_WORKFLOW_FILTER_ALL
+              "
+            >
+              {{ t("comfy.outputsFilterResetBtn") }}
+            </AButton>
+          </div>
+
+          <ASegmented
+            :value="outputsViewMode"
+            :options="outputsViewModeOptions"
+            size="small"
+            class="co-comfy-outputs-view-segmented"
+            :aria-label="t('comfy.outputsViewModeAria')"
+            data-testid="comfy-outputs-view-mode"
+            @change="handleOutputsViewModeChange"
+          >
+            <template #label="{ value, payload }">
+              <ColabOneTooltip :title="payload.tooltip" placement="top">
+                <span
+                  class="co-comfy-outputs-view-seg-label"
+                  :data-testid="`comfy-outputs-view-${value}`"
+                >
+                  <PhSquaresFour
+                    v-if="value === 'cards'"
+                    :size="14"
                     aria-hidden="true"
                   />
-                  <span class="co-comfy-outputs-filter-opt-count co-comfy-mono">{{
-                    opt.count
-                  }}</span>
+                  <PhListBullets v-else :size="14" aria-hidden="true" />
+                  <span>{{ payload.label }}</span>
                 </span>
-              </span>
+              </ColabOneTooltip>
+            </template>
+          </ASegmented>
+        </div>
+
+        <!-- Search, Kind, Unread & Sort Bar (+ View Mode Switcher when workflow-scoped) -->
+        <div
+          v-if="showOutputsQueryBar"
+          class="co-comfy-outputs-query-bar"
+          data-testid="comfy-outputs-query-bar"
+        >
+          <AInput
+            v-model:value="outputsSearchQuery"
+            size="small"
+            allow-clear
+            class="co-comfy-outputs-search-input"
+            :placeholder="t('comfy.outputsSearchPlaceholder')"
+            :aria-label="t('comfy.outputsSearchAria')"
+            data-testid="comfy-outputs-search-input"
+          >
+            <template #prefix>
+              <PhMagnifyingGlass
+                :size="14"
+                class="co-comfy-outputs-search-icon"
+                aria-hidden="true"
+              />
+            </template>
+          </AInput>
+
+          <ASelect
+            :value="outputsKindFilter"
+            size="small"
+            class="co-comfy-outputs-kind-select"
+            :dropdown-match-select-width="false"
+            :aria-label="t('comfy.outputsKindFilterAria')"
+            data-testid="comfy-outputs-kind-filter"
+            @update:value="handleOutputsKindFilterChange"
+          >
+            <ASelectOption value="all">{{ t("comfy.outputsKindAll") }}</ASelectOption>
+            <ASelectOption value="video">{{ t("comfy.kindVideo") }}</ASelectOption>
+            <ASelectOption value="image">{{ t("comfy.kindImage") }}</ASelectOption>
+            <ASelectOption value="audio">{{ t("comfy.kindAudio") }}</ASelectOption>
+            <ASelectOption value="album">{{ t("comfy.outputsKindAlbum") }}</ASelectOption>
+          </ASelect>
+
+          <button
+            v-if="visibleOutputsUnreadCount > 0 || outputsUnreadOnly"
+            type="button"
+            class="co-comfy-outputs-unread-toggle"
+            :class="{ 'is-active': outputsUnreadOnly }"
+            :aria-pressed="outputsUnreadOnly"
+            :aria-label="t('comfy.outputsUnreadOnlyAria')"
+            data-testid="comfy-outputs-unread-filter"
+            @click="outputsUnreadOnly = !outputsUnreadOnly"
+          >
+            <span class="co-comfy-read-dot is-unread" aria-hidden="true" />
+            <span>{{ t("comfy.outputsUnreadOnlyBtn") }}</span>
+          </button>
+
+          <ASelect
+            :value="outputsSortKey"
+            size="small"
+            class="co-comfy-outputs-sort-select"
+            :dropdown-match-select-width="false"
+            :aria-label="t('comfy.outputsSortAria')"
+            data-testid="comfy-outputs-sort-select"
+            @update:value="handleOutputsSortChange"
+          >
+            <ASelectOption
+              v-for="opt in outputsSortOptions"
+              :key="opt.value"
+              :value="opt.value"
+            >
+              {{ opt.label }}
             </ASelectOption>
           </ASelect>
+
           <AButton
-            v-if="isOutputsWorkflowFiltered"
+            v-if="hasActiveOutputsQueryReset"
             type="link"
             size="small"
-            class="co-inline-link co-comfy-outputs-filter-reset"
-            data-testid="comfy-outputs-filter-reset"
-            @click="
-              outputsWorkflowFilterKey = COLABONE_OUTPUT_WORKFLOW_FILTER_ALL
-            "
+            class="co-inline-link co-comfy-outputs-local-reset"
+            data-testid="comfy-outputs-local-filter-reset"
+            @click="resetOutputsLocalFilters"
           >
-            {{ t("comfy.outputsFilterResetBtn") }}
+            {{ t("comfy.outputsLocalFilterResetBtn") }}
           </AButton>
+
+          <ASegmented
+            v-if="!showOutputsWorkflowFilterBar"
+            :value="outputsViewMode"
+            :options="outputsViewModeOptions"
+            size="small"
+            class="co-comfy-outputs-view-segmented co-comfy-outputs-view-segmented-inline"
+            :aria-label="t('comfy.outputsViewModeAria')"
+            data-testid="comfy-outputs-view-mode"
+            @change="handleOutputsViewModeChange"
+          >
+            <template #label="{ value, payload }">
+              <ColabOneTooltip :title="payload.tooltip" placement="top">
+                <span
+                  class="co-comfy-outputs-view-seg-label"
+                  :data-testid="`comfy-outputs-view-${value}`"
+                >
+                  <PhSquaresFour
+                    v-if="value === 'cards'"
+                    :size="14"
+                    aria-hidden="true"
+                  />
+                  <PhListBullets v-else :size="14" aria-hidden="true" />
+                  <span>{{ payload.label }}</span>
+                </span>
+              </ColabOneTooltip>
+            </template>
+          </ASegmented>
         </div>
 
         <!-- Multi-Select Combined Sharing Bar -->
@@ -18508,7 +18957,7 @@ defineExpose({
           v-if="
             !isShareMode &&
             outputMultiSelectMode &&
-            filteredGroupedOutputs.length > 0
+            displayedGroupedOutputs.length > 0
           "
           class="co-comfy-multiselect-bar"
           data-testid="comfy-outputs-multiselect-bar"
@@ -18546,7 +18995,61 @@ defineExpose({
         </div>
 
         <div
-          v-if="props.loading && !outputs.length"
+          v-if="props.loading && !outputs.length && outputsViewMode === 'list'"
+          class="co-comfy-output-list"
+          role="status"
+          aria-busy="true"
+        >
+          <span class="co-sr-only">{{ t("common.loading") }}</span>
+          <div class="co-comfy-output-list-table">
+            <div
+              v-for="idx in 5"
+              :key="idx"
+              class="co-comfy-output-list-row co-comfy-output-list-skeleton-row"
+            >
+              <ColabOneSkeleton
+                :width="44"
+                :height="44"
+                :radius="8"
+                variant="rect"
+                tone="subtle"
+                :delay="(idx - 1) * 60"
+              />
+              <div class="co-comfy-list-skeleton-lines">
+                <ColabOneSkeleton
+                  :width="idx % 2 === 0 ? '48%' : '60%'"
+                  :height="14"
+                  variant="text"
+                  :delay="(idx - 1) * 60 + 25"
+                />
+                <ColabOneSkeleton
+                  width="72%"
+                  :height="11"
+                  variant="text"
+                  tone="subtle"
+                  :delay="(idx - 1) * 60 + 50"
+                />
+              </div>
+              <ColabOneSkeleton
+                :width="56"
+                :height="20"
+                variant="tag"
+                tone="subtle"
+                :delay="(idx - 1) * 60 + 75"
+              />
+              <ColabOneSkeleton
+                :width="72"
+                :height="16"
+                variant="text"
+                tone="subtle"
+                :delay="(idx - 1) * 60 + 95"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-else-if="props.loading && !outputs.length"
           class="co-comfy-output-grid"
           role="status"
           aria-busy="true"
@@ -18707,7 +19210,11 @@ defineExpose({
           </AEmpty>
         </div>
 
-        <div v-else class="co-comfy-output-grid co-sk-reveal">
+        <div
+          v-else-if="outputsViewMode === 'cards'"
+          class="co-comfy-output-grid co-sk-reveal"
+          data-testid="comfy-outputs-card-view"
+        >
           <!-- Active Workflow Generating Artwork Skeleton -->
           <article
             v-if="showGeneratingCardInOutputs"
@@ -18868,7 +19375,33 @@ defineExpose({
             </div>
           </div>
 
-          <template v-for="group in filteredGroupedOutputs" :key="group.id">
+          <div
+            v-if="
+              displayedGroupedOutputs.length === 0 && hasActiveOutputsLocalFilter
+            "
+            class="co-comfy-gallery-empty-wrap co-comfy-gallery-empty-span"
+            data-testid="comfy-outputs-filtered-empty-state"
+          >
+            <AEmpty :description="t('comfy.emptyFilteredOutputs')">
+              <template #image>
+                <div class="co-comfy-empty-emblem">
+                  <PhMagnifyingGlass :size="28" />
+                </div>
+              </template>
+              <p class="co-comfy-empty-copy">
+                {{ t("comfy.emptyFilteredOutputsDesc") }}
+              </p>
+              <AButton
+                size="small"
+                data-testid="comfy-outputs-local-filter-empty-reset"
+                @click="resetOutputsLocalFilters"
+              >
+                {{ t("comfy.outputsLocalFilterResetBtn") }}
+              </AButton>
+            </AEmpty>
+          </div>
+
+          <template v-for="group in displayedGroupedOutputs" :key="group.id">
             <!-- Grouped Multi-Output Album Card -->
             <article
               v-if="group.isAlbum"
@@ -20407,6 +20940,1492 @@ defineExpose({
               </div>
             </article>
           </template>
+        </div>
+
+        <!-- Compact Scannable List View -->
+        <div
+          v-else
+          class="co-comfy-output-list co-sk-reveal"
+          data-testid="comfy-outputs-list-view"
+        >
+          <!-- Active Workflow Generating Banner Row (List View) -->
+          <div
+            v-if="showGeneratingCardInOutputs"
+            class="co-comfy-output-generating co-comfy-list-generating-row"
+            role="status"
+            aria-busy="true"
+          >
+            <div class="co-comfy-list-gen-head">
+              <div class="co-comfy-list-gen-title">
+                <PhSparkle
+                  :size="15"
+                  weight="duotone"
+                  class="co-comfy-gen-sparkle"
+                  aria-hidden="true"
+                />
+                <strong>{{ runningWorkflowName }}</strong>
+                <ATag color="processing" class="co-comfy-status-tag">
+                  <ABadge status="processing" />
+                  <span>
+                    {{
+                      comfyRunTask
+                        ? `${t("comfy.tagQueueRunning")} · ${comfyTaskPercent}%`
+                        : t("common.submitting")
+                    }}
+                  </span>
+                </ATag>
+              </div>
+              <div class="co-comfy-list-gen-metrics">
+                <ATag
+                  v-if="comfyTaskElapsedText"
+                  class="co-comfy-meta-tag co-comfy-elapsed-tag"
+                  data-testid="comfy-gen-elapsed"
+                >
+                  <PhClock :size="12" aria-hidden="true" />
+                  <span>{{
+                    t("task.elapsedLive", { duration: comfyTaskElapsedText })
+                  }}</span>
+                </ATag>
+                <ATag
+                  v-if="!isShareMode && comfyTaskLiveCuText"
+                  class="co-comfy-meta-tag co-comfy-cu-tag"
+                  data-testid="comfy-gen-cu"
+                >
+                  <PhCoins :size="12" weight="duotone" aria-hidden="true" />
+                  <span class="co-comfy-mono">{{ comfyTaskLiveCuText }}</span>
+                </ATag>
+              </div>
+            </div>
+            <p v-if="comfyRunTask?.message" class="co-comfy-gen-message">
+              {{ tb(comfyRunTask.message) }}
+            </p>
+            <div class="co-comfy-list-gen-track" aria-hidden="true">
+              <span
+                class="co-comfy-list-gen-fill"
+                :style="{ width: `${Math.max(8, comfyTaskPercent)}%` }"
+              />
+            </div>
+          </div>
+
+          <!-- Compact Collapsible Waiting Queue Strip (List View) -->
+          <div
+            v-if="visibleQueuedWorkflowTasksInOutputs.length > 0"
+            class="co-comfy-outputs-queue-strip"
+            data-testid="comfy-outputs-queue-strip"
+          >
+            <button
+              type="button"
+              class="co-comfy-queue-strip-toggle"
+              :aria-expanded="outputsQueueStripExpanded"
+              data-testid="comfy-outputs-queue-strip-toggle"
+              @click="outputsQueueStripExpanded = !outputsQueueStripExpanded"
+            >
+              <span class="co-comfy-queue-strip-title">
+                <PhQueue :size="15" weight="duotone" aria-hidden="true" />
+                <span>{{
+                  t("comfy.queuePendingStripTitle", {
+                    count: visibleQueuedWorkflowTasksInOutputs.length,
+                  })
+                }}</span>
+              </span>
+              <span class="co-comfy-queue-strip-action">
+                <span>{{
+                  outputsQueueStripExpanded
+                    ? t("comfy.queueCollapse")
+                    : t("comfy.queueExpand")
+                }}</span>
+                <PhCaretUp
+                  v-if="outputsQueueStripExpanded"
+                  :size="12"
+                  weight="bold"
+                />
+                <PhCaretDown v-else :size="12" weight="bold" />
+              </span>
+            </button>
+            <div
+              v-if="outputsQueueStripExpanded"
+              class="co-comfy-queue-strip-body"
+            >
+              <ColabOneWorkflowQueuePanel
+                :running-task="comfyRunTask"
+                :queued-tasks="visibleQueuedWorkflowTasksInOutputs"
+                :workflows="workflows"
+                :limit="workflowQueueLimit"
+                :global-pending-count="
+                  isOutputsWorkflowFiltered
+                    ? visibleQueuedWorkflowTasksInOutputs.length
+                    : workflowQueuePendingCount
+                "
+                :is-share-mode="isShareMode"
+                :has-other-running-workflow="
+                  workflowQueueView.hasOtherRunningWorkflow
+                "
+                :cancelling-task-id="cancellingTaskId"
+                :clearing-queue="clearingQueue"
+                :allow-clear-all="allowOutputsQueueClearAll"
+                :show-running-section="false"
+                :compact="true"
+                @cancel-task="cancelTaskById"
+                @clear-queue="clearWaitingQueue"
+              />
+            </div>
+          </div>
+
+          <div
+            v-if="
+              displayedGroupedOutputs.length === 0 && hasActiveOutputsLocalFilter
+            "
+            class="co-comfy-gallery-empty-wrap"
+            data-testid="comfy-outputs-filtered-empty-state"
+          >
+            <AEmpty :description="t('comfy.emptyFilteredOutputs')">
+              <template #image>
+                <div class="co-comfy-empty-emblem">
+                  <PhMagnifyingGlass :size="28" />
+                </div>
+              </template>
+              <p class="co-comfy-empty-copy">
+                {{ t("comfy.emptyFilteredOutputsDesc") }}
+              </p>
+              <AButton
+                size="small"
+                data-testid="comfy-outputs-local-filter-empty-reset"
+                @click="resetOutputsLocalFilters"
+              >
+                {{ t("comfy.outputsLocalFilterResetBtn") }}
+              </AButton>
+            </AEmpty>
+          </div>
+
+          <div
+            v-else-if="displayedGroupedOutputs.length > 0"
+            class="co-comfy-output-list-table"
+            role="table"
+            :aria-label="t('comfy.outputsDrawerAria')"
+          >
+            <div
+              class="co-comfy-output-list-head"
+              :class="{
+                'has-select': !isShareMode && outputMultiSelectMode,
+                'is-share-mode': isShareMode,
+              }"
+              role="row"
+            >
+              <div
+                v-if="!isShareMode && outputMultiSelectMode"
+                class="co-comfy-list-col-select"
+                role="columnheader"
+              />
+              <div class="co-comfy-list-col-work" role="columnheader">
+                <button
+                  type="button"
+                  class="co-comfy-list-sort-btn"
+                  :class="{ 'is-active': outputsSortState.field === 'name' }"
+                  data-testid="comfy-outputs-col-sort-name"
+                  @click="handleOutputsColumnSort('name')"
+                >
+                  <span>{{ t("comfy.outputsColWork") }}</span>
+                  <PhCaretUp
+                    v-if="
+                      outputsSortState.field === 'name' &&
+                      outputsSortState.direction === 'asc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretDown
+                    v-else-if="
+                      outputsSortState.field === 'name' &&
+                      outputsSortState.direction === 'desc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretUpDown v-else :size="11" class="co-comfy-sort-idle" />
+                </button>
+              </div>
+              <div class="co-comfy-list-col-type" role="columnheader">
+                {{ t("comfy.outputsColType") }}
+              </div>
+              <div class="co-comfy-list-col-size" role="columnheader">
+                <button
+                  type="button"
+                  class="co-comfy-list-sort-btn is-align-right"
+                  :class="{ 'is-active': outputsSortState.field === 'size' }"
+                  data-testid="comfy-outputs-col-sort-size"
+                  @click="handleOutputsColumnSort('size')"
+                >
+                  <span>{{ t("comfy.outputsColSize") }}</span>
+                  <PhCaretUp
+                    v-if="
+                      outputsSortState.field === 'size' &&
+                      outputsSortState.direction === 'asc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretDown
+                    v-else-if="
+                      outputsSortState.field === 'size' &&
+                      outputsSortState.direction === 'desc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretUpDown v-else :size="11" class="co-comfy-sort-idle" />
+                </button>
+              </div>
+              <div class="co-comfy-list-col-elapsed" role="columnheader">
+                <button
+                  type="button"
+                  class="co-comfy-list-sort-btn is-align-right"
+                  :class="{ 'is-active': outputsSortState.field === 'elapsed' }"
+                  data-testid="comfy-outputs-col-sort-elapsed"
+                  @click="handleOutputsColumnSort('elapsed')"
+                >
+                  <span>{{ t("comfy.outputsColElapsed") }}</span>
+                  <PhCaretUp
+                    v-if="
+                      outputsSortState.field === 'elapsed' &&
+                      outputsSortState.direction === 'asc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretDown
+                    v-else-if="
+                      outputsSortState.field === 'elapsed' &&
+                      outputsSortState.direction === 'desc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretUpDown v-else :size="11" class="co-comfy-sort-idle" />
+                </button>
+              </div>
+              <div
+                v-if="!isShareMode"
+                class="co-comfy-list-col-cu"
+                role="columnheader"
+              >
+                <button
+                  type="button"
+                  class="co-comfy-list-sort-btn is-align-right"
+                  :class="{ 'is-active': outputsSortState.field === 'cu' }"
+                  data-testid="comfy-outputs-col-sort-cu"
+                  @click="handleOutputsColumnSort('cu')"
+                >
+                  <span>{{ t("comfy.outputsColCu") }}</span>
+                  <PhCaretUp
+                    v-if="
+                      outputsSortState.field === 'cu' &&
+                      outputsSortState.direction === 'asc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretDown
+                    v-else-if="
+                      outputsSortState.field === 'cu' &&
+                      outputsSortState.direction === 'desc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretUpDown v-else :size="11" class="co-comfy-sort-idle" />
+                </button>
+              </div>
+              <div class="co-comfy-list-col-source" role="columnheader">
+                {{ t("comfy.outputsColSource") }}
+              </div>
+              <div class="co-comfy-list-col-time" role="columnheader">
+                <button
+                  type="button"
+                  class="co-comfy-list-sort-btn is-align-right"
+                  :class="{
+                    'is-active': outputsSortState.field === 'createdAt',
+                  }"
+                  data-testid="comfy-outputs-col-sort-createdAt"
+                  @click="handleOutputsColumnSort('createdAt')"
+                >
+                  <span>{{ t("comfy.outputsColCreatedAt") }}</span>
+                  <PhCaretUp
+                    v-if="
+                      outputsSortState.field === 'createdAt' &&
+                      outputsSortState.direction === 'asc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretDown
+                    v-else-if="
+                      outputsSortState.field === 'createdAt' &&
+                      outputsSortState.direction === 'desc'
+                    "
+                    :size="11"
+                    weight="bold"
+                  />
+                  <PhCaretUpDown v-else :size="11" class="co-comfy-sort-idle" />
+                </button>
+              </div>
+              <div class="co-comfy-list-col-actions" role="columnheader">
+                {{ t("comfy.outputsColActions") }}
+              </div>
+            </div>
+
+            <article
+              v-for="group in displayedGroupedOutputs"
+              :key="group.id"
+              :ref="(el) => registerOutputCardEl(group.id, el)"
+              :data-output-group-id="group.id"
+              class="co-comfy-output-list-row"
+              :class="{
+                'is-selectable': outputMultiSelectMode,
+                'is-selected': selectedOutputGroupIdSet.has(group.id),
+                'is-unread': isOutputGroupUnread(group),
+                'is-album': group.isAlbum,
+              }"
+              role="row"
+              data-testid="comfy-output-list-row"
+              @click="
+                outputMultiSelectMode
+                  ? toggleOutputGroupSelection(group.id)
+                  : undefined
+              "
+            >
+              <div
+                class="co-comfy-output-list-main"
+                :class="{
+                  'has-select': !isShareMode && outputMultiSelectMode,
+                  'is-share-mode': isShareMode,
+                }"
+              >
+                <div
+                  v-if="!isShareMode && outputMultiSelectMode"
+                  class="co-comfy-list-col-select"
+                  role="cell"
+                  @click.stop
+                >
+                  <ACheckbox
+                    :checked="selectedOutputGroupIdSet.has(group.id)"
+                    @change="toggleOutputGroupSelection(group.id)"
+                  />
+                </div>
+
+                <!-- Col 1: Unread Dot + Thumb + Title + Filename/Summary -->
+                <div class="co-comfy-list-col-work" role="cell">
+                  <ColabOneTooltip
+                    :title="
+                      isOutputGroupUnread(group)
+                        ? t('outputProvenance.unreadDotTooltip')
+                        : t('outputProvenance.readDotTooltip')
+                    "
+                  >
+                    <button
+                      type="button"
+                      class="co-comfy-read-dot-btn"
+                      :class="
+                        isOutputGroupUnread(group) ? 'is-unread' : 'is-read'
+                      "
+                      :aria-label="
+                        isOutputGroupUnread(group)
+                          ? t('outputProvenance.unreadDotTooltip')
+                          : t('outputProvenance.readDotTooltip')
+                      "
+                      :aria-pressed="!isOutputGroupUnread(group)"
+                      data-testid="comfy-output-read-dot"
+                      @click.stop="
+                        group.isAlbum
+                          ? toggleOutputGroupRead(group)
+                          : group.items[0] && toggleOutputItemRead(group.items[0])
+                      "
+                    >
+                      <span class="co-comfy-read-dot" aria-hidden="true" />
+                    </button>
+                  </ColabOneTooltip>
+
+                  <button
+                    type="button"
+                    class="co-comfy-list-thumb"
+                    :aria-label="
+                      group.isAlbum
+                        ? t('outputGallery.openAlbum')
+                        : t('comfy.outputsPreviewBtn')
+                    "
+                    @click.stop="openOutputListRowPreview(group)"
+                  >
+                    <img
+                      v-if="
+                        getOutputListRowCoverItem(group)?.kind === 'image' &&
+                        getOutputPreviewSrc(getOutputListRowCoverItem(group)!)
+                      "
+                      :src="getOutputPreviewSrc(getOutputListRowCoverItem(group)!)"
+                      :alt="getOutputListRowCoverItem(group)!.filename"
+                      class="co-sk-reveal"
+                      @load="onOutputMediaReady(getOutputListRowCoverItem(group)!)"
+                      @error="onOutputMediaError(getOutputListRowCoverItem(group)!)"
+                    />
+                    <ColabOneSkeleton
+                      v-else-if="
+                        getOutputListRowCoverItem(group) &&
+                        fetchingOutputs[getOutputListRowCoverItem(group)!.id]
+                      "
+                      width="100%"
+                      height="100%"
+                      :radius="0"
+                      variant="rect"
+                      tone="subtle"
+                    />
+                    <PhVideoCamera
+                      v-else-if="
+                        getOutputListRowCoverItem(group)?.kind === 'video'
+                      "
+                      :size="18"
+                      weight="duotone"
+                    />
+                    <PhWaveform
+                      v-else-if="
+                        getOutputListRowCoverItem(group)?.kind === 'audio'
+                      "
+                      :size="18"
+                      weight="duotone"
+                    />
+                    <PhClosedCaptioning
+                      v-else-if="
+                        getOutputListRowCoverItem(group)?.kind === 'subtitle'
+                      "
+                      :size="18"
+                      weight="duotone"
+                    />
+                    <ColabOneBrandIcon
+                      v-else-if="
+                        getOutputListRowCoverItem(group) &&
+                        !canLoadOutputAsset(getOutputListRowCoverItem(group)!) &&
+                        !isShareMode
+                      "
+                      name="google-drive"
+                      :size="17"
+                    />
+                    <PhWifiSlash
+                      v-else-if="
+                        getOutputListRowCoverItem(group) &&
+                        !canLoadOutputAsset(getOutputListRowCoverItem(group)!) &&
+                        isShareMode
+                      "
+                      :size="17"
+                      weight="duotone"
+                    />
+                    <PhImage v-else :size="18" weight="duotone" />
+
+                    <span
+                      v-if="group.isAlbum"
+                      class="co-comfy-list-thumb-count co-comfy-mono"
+                    >
+                      {{ group.items.length }}
+                    </span>
+                  </button>
+
+                  <div class="co-comfy-list-work-info">
+                    <div class="co-comfy-list-title-line">
+                      <ColabOneTooltip
+                        :title="getOutputListRowTitleInfo(group).fullTooltip"
+                      >
+                        <button
+                          type="button"
+                          class="co-comfy-list-title-btn"
+                          data-testid="comfy-output-smart-title"
+                          @click.stop="openOutputListRowPreview(group)"
+                        >
+                          {{ getOutputListRowTitleInfo(group).compactTitle }}
+                        </button>
+                      </ColabOneTooltip>
+                    </div>
+
+                    <div class="co-comfy-list-subline">
+                      <ColabOneTooltip
+                        v-if="group.items[0]?.filename"
+                        :title="group.items[0].filename"
+                      >
+                        <span class="co-comfy-mono co-comfy-list-filename">
+                          {{ group.items[0].filename }}
+                        </span>
+                      </ColabOneTooltip>
+                    </div>
+                    <p
+                      v-if="getOutputListRowTaskSummary(group)"
+                      class="co-comfy-list-summary"
+                      :title="getOutputListRowTaskSummary(group)"
+                      data-testid="comfy-output-task-summary"
+                    >
+                      {{ getOutputListRowTaskSummary(group) }}
+                    </p>
+
+                    <!-- Medium-width inline source pills (shown when Source column collapses) -->
+                    <div class="co-comfy-list-inline-source" @click.stop>
+                      <ATag
+                        v-if="
+                          !isShareMode &&
+                          (isGroupFullyExportedToDrive(group) ||
+                            group.anyDriveSynced)
+                        "
+                        :color="
+                          isGroupFullyExportedToDrive(group) ? 'success' : 'blue'
+                        "
+                        class="co-comfy-list-mini-tag"
+                      >
+                        <ColabOneBrandIcon name="google-drive" :size="11" />
+                        <span>{{
+                          isGroupFullyExportedToDrive(group)
+                            ? t("comfy.outputTagSavedInDrive")
+                            : t("comfy.outputTagSyncedInDrive")
+                        }}</span>
+                      </ATag>
+                      <ATag
+                        v-if="!isShareMode && isGroupShared(group)"
+                        color="purple"
+                        class="co-comfy-list-mini-tag"
+                      >
+                        <PhShareNetwork :size="10" aria-hidden="true" />
+                        <span>{{ t("comfy.outputTagShared") }}</span>
+                      </ATag>
+                      <ATag
+                        v-if="isGroupProtectedByAdminShare(group)"
+                        color="success"
+                        class="co-comfy-list-mini-tag"
+                      >
+                        <PhLock :size="10" aria-hidden="true" />
+                        <span>{{ t("workflowShare.workAdminSharedBadge") }}</span>
+                      </ATag>
+                      <button
+                        v-if="
+                          group.items[0] &&
+                          getOutputProvenanceBadges(
+                            group.items[0],
+                            group.isAlbum ? group.totalElapsed : undefined,
+                          ).length > 0
+                        "
+                        type="button"
+                        class="co-comfy-prov-toggle co-comfy-list-prov-toggle"
+                        :class="{
+                          'is-open': isOutputProvenanceExpanded(
+                            getOutputListRowProvenanceKey(group),
+                          ),
+                        }"
+                        @click.stop="
+                          toggleOutputProvenance(
+                            getOutputListRowProvenanceKey(group),
+                          )
+                        "
+                      >
+                        <span
+                          v-if="getOutputListRowProvenanceHint(group)"
+                          class="co-comfy-prov-hint"
+                        >
+                          {{ getOutputListRowProvenanceHint(group) }}
+                        </span>
+                        <span v-else>{{ t("outputProvenance.expandBadges") }}</span>
+                        <PhCaretUp
+                          v-if="
+                            isOutputProvenanceExpanded(
+                              getOutputListRowProvenanceKey(group),
+                            )
+                          "
+                          :size="10"
+                        />
+                        <PhCaretDown v-else :size="10" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Col 2: Type -->
+                <div class="co-comfy-list-col-type" role="cell">
+                  <ATag
+                    v-if="group.isAlbum"
+                    color="blue"
+                    class="co-comfy-list-type-tag"
+                  >
+                    {{
+                      group.hasVideo || group.hasAudio
+                        ? t("outputGallery.albumMixedTag", {
+                            count: group.items.length,
+                          })
+                        : t("outputGallery.albumTag", {
+                            count: group.items.length,
+                          })
+                    }}
+                  </ATag>
+                  <ATag
+                    v-else-if="group.items[0]"
+                    :color="outputKindColor(group.items[0].kind)"
+                    class="co-comfy-list-type-tag"
+                  >
+                    {{ outputKindLabel(group.items[0].kind) }}
+                  </ATag>
+                </div>
+
+                <!-- Col 3: Size -->
+                <div
+                  class="co-comfy-list-col-size co-comfy-mono"
+                  role="cell"
+                  data-testid="comfy-output-size"
+                >
+                  {{ formatOutputSize(group.totalSize) }}
+                </div>
+
+                <!-- Col 4: Elapsed -->
+                <div
+                  class="co-comfy-list-col-elapsed co-comfy-mono"
+                  role="cell"
+                  data-testid="comfy-output-elapsed"
+                >
+                  <template
+                    v-if="
+                      Number.isFinite(getOutputListRowElapsed(group)) &&
+                      getOutputListRowElapsed(group) > 0
+                    "
+                  >
+                    {{ formatOutputElapsed(getOutputListRowElapsed(group)) }}
+                  </template>
+                  <span v-else class="co-comfy-list-muted-dash">-</span>
+                </div>
+
+                <!-- Col 5: CU (host mode only) -->
+                <div
+                  v-if="!isShareMode"
+                  class="co-comfy-list-col-cu"
+                  role="cell"
+                >
+                  <ColabOneTooltip
+                    v-if="getOutputListRowCUBadge(group)"
+                    :title="getOutputListRowCUTooltip(group)"
+                  >
+                    <span
+                      class="co-comfy-list-cu-pill co-comfy-mono"
+                      data-testid="comfy-output-cu"
+                    >
+                      <PhCoins :size="11" weight="duotone" aria-hidden="true" />
+                      <span>{{ getOutputListRowCUBadge(group) }}</span>
+                    </span>
+                  </ColabOneTooltip>
+                  <span v-else class="co-comfy-list-muted-dash">-</span>
+                </div>
+
+                <!-- Col 6: Source & Status (Drive + GPU/Config Provenance) -->
+                <div
+                  class="co-comfy-list-col-source"
+                  role="cell"
+                  @click.stop
+                >
+                  <ColabOneTooltip
+                    v-if="
+                      !isShareMode &&
+                      (isGroupFullyExportedToDrive(group) ||
+                        group.anyDriveSynced)
+                    "
+                    :title="
+                      getGroupDrivePath(group)
+                        ? formatColabOneDrivePath(getGroupDrivePath(group))
+                        : t('comfy.outputDriveSyncedTooltipFolder', {
+                            folder: group.items.some(
+                              (x) => x.drive_mode === 'colab_drivefs',
+                            )
+                              ? 'ColabOne_Drive_Mount'
+                              : activeDriveFolderName,
+                          })
+                    "
+                  >
+                    <ATag
+                      :color="
+                        isGroupFullyExportedToDrive(group) ? 'success' : 'blue'
+                      "
+                      class="co-comfy-list-mini-tag"
+                      data-testid="comfy-output-drive-tag"
+                    >
+                      <ColabOneBrandIcon name="google-drive" :size="11" />
+                      <span>{{
+                        isGroupFullyExportedToDrive(group)
+                          ? t("comfy.outputTagSavedInDrive")
+                          : t("comfy.outputTagSyncedInDrive")
+                      }}</span>
+                    </ATag>
+                  </ColabOneTooltip>
+                  <ColabOneTooltip
+                    v-if="!isShareMode && isGroupShared(group)"
+                    :title="getGroupShareTooltip(group)"
+                  >
+                    <ATag
+                      color="purple"
+                      class="co-comfy-list-mini-tag"
+                      data-testid="comfy-output-shared-tag"
+                    >
+                      <PhShareNetwork :size="10" aria-hidden="true" />
+                      <span>{{ t("comfy.outputTagShared") }}</span>
+                    </ATag>
+                  </ColabOneTooltip>
+                  <ATag
+                    v-if="isGroupProtectedByAdminShare(group)"
+                    color="success"
+                    class="co-comfy-list-mini-tag"
+                    data-testid="comfy-output-admin-protected-tag"
+                  >
+                    <PhLock :size="10" aria-hidden="true" />
+                    <span>{{ t("workflowShare.workAdminSharedBadge") }}</span>
+                  </ATag>
+                  <button
+                    v-if="
+                      group.items[0] &&
+                      getOutputProvenanceBadges(
+                        group.items[0],
+                        group.isAlbum ? group.totalElapsed : undefined,
+                      ).length > 0
+                    "
+                    type="button"
+                    class="co-comfy-prov-toggle co-comfy-list-prov-toggle"
+                    :class="{
+                      'is-open': isOutputProvenanceExpanded(
+                        getOutputListRowProvenanceKey(group),
+                      ),
+                    }"
+                    data-testid="comfy-output-provenance-toggle"
+                    @click.stop="
+                      toggleOutputProvenance(
+                        getOutputListRowProvenanceKey(group),
+                      )
+                    "
+                  >
+                    <span
+                      v-if="getOutputListRowProvenanceHint(group)"
+                      class="co-comfy-prov-hint"
+                    >
+                      {{ getOutputListRowProvenanceHint(group) }}
+                    </span>
+                    <span v-else>{{ t("outputProvenance.expandBadges") }}</span>
+                    <PhCaretUp
+                      v-if="
+                        isOutputProvenanceExpanded(
+                          getOutputListRowProvenanceKey(group),
+                        )
+                      "
+                      :size="10"
+                    />
+                    <PhCaretDown v-else :size="10" />
+                  </button>
+                  <span
+                    v-else-if="
+                      !isGroupFullyExportedToDrive(group) &&
+                      !group.anyDriveSynced &&
+                      !isGroupShared(group) &&
+                      !isGroupProtectedByAdminShare(group)
+                    "
+                    class="co-comfy-list-local-label"
+                  >
+                    {{ t("comfy.outputsListLocalOnly") }}
+                  </span>
+                </div>
+
+                <!-- Col 7: Created At -->
+                <div class="co-comfy-list-col-time" role="cell">
+                  <ColabOneTooltip
+                    v-if="formatOutputCreatedAtParts(group.createdAt)"
+                    :title="formatOutputCreatedAtTooltip(group.createdAt)"
+                  >
+                    <time
+                      class="co-comfy-list-time-stack co-comfy-mono"
+                      :datetime="formatOutputCreatedAtISO(group.createdAt)"
+                      data-testid="comfy-output-created-at"
+                    >
+                      <span class="co-comfy-list-time-date">{{
+                        formatOutputCreatedAtParts(group.createdAt)!.date
+                      }}</span>
+                      <span class="co-comfy-list-time-sep" aria-hidden="true">{{
+                        " "
+                      }}</span>
+                      <span class="co-comfy-list-time-clock">{{
+                        formatOutputCreatedAtParts(group.createdAt)!.time
+                      }}</span>
+                    </time>
+                  </ColabOneTooltip>
+                  <span v-else class="co-comfy-list-muted-dash">-</span>
+                </div>
+
+                <!-- Col 8: Actions -->
+                <div
+                  class="co-comfy-list-col-actions"
+                  role="cell"
+                  @click.stop
+                >
+                  <ColabOneTooltip
+                    :title="
+                      group.isAlbum
+                        ? t('outputGallery.openAlbum')
+                        : t('comfy.outputsPreviewBtn')
+                    "
+                  >
+                    <AButton
+                      size="small"
+                      class="co-comfy-icon-action-btn"
+                      :aria-label="
+                        group.isAlbum
+                          ? t('outputGallery.openAlbum')
+                          : t('comfy.outputsPreviewBtn')
+                      "
+                      data-testid="comfy-output-list-preview-btn"
+                      @click="openOutputListRowPreview(group)"
+                    >
+                      <template #icon>
+                        <PhImages v-if="group.isAlbum" :size="14" />
+                        <PhPlay
+                          v-else-if="
+                            group.items[0]?.kind === 'video' ||
+                            group.items[0]?.kind === 'audio'
+                          "
+                          :size="14"
+                        />
+                        <PhEye v-else :size="14" />
+                      </template>
+                    </AButton>
+                  </ColabOneTooltip>
+
+                  <!-- Export Local / Album ZIP -->
+                  <template v-if="group.isAlbum">
+                    <ColabOneTooltip
+                      v-if="!isShareMode || shareCanDownloadOutput"
+                      :title="t('outputGallery.exportAlbumZip')"
+                    >
+                      <AButton
+                        size="small"
+                        class="co-comfy-icon-action-btn"
+                        :loading="!!exportingAlbumZips[group.id]"
+                        :disabled="
+                          !canLoadAnyInGroup(group) ||
+                          !!deletingAlbums[group.id] ||
+                          isAnyGroupItemBusy(group)
+                        "
+                        :aria-label="t('outputGallery.exportAlbumZip')"
+                        data-testid="comfy-album-export-zip-btn"
+                        @click="exportAlbumZip(group)"
+                      >
+                        <template #icon><PhFileArchive :size="14" /></template>
+                      </AButton>
+                    </ColabOneTooltip>
+                  </template>
+                  <template v-else-if="group.items[0]">
+                    <ColabOneTooltip
+                      v-if="!isShareMode || shareCanDownloadOutput"
+                      :title="
+                        !canLoadOutputAsset(group.items[0])
+                          ? isShareMode
+                            ? t('workflowShare.guestOfflineBannerTitle')
+                            : t('comfy.exportLocalNeedDriveApiTooltip')
+                          : t('comfy.exportLocal')
+                      "
+                    >
+                      <AButton
+                        size="small"
+                        class="co-comfy-icon-action-btn"
+                        :loading="!!exportingOutputs[group.items[0].id]"
+                        :disabled="
+                          !canLoadOutputAsset(group.items[0]) ||
+                          !!deletingOutputs[group.items[0].id] ||
+                          isItemParentGroupBusy(group.items[0].id)
+                        "
+                        :aria-label="t('comfy.exportLocal')"
+                        @click="exportOutput(group.items[0])"
+                      >
+                        <template #icon>
+                          <PhDownloadSimple :size="14" />
+                        </template>
+                      </AButton>
+                    </ColabOneTooltip>
+                  </template>
+
+                  <!-- Share (Host only) -->
+                  <ColabOneTooltip
+                    v-if="!isShareMode"
+                    :title="t('outputGallery.shareBtn')"
+                  >
+                    <AButton
+                      size="small"
+                      class="co-comfy-icon-action-btn"
+                      :aria-label="t('outputGallery.shareBtn')"
+                      data-testid="comfy-output-share-btn"
+                      @click="openOutputShareForGroups([group.id])"
+                    >
+                      <template #icon><PhShareNetwork :size="14" /></template>
+                    </AButton>
+                  </ColabOneTooltip>
+
+                  <!-- Drive Action (Album vs Single, Host vs Share) -->
+                  <template v-if="group.isAlbum">
+                    <template v-if="isShareMode">
+                      <ColabOneTooltip
+                        v-if="isGroupFullyExportedToDrive(group)"
+                        :title="t('comfy.savedToHostDriveBtn')"
+                      >
+                        <span
+                          role="img"
+                          class="co-comfy-icon-badge is-saved"
+                          data-testid="comfy-share-output-saved-host-drive"
+                          :aria-label="t('comfy.savedToHostDriveBtn')"
+                        >
+                          <PhCloudCheck :size="14" aria-hidden="true" />
+                        </span>
+                      </ColabOneTooltip>
+                      <ColabOneTooltip
+                        v-else-if="canSaveAlbumToHostDrive(group)"
+                        :title="t('comfy.saveToHostDriveBtn')"
+                      >
+                        <AButton
+                          size="small"
+                          class="co-comfy-icon-action-btn co-comfy-export-drive-btn"
+                          :loading="!!exportingAlbumDrives[group.id]"
+                          :disabled="
+                            !canSaveAlbumToHostDrive(group) ||
+                            !!deletingAlbums[group.id] ||
+                            isAnyGroupItemBusy(group)
+                          "
+                          data-testid="comfy-share-output-save-host-drive"
+                          @click="saveAlbumToHostDrive(group)"
+                        >
+                          <template #icon><PhCloudArrowUp :size="14" /></template>
+                        </AButton>
+                      </ColabOneTooltip>
+                    </template>
+                    <ColabOneTooltip
+                      v-else-if="
+                        isGroupAllDriveBacked(group) ||
+                        (!gpuReady && !isGroupAllLocalAPI(group))
+                      "
+                      :title="
+                        getGroupDrivePath(group)
+                          ? formatColabOneDrivePath(getGroupDrivePath(group))
+                          : t('comfy.openOutputInDriveTooltip')
+                      "
+                    >
+                      <AButton
+                        size="small"
+                        class="co-comfy-icon-action-btn co-comfy-export-drive-btn is-exported"
+                        :aria-label="t('comfy.openOutputInDrive')"
+                        data-testid="comfy-output-open-drive"
+                        @click="openExternalURL(getGroupDriveOpenUrl(group))"
+                      >
+                        <template #icon><PhArrowSquareOut :size="14" /></template>
+                      </AButton>
+                    </ColabOneTooltip>
+                    <ColabOneTooltip
+                      v-else
+                      :title="
+                        isGroupFullyExportedToDrive(group)
+                          ? t('comfy.exportedToDrive')
+                          : state.setup.drive ||
+                              (isGroupAllLocalAPI(group) &&
+                                driveOutputsCanDirectRead)
+                            ? t('outputGallery.exportAlbumDrive')
+                            : t('comfy.exportDriveSetupTooltip')
+                      "
+                    >
+                      <AButton
+                        size="small"
+                        class="co-comfy-icon-action-btn co-comfy-export-drive-btn"
+                        :class="{
+                          'is-exported': isGroupFullyExportedToDrive(group),
+                        }"
+                        :loading="!!exportingAlbumDrives[group.id]"
+                        :disabled="
+                          (!gpuReady && !isGroupAllLocalAPI(group)) ||
+                          isGroupFullyExportedToDrive(group) ||
+                          !!deletingAlbums[group.id] ||
+                          isAnyGroupItemBusy(group)
+                        "
+                        data-testid="comfy-output-export-drive"
+                        @click="exportAlbumToDrive(group)"
+                      >
+                        <template #icon>
+                          <PhCloudCheck
+                            v-if="isGroupFullyExportedToDrive(group)"
+                            :size="14"
+                          />
+                          <PhCloudArrowUp v-else :size="14" />
+                        </template>
+                      </AButton>
+                    </ColabOneTooltip>
+                  </template>
+                  <template v-else-if="group.items[0]">
+                    <template v-if="isShareMode">
+                      <ColabOneTooltip
+                        v-if="isOutputExportedToDrive(group.items[0])"
+                        :title="t('comfy.savedToHostDriveBtn')"
+                      >
+                        <span
+                          role="img"
+                          class="co-comfy-icon-badge is-saved"
+                          data-testid="comfy-share-output-saved-host-drive"
+                          :aria-label="t('comfy.savedToHostDriveBtn')"
+                        >
+                          <PhCloudCheck :size="14" aria-hidden="true" />
+                        </span>
+                      </ColabOneTooltip>
+                      <ColabOneTooltip
+                        v-else-if="canSaveOutputToHostDrive(group.items[0])"
+                        :title="t('comfy.saveToHostDriveBtn')"
+                      >
+                        <AButton
+                          size="small"
+                          class="co-comfy-icon-action-btn co-comfy-export-drive-btn"
+                          :loading="!!exportingDriveOutputs[group.items[0].id]"
+                          :disabled="
+                            !canSaveOutputToHostDrive(group.items[0]) ||
+                            !!deletingOutputs[group.items[0].id] ||
+                            isItemParentGroupBusy(group.items[0].id)
+                          "
+                          data-testid="comfy-share-output-save-host-drive"
+                          @click="saveOutputToHostDrive(group.items[0])"
+                        >
+                          <template #icon><PhCloudArrowUp :size="14" /></template>
+                        </AButton>
+                      </ColabOneTooltip>
+                    </template>
+                    <ColabOneTooltip
+                      v-else-if="
+                        isOutputDriveBacked(group.items[0]) ||
+                        (!gpuReady && !isOutputLocalAPI(group.items[0]))
+                      "
+                      :title="
+                        getOutputDrivePath(group.items[0])
+                          ? formatColabOneDrivePath(
+                              getOutputDrivePath(group.items[0]),
+                            )
+                          : t('comfy.openOutputInDriveTooltip')
+                      "
+                    >
+                      <AButton
+                        size="small"
+                        class="co-comfy-icon-action-btn co-comfy-export-drive-btn is-exported"
+                        :aria-label="t('comfy.openOutputInDrive')"
+                        data-testid="comfy-output-open-drive"
+                        @click="
+                          openExternalURL(getOutputDriveOpenUrl(group.items[0]))
+                        "
+                      >
+                        <template #icon><PhArrowSquareOut :size="14" /></template>
+                      </AButton>
+                    </ColabOneTooltip>
+                    <ColabOneTooltip
+                      v-else
+                      :title="
+                        isOutputExportedToDrive(group.items[0])
+                          ? t('comfy.exportDriveDoneTooltip', {
+                              path: formatColabOneDrivePath(
+                                getOutputDrivePath(group.items[0]) ||
+                                  `My Drive/${group.items[0].drive_mode === 'colab_drivefs' ? 'ColabOne_Drive_Mount' : 'ColabOne_Drive'}/outputs/${group.items[0].filename}`,
+                              ),
+                            })
+                          : state.setup.drive ||
+                              (isOutputLocalAPI(group.items[0]) &&
+                                driveOutputsCanDirectRead)
+                            ? t('comfy.exportDriveReadyTooltipFolder', {
+                                folder: activeDriveFolderName,
+                              })
+                            : t('comfy.exportDriveSetupTooltip')
+                      "
+                    >
+                      <AButton
+                        size="small"
+                        class="co-comfy-icon-action-btn co-comfy-export-drive-btn"
+                        :class="{
+                          'is-exported': isOutputExportedToDrive(group.items[0]),
+                        }"
+                        :loading="!!exportingDriveOutputs[group.items[0].id]"
+                        :disabled="
+                          (!gpuReady && !isOutputLocalAPI(group.items[0])) ||
+                          !!deletingOutputs[group.items[0].id] ||
+                          isItemParentGroupBusy(group.items[0].id)
+                        "
+                        data-testid="comfy-output-export-drive"
+                        @click="exportOutputToDrive(group.items[0])"
+                      >
+                        <template #icon>
+                          <PhCloudCheck
+                            v-if="isOutputExportedToDrive(group.items[0])"
+                            :size="14"
+                          />
+                          <PhCloudArrowUp v-else :size="14" />
+                        </template>
+                      </AButton>
+                    </ColabOneTooltip>
+                  </template>
+
+                  <!-- Delete (Album vs Single) -->
+                  <APopconfirm
+                    v-if="group.isAlbum"
+                    :open="deleteConfirmOutputId === group.id"
+                    :title="t('outputGallery.deleteAlbum')"
+                    :description="
+                      !isShareMode &&
+                      (isGroupAnyDriveBacked(group) || !gpuReady)
+                        ? t('outputGallery.deleteAlbumDriveConfirm', {
+                            count: getDeletableGroupItems(group).length,
+                          })
+                        : t('outputGallery.deleteAlbumConfirm', {
+                            count: getDeletableGroupItems(group).length,
+                          })
+                    "
+                    :ok-text="t('common.confirmDelete')"
+                    :cancel-text="t('common.cancel')"
+                    :disabled="
+                      !canDeleteGroup(group) ||
+                      !!exportingAlbumZips[group.id] ||
+                      !!exportingAlbumDrives[group.id] ||
+                      !!deletingAlbums[group.id] ||
+                      isAnyGroupItemBusy(group)
+                    "
+                    :ok-button-props="{ danger: true }"
+                    placement="topRight"
+                    @open-change="
+                      (open) => {
+                        if (open) {
+                          deleteConfirmOutputId = group.id;
+                        } else if (deleteConfirmOutputId === group.id) {
+                          deleteConfirmOutputId = '';
+                        }
+                      }
+                    "
+                    @confirm="
+                      deleteConfirmOutputId = '';
+                      deleteOutputGroup(group);
+                    "
+                  >
+                    <span class="co-popconfirm-anchor">
+                      <ColabOneTooltip
+                        :title="t('outputGallery.deleteAlbum')"
+                        :disabled="deleteConfirmOutputId === group.id"
+                      >
+                        <AButton
+                          size="small"
+                          danger
+                          class="co-comfy-icon-action-btn co-comfy-output-delete-btn"
+                          :loading="!!deletingAlbums[group.id]"
+                          :disabled="
+                            !canDeleteGroup(group) ||
+                            !!exportingAlbumZips[group.id] ||
+                            !!exportingAlbumDrives[group.id] ||
+                            isAnyGroupItemBusy(group)
+                          "
+                          :aria-label="t('outputGallery.deleteAlbum')"
+                        >
+                          <template #icon><PhTrash :size="14" /></template>
+                        </AButton>
+                      </ColabOneTooltip>
+                    </span>
+                  </APopconfirm>
+                  <APopconfirm
+                    v-else-if="group.items[0]"
+                    :open="deleteConfirmOutputId === group.items[0].id"
+                    :title="t('comfy.deleteOutputTitle')"
+                    :description="
+                      !isShareMode &&
+                      !isOutputLocalAPI(group.items[0]) &&
+                      (isOutputDriveBacked(group.items[0]) || !gpuReady)
+                        ? isOutputMountModeDriveOnly(group.items[0])
+                          ? t('comfy.deleteDriveMountOutputDesc', {
+                              name: group.items[0].filename,
+                            })
+                          : t('comfy.deleteDriveOutputDesc', {
+                              name: group.items[0].filename,
+                            })
+                        : t('comfy.deleteOutputDesc', {
+                            name: group.items[0].filename,
+                          })
+                    "
+                    :ok-text="t('common.confirmDelete')"
+                    :cancel-text="t('common.cancel')"
+                    :disabled="
+                      !canDeleteOutputItem(group.items[0]) ||
+                      !!exportingOutputs[group.items[0].id] ||
+                      !!exportingDriveOutputs[group.items[0].id] ||
+                      !!deletingOutputs[group.items[0].id] ||
+                      isItemParentGroupBusy(group.items[0].id)
+                    "
+                    :ok-button-props="{ danger: true }"
+                    placement="topRight"
+                    @open-change="
+                      (open) => {
+                        const targetId = group.items[0]?.id || '';
+                        if (open && targetId) {
+                          deleteConfirmOutputId = targetId;
+                        } else if (deleteConfirmOutputId === targetId) {
+                          deleteConfirmOutputId = '';
+                        }
+                      }
+                    "
+                    @confirm="
+                      deleteConfirmOutputId = '';
+                      group.items[0] && deleteOutput(group.items[0]);
+                    "
+                  >
+                    <span class="co-popconfirm-anchor">
+                      <ColabOneTooltip
+                        :title="t('comfy.deleteOutputAria')"
+                        :disabled="deleteConfirmOutputId === group.items[0].id"
+                      >
+                        <AButton
+                          size="small"
+                          danger
+                          class="co-comfy-icon-action-btn co-comfy-output-delete-btn"
+                          :loading="!!deletingOutputs[group.items[0].id]"
+                          :disabled="
+                            !canDeleteOutputItem(group.items[0]) ||
+                            !!exportingOutputs[group.items[0].id] ||
+                            !!exportingDriveOutputs[group.items[0].id] ||
+                            isItemParentGroupBusy(group.items[0].id)
+                          "
+                          :aria-label="t('comfy.deleteOutputAria')"
+                        >
+                          <template #icon><PhTrash :size="14" /></template>
+                        </AButton>
+                      </ColabOneTooltip>
+                    </span>
+                  </APopconfirm>
+                </div>
+
+                <!-- Compact Mobile Meta Strip (placed in row 2 on narrow viewports < 800px) -->
+                <div class="co-comfy-list-mobile-meta" @click.stop>
+                  <ATag
+                    v-if="group.isAlbum"
+                    color="blue"
+                    class="co-comfy-list-mini-tag"
+                  >
+                    {{
+                      group.hasVideo || group.hasAudio
+                        ? t("outputGallery.albumMixedTag", {
+                            count: group.items.length,
+                          })
+                        : t("outputGallery.albumTag", {
+                            count: group.items.length,
+                          })
+                    }}
+                  </ATag>
+                  <ATag
+                    v-else-if="group.items[0]"
+                    :color="outputKindColor(group.items[0].kind)"
+                    class="co-comfy-list-mini-tag"
+                  >
+                    {{ outputKindLabel(group.items[0].kind) }}
+                  </ATag>
+                  <span class="co-comfy-list-mobile-chip co-comfy-mono">
+                    {{ formatOutputSize(group.totalSize) }}
+                  </span>
+                  <span
+                    v-if="
+                      Number.isFinite(getOutputListRowElapsed(group)) &&
+                      getOutputListRowElapsed(group) > 0
+                    "
+                    class="co-comfy-list-mobile-chip co-comfy-mono"
+                  >
+                    <PhClock :size="11" aria-hidden="true" />
+                    <span>{{
+                      formatOutputElapsed(getOutputListRowElapsed(group))
+                    }}</span>
+                  </span>
+                  <span
+                    v-if="!isShareMode && getOutputListRowCUBadge(group)"
+                    class="co-comfy-list-cu-pill co-comfy-mono"
+                  >
+                    <PhCoins :size="11" weight="duotone" aria-hidden="true" />
+                    <span>{{ getOutputListRowCUBadge(group) }}</span>
+                  </span>
+                  <span
+                    v-if="formatOutputCreatedAt(group.createdAt)"
+                    class="co-comfy-list-mobile-chip co-comfy-mono"
+                  >
+                    {{ formatOutputCreatedAt(group.createdAt) }}
+                  </span>
+                  <ATag
+                    v-if="
+                      !isShareMode &&
+                      (isGroupFullyExportedToDrive(group) || group.anyDriveSynced)
+                    "
+                    :color="
+                      isGroupFullyExportedToDrive(group) ? 'success' : 'blue'
+                    "
+                    class="co-comfy-list-mini-tag"
+                  >
+                    <ColabOneBrandIcon name="google-drive" :size="11" />
+                    <span>{{
+                      isGroupFullyExportedToDrive(group)
+                        ? t("comfy.outputTagSavedInDrive")
+                        : t("comfy.outputTagSyncedInDrive")
+                    }}</span>
+                  </ATag>
+                  <ATag
+                    v-if="!isShareMode && isGroupShared(group)"
+                    color="purple"
+                    class="co-comfy-list-mini-tag"
+                  >
+                    <PhShareNetwork :size="10" aria-hidden="true" />
+                    <span>{{ t("comfy.outputTagShared") }}</span>
+                  </ATag>
+                  <ATag
+                    v-if="isGroupProtectedByAdminShare(group)"
+                    color="success"
+                    class="co-comfy-list-mini-tag"
+                  >
+                    <PhLock :size="10" aria-hidden="true" />
+                    <span>{{ t("workflowShare.workAdminSharedBadge") }}</span>
+                  </ATag>
+                  <button
+                    v-if="
+                      group.items[0] &&
+                      getOutputProvenanceBadges(
+                        group.items[0],
+                        group.isAlbum ? group.totalElapsed : undefined,
+                      ).length > 0
+                    "
+                    type="button"
+                    class="co-comfy-prov-toggle co-comfy-list-prov-toggle"
+                    :class="{
+                      'is-open': isOutputProvenanceExpanded(
+                        getOutputListRowProvenanceKey(group),
+                      ),
+                    }"
+                    @click.stop="
+                      toggleOutputProvenance(
+                        getOutputListRowProvenanceKey(group),
+                      )
+                    "
+                  >
+                    <span
+                      v-if="getOutputListRowProvenanceHint(group)"
+                      class="co-comfy-prov-hint"
+                    >
+                      {{ getOutputListRowProvenanceHint(group) }}
+                    </span>
+                    <span v-else>{{ t("outputProvenance.expandBadges") }}</span>
+                    <PhCaretUp
+                      v-if="
+                        isOutputProvenanceExpanded(
+                          getOutputListRowProvenanceKey(group),
+                        )
+                      "
+                      :size="10"
+                    />
+                    <PhCaretDown v-else :size="10" />
+                  </button>
+                </div>
+              </div>
+
+              <!-- Collapsible Provenance Badges & Config Reuse Sub-row (List View) -->
+              <div
+                v-if="
+                  group.items[0] &&
+                  isOutputProvenanceExpanded(
+                    getOutputListRowProvenanceKey(group),
+                  ) &&
+                  getOutputProvenanceBadges(
+                    group.items[0],
+                    group.isAlbum ? group.totalElapsed : undefined,
+                  ).length > 0
+                "
+                class="co-comfy-prov-drawer co-comfy-list-prov-drawer"
+                data-testid="comfy-output-provenance-drawer"
+                @click.stop
+              >
+                <div class="co-comfy-prov-badges">
+                  <span
+                    v-for="badge in getOutputProvenanceBadges(
+                      group.items[0],
+                      group.isAlbum ? group.totalElapsed : undefined,
+                    )"
+                    :key="badge.key"
+                    class="co-comfy-prov-badge"
+                    :class="`is-${badge.kind}`"
+                    :title="badge.tooltip || `${badge.label}: ${badge.value}`"
+                  >
+                    <span class="co-comfy-prov-k">{{ badge.label }}</span>
+                    <span class="co-comfy-prov-v">
+                      <ColabOneBrandIcon
+                        v-if="resolveColabOneProvenanceBrand(badge)"
+                        :name="resolveColabOneProvenanceBrand(badge)!"
+                        :size="11"
+                      />
+                      <span>{{ badge.value }}</span>
+                    </span>
+                  </span>
+                </div>
+                <div
+                  v-if="hasOutputReusableConfig(group.items[0])"
+                  class="co-comfy-prov-actions"
+                >
+                  <AButton
+                    size="small"
+                    type="link"
+                    class="co-comfy-prov-action-btn"
+                    data-testid="comfy-output-view-config-btn"
+                    @click="
+                      group.isAlbum
+                        ? openOutputConfigDetailForGroup(group)
+                        : openOutputConfigDetailForItem(group.items[0])
+                    "
+                  >
+                    <template #icon><PhSlidersHorizontal :size="12" /></template>
+                    {{ t("outputProvenance.viewConfigDetailBtn") }}
+                  </AButton>
+                  <AButton
+                    size="small"
+                    type="link"
+                    class="co-comfy-prov-action-btn"
+                    :disabled="
+                      submittingRun ||
+                      hasUploadingField ||
+                      (isShareMode && sharePaused)
+                    "
+                    data-testid="comfy-output-reuse-config-btn"
+                    @click="
+                      handleReuseOutputConfig(
+                        group.items[0],
+                        getOutputListRowTitleInfo(group).compactTitle,
+                      )
+                    "
+                  >
+                    <template #icon><PhArrowsClockwise :size="12" /></template>
+                    {{ t("outputProvenance.reuseConfigBtn") }}
+                  </AButton>
+                  <AButton
+                    size="small"
+                    type="link"
+                    class="co-comfy-prov-action-btn"
+                    data-testid="comfy-output-export-config-btn"
+                    @click="
+                      handleExportOutputConfig(
+                        group.items[0],
+                        getOutputListRowTitleInfo(group).compactTitle,
+                      )
+                    "
+                  >
+                    <template #icon><PhExport :size="12" /></template>
+                    {{ t("outputProvenance.exportConfigShort") }}
+                  </AButton>
+                  <AButton
+                    size="small"
+                    type="link"
+                    class="co-comfy-prov-action-btn"
+                    :disabled="isShareMode && sharePaused"
+                    data-testid="comfy-output-save-preset-btn"
+                    @click="
+                      openSavePresetModal(
+                        resolveColabOneOutputRunConfig(group.items[0]),
+                        getOutputListRowTitleInfo(group).compactTitle,
+                      )
+                    "
+                  >
+                    <template #icon><PhBookmarkSimple :size="12" /></template>
+                    {{ t("outputProvenance.savePresetShort") }}
+                  </AButton>
+                </div>
+              </div>
+            </article>
+          </div>
         </div>
       </div>
 
@@ -22028,15 +24047,25 @@ button.co-comfy-wf-cta:focus-visible {
   color: var(--co-accent);
 }
 
-.co-comfy-outputs-filter-bar {
+.co-comfy-outputs-toolbar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
   padding: 8px 12px;
   border-radius: 10px;
   border: 1px solid var(--co-border-secondary);
   background: var(--co-subtle);
+}
+
+.co-comfy-outputs-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex: 1 1 260px;
+  min-width: 0;
 }
 
 .co-comfy-outputs-filter-label {
@@ -22051,9 +24080,9 @@ button.co-comfy-wf-cta:focus-visible {
 }
 
 .co-comfy-outputs-filter-select {
-  min-width: 210px;
-  max-width: 340px;
-  flex: 1 1 210px;
+  min-width: 190px;
+  max-width: 320px;
+  flex: 1 1 190px;
 }
 
 .co-comfy-outputs-filter-select :deep(.ant-select-selection-item) {
@@ -22067,10 +24096,102 @@ button.co-comfy-wf-cta:focus-visible {
 }
 
 .co-comfy-outputs-filter-reset {
-  margin-left: auto;
   padding-inline: 4px;
   font-size: 12.5px;
   flex-shrink: 0;
+}
+
+.co-comfy-outputs-view-segmented {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.co-comfy-outputs-view-seg-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.co-comfy-outputs-query-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-surface);
+}
+
+.co-comfy-outputs-search-input {
+  flex: 1 1 180px;
+  min-width: 150px;
+}
+
+.co-comfy-outputs-search-icon {
+  color: var(--co-muted);
+}
+
+.co-comfy-outputs-kind-select {
+  width: 104px;
+  flex: 0 0 auto;
+}
+
+.co-comfy-outputs-sort-select {
+  width: 126px;
+  flex: 0 0 auto;
+}
+
+.co-comfy-outputs-unread-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--co-border);
+  background: var(--co-subtle);
+  color: var(--co-secondary-text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.co-comfy-outputs-unread-toggle:hover {
+  border-color: var(--co-accent);
+  color: var(--co-text);
+}
+
+.co-comfy-outputs-unread-toggle.is-active {
+  border-color: color-mix(in srgb, var(--co-accent, #3b82f6) 55%, transparent);
+  background: color-mix(in srgb, var(--co-accent, #3b82f6) 14%, var(--co-surface));
+  color: var(--co-accent, #3b82f6);
+  font-weight: 600;
+}
+
+.co-comfy-outputs-unread-toggle .co-comfy-read-dot {
+  width: 6px;
+  height: 6px;
+}
+
+.co-comfy-outputs-local-reset {
+  padding-inline: 4px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.co-comfy-outputs-view-segmented-inline {
+  margin-left: auto;
 }
 
 :global(.co-comfy-outputs-filter-opt) {
@@ -22140,8 +24261,8 @@ button.co-comfy-wf-cta:focus-visible {
 }
 
 :global(.ant-drawer.co-comfy-outputs-drawer-root .ant-drawer-header-title) {
-  flex: 1 0 230px;
-  min-width: 210px;
+  flex: 1 0 385px;
+  min-width: 340px;
 }
 
 :global(.co-comfy-param-drawer-root .ant-drawer-title),
@@ -23263,12 +25384,595 @@ button.co-comfy-wf-cta:focus-visible {
   padding: 40px 16px;
 }
 
+.co-comfy-gallery-empty-span {
+  grid-column: 1 / -1;
+}
+
 .co-comfy-output-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(276px, 100%), 1fr));
   gap: 14px;
   align-items: stretch;
   min-width: 0;
+}
+
+/* Outputs Compact Scannable List View */
+.co-comfy-output-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  container-type: inline-size;
+  container-name: output-list;
+}
+
+.co-comfy-list-generating-row {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--co-accent);
+  background: var(--co-skeleton-card-bg);
+  overflow: hidden;
+}
+
+.co-comfy-list-gen-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.co-comfy-list-gen-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.co-comfy-list-gen-title strong {
+  font-size: 13.5px;
+  color: var(--co-text);
+}
+
+.co-comfy-list-gen-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.co-comfy-list-gen-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--co-border-secondary);
+  overflow: hidden;
+}
+
+.co-comfy-list-gen-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--co-accent), var(--co-accent-hover));
+  transition: width 0.3s ease;
+}
+
+.co-comfy-output-list-table {
+  border-radius: 12px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-surface);
+  overflow: hidden;
+}
+
+.co-comfy-output-list-head,
+.co-comfy-output-list-main {
+  display: grid;
+  grid-template-columns:
+    minmax(230px, 1fr)
+    74px
+    70px
+    84px
+    92px
+    112px
+    84px
+    156px;
+  align-items: center;
+  column-gap: 8px;
+  padding-inline: 12px;
+  min-width: 0;
+}
+
+.co-comfy-output-list-head.has-select,
+.co-comfy-output-list-main.has-select {
+  grid-template-columns:
+    22px
+    minmax(208px, 1fr)
+    74px
+    70px
+    84px
+    92px
+    112px
+    84px
+    156px;
+}
+
+.co-comfy-output-list-head.is-share-mode,
+.co-comfy-output-list-main.is-share-mode {
+  grid-template-columns:
+    minmax(240px, 1fr)
+    76px
+    72px
+    86px
+    118px
+    86px
+    124px;
+}
+
+.co-comfy-output-list-head {
+  padding-block: 8px;
+  background: var(--co-subtle);
+  border-bottom: 1px solid var(--co-border-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--co-secondary-text);
+  user-select: none;
+}
+
+.co-comfy-list-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.14s ease;
+}
+
+.co-comfy-list-sort-btn.is-align-right {
+  margin-left: auto;
+}
+
+.co-comfy-list-sort-btn:hover,
+.co-comfy-list-sort-btn.is-active {
+  color: var(--co-accent);
+}
+
+.co-comfy-sort-idle {
+  opacity: 0.45;
+}
+
+.co-comfy-output-list-row {
+  border-bottom: 1px solid var(--co-border-secondary);
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.co-comfy-output-list-row:last-child {
+  border-bottom: 0;
+}
+
+.co-comfy-output-list-row:hover {
+  background: var(--co-soft-hover, var(--co-hover));
+}
+
+.co-comfy-output-list-row.is-unread {
+  box-shadow: inset 3px 0 0 var(--co-accent, #3b82f6);
+}
+
+.co-comfy-output-list-row.is-selectable {
+  cursor: pointer;
+}
+
+.co-comfy-output-list-row.is-selected {
+  background: color-mix(in srgb, var(--co-accent) 9%, var(--co-surface));
+}
+
+.co-comfy-output-list-main {
+  padding-block: 9px;
+}
+
+.co-comfy-output-list-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+}
+
+.co-comfy-list-skeleton-lines {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.co-comfy-list-col-select {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.co-comfy-list-col-work {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.co-comfy-list-thumb {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  border: 1px solid var(--co-border-secondary);
+  background: var(--co-subtle);
+  color: var(--co-secondary-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: border-color 0.14s ease, transform 0.14s ease;
+}
+
+.co-comfy-list-thumb:hover {
+  border-color: var(--co-accent);
+  color: var(--co-accent);
+}
+
+.co-comfy-list-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center top;
+  display: block;
+}
+
+.co-comfy-list-thumb-count {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.co-comfy-list-work-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.co-comfy-list-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.co-comfy-list-title-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--co-text);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+
+.co-comfy-list-title-btn:hover {
+  color: var(--co-accent);
+}
+
+.co-comfy-list-subline {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.co-comfy-list-filename {
+  display: block;
+  max-width: 100%;
+  color: var(--co-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-comfy-list-summary {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--co-secondary-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.co-comfy-list-inline-source {
+  display: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.co-comfy-list-col-type {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.co-comfy-list-type-tag {
+  margin-inline-end: 0 !important;
+  font-size: 11.5px;
+  line-height: 18px;
+  padding-inline: 6px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-comfy-list-col-size,
+.co-comfy-list-col-elapsed {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  font-size: 12px;
+  color: var(--co-text);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.co-comfy-list-col-elapsed {
+  color: var(--co-secondary-text);
+}
+
+.co-comfy-list-col-cu {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.co-comfy-list-cu-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 18px;
+  white-space: nowrap;
+  color: var(--co-warning-text);
+  background: var(--co-warning-bg);
+  border: 1px solid var(--co-warning-border);
+  font-variant-numeric: tabular-nums;
+}
+
+.co-comfy-list-col-source {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.co-comfy-list-mini-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-inline-end: 0 !important;
+  padding-inline: 5px;
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.co-comfy-list-prov-toggle {
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 18px;
+  max-width: 100%;
+}
+
+.co-comfy-list-prov-toggle .co-comfy-prov-hint {
+  max-width: 92px;
+}
+
+.co-comfy-list-local-label {
+  font-size: 11.5px;
+  color: var(--co-muted);
+  white-space: nowrap;
+}
+
+.co-comfy-list-col-time {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.co-comfy-list-time-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.28;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.co-comfy-list-time-date {
+  font-size: 11px;
+  color: var(--co-muted);
+}
+
+.co-comfy-list-time-sep {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+}
+
+.co-comfy-list-time-clock {
+  font-size: 11.5px;
+  color: var(--co-text);
+}
+
+.co-comfy-list-col-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.co-comfy-list-muted-dash {
+  color: var(--co-muted);
+  font-size: 12px;
+}
+
+.co-comfy-list-mobile-meta {
+  display: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+}
+
+.co-comfy-list-mobile-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--co-secondary-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.co-comfy-list-prov-drawer {
+  margin: 0 12px 10px 38px;
+}
+
+@container output-list (max-width: 940px) {
+  .co-comfy-output-list-head,
+  .co-comfy-output-list-main {
+    grid-template-columns:
+      minmax(180px, 1fr)
+      74px
+      68px
+      80px
+      92px
+      82px
+      156px;
+    column-gap: 8px;
+  }
+
+  .co-comfy-output-list-head.has-select,
+  .co-comfy-output-list-main.has-select {
+    grid-template-columns:
+      22px
+      minmax(158px, 1fr)
+      74px
+      68px
+      80px
+      92px
+      82px
+      156px;
+  }
+
+  .co-comfy-output-list-head.is-share-mode,
+  .co-comfy-output-list-main.is-share-mode {
+    grid-template-columns:
+      minmax(196px, 1fr)
+      76px
+      70px
+      82px
+      84px
+      124px;
+  }
+
+  .co-comfy-list-col-source {
+    display: none;
+  }
+
+  .co-comfy-list-inline-source {
+    display: flex;
+  }
+}
+
+@container output-list (max-width: 799px) {
+  .co-comfy-output-list-head {
+    display: none;
+  }
+
+  .co-comfy-output-list-main,
+  .co-comfy-output-list-main.is-share-mode {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 7px;
+    padding: 10px 12px;
+  }
+
+  .co-comfy-output-list-main.has-select {
+    grid-template-columns: 22px minmax(0, 1fr);
+    column-gap: 8px;
+  }
+
+  .co-comfy-list-col-type,
+  .co-comfy-list-col-size,
+  .co-comfy-list-col-elapsed,
+  .co-comfy-list-col-cu,
+  .co-comfy-list-col-source,
+  .co-comfy-list-col-time,
+  .co-comfy-list-inline-source {
+    display: none;
+  }
+
+  .co-comfy-list-mobile-meta {
+    display: flex;
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+
+  .co-comfy-list-col-actions {
+    grid-column: 1 / -1;
+    grid-row: 3;
+    justify-content: flex-end;
+    padding-top: 6px;
+    border-top: 1px dashed var(--co-border-secondary);
+    gap: 6px;
+  }
+
+  .co-comfy-list-prov-drawer {
+    margin: 0 10px 10px 10px;
+  }
 }
 
 .co-comfy-output-item {
@@ -24324,10 +27028,34 @@ button.co-comfy-wf-cta:focus-visible {
     height: 30px;
   }
 
+  .co-comfy-outputs-toolbar {
+    gap: 8px;
+    padding: 7px 10px;
+  }
+
+  .co-comfy-outputs-filter-bar {
+    flex: 1 1 140px;
+    gap: 6px;
+  }
+
+  .co-comfy-outputs-filter-label > span {
+    display: none;
+  }
+
   .co-comfy-outputs-filter-select {
     min-width: 0;
     max-width: none;
-    flex: 1 1 160px;
+    flex: 1 1 120px;
+  }
+
+  .co-comfy-outputs-search-input {
+    flex: 1 1 100%;
+  }
+
+  .co-comfy-outputs-kind-select,
+  .co-comfy-outputs-sort-select {
+    flex: 1 1 112px;
+    width: auto;
   }
 
   .co-comfy-task-head-main {
@@ -24565,13 +27293,23 @@ button.co-comfy-wf-cta:focus-visible {
   }
 }
 
-@media (max-width: 420px) {
+@media (max-width: 440px) {
   :global(.ant-drawer.co-comfy-param-drawer-root .ant-drawer-close) {
     margin-inline-end: 8px;
   }
 
   .co-comfy-drawer-title {
     gap: 5px;
+  }
+
+  .co-comfy-outputs-drawer-title {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .co-comfy-outputs-drawer-title .co-comfy-drawer-title-text {
+    flex: 0 0 auto;
+    max-width: 100%;
   }
 }
 

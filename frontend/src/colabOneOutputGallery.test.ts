@@ -5,15 +5,24 @@ import {
   COLABONE_OUTPUT_WORKFLOW_FILTER_ALL,
   COLABONE_OUTPUT_WORKFLOW_FILTER_OTHER,
   computeColabOneGroupCU,
+  computeColabOneOutputsDrawerWidth,
+  filterAndSortColabOneOutputGroups,
   filterColabOneOutputGroupsByWorkflow,
   groupColabOneOutputs,
   isColabOneInspectOutput,
+  matchesColabOneOutputKindFilter,
+  matchesColabOneOutputSearchQuery,
+  parseColabOneOutputsViewMode,
+  readColabOneOutputsViewMode,
   resolveColabOneCoverItems,
   resolveColabOneOutputWorkflowBucketKey,
   sanitizeColabOneShareGroupId,
+  saveColabOneOutputsViewMode,
   sortColabOneGalleryItems,
+  toggleColabOneOutputColumnSort,
   type ColabOneOutputWorkflowBucketRef,
 } from "./colabOneOutputGallery";
+import { COLABONE_STORAGE_KEYS } from "./storage";
 import type { WorkflowOutput } from "./types";
 
 function makeOutput(overrides: Partial<WorkflowOutput> & { id: string }): WorkflowOutput {
@@ -706,5 +715,203 @@ describe("workflow output filtering and bucketing", () => {
         collidingBuckets,
       ),
     ).toBe("custom:colabone-digital-human-group");
+  });
+});
+
+describe("outputs drawer view mode persistence and width", () => {
+  it("defaults to cards and persists list/cards selection cleanly", () => {
+    expect(parseColabOneOutputsViewMode(undefined)).toBe("cards");
+    expect(parseColabOneOutputsViewMode(null)).toBe("cards");
+    expect(parseColabOneOutputsViewMode("")).toBe("cards");
+    expect(parseColabOneOutputsViewMode("grid")).toBe("cards");
+    expect(parseColabOneOutputsViewMode("cards")).toBe("cards");
+    expect(parseColabOneOutputsViewMode("list")).toBe("list");
+
+    const store = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    };
+
+    expect(readColabOneOutputsViewMode(fakeStorage)).toBe("cards");
+    saveColabOneOutputsViewMode("list", fakeStorage);
+    expect(store.get(COLABONE_STORAGE_KEYS.comfyOutputsViewMode)).toBe("list");
+    expect(readColabOneOutputsViewMode(fakeStorage)).toBe("list");
+
+    saveColabOneOutputsViewMode("cards", fakeStorage);
+    expect(store.get(COLABONE_STORAGE_KEYS.comfyOutputsViewMode)).toBe("cards");
+    expect(readColabOneOutputsViewMode(fakeStorage)).toBe("cards");
+  });
+
+  it("handles storage access exceptions gracefully without throwing", () => {
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error("blocked");
+      },
+      setItem: () => {
+        throw new Error("quota");
+      },
+    };
+    expect(readColabOneOutputsViewMode(throwingStorage)).toBe("cards");
+    expect(() =>
+      saveColabOneOutputsViewMode("list", throwingStorage),
+    ).not.toThrow();
+  });
+
+  it("keeps base width in cards mode and expands bounded width in list mode", () => {
+    expect(computeColabOneOutputsDrawerWidth(1280, "cards", 720)).toBe(720);
+    expect(computeColabOneOutputsDrawerWidth(1440, "list", 720)).toBe(1100);
+    expect(computeColabOneOutputsDrawerWidth(1280, "list", 720)).toBe(1100);
+    expect(computeColabOneOutputsDrawerWidth(960, "list", 720)).toBe(920);
+    expect(computeColabOneOutputsDrawerWidth(768, "list", 720)).toBe(728);
+    expect(computeColabOneOutputsDrawerWidth(390, "list", 390)).toBe(390);
+  });
+});
+
+describe("outputs drawer filtering, search, and sorting", () => {
+  const sampleOutputs: WorkflowOutput[] = [
+    makeOutput({
+      id: "v107",
+      workflow_id: "short-drama",
+      workflow_name: "短剧片场",
+      kind: "video",
+      filename: "海棠藏锋 04 她嫁进顾家 06_480P_原声版.mp4",
+      extension: "mp4",
+      size: 7_020_000,
+      created_at: 1700000300,
+      elapsed: 1333,
+      cu_consumed: 4.85,
+      gpu_name: "NVIDIA A100-SXM4-40GB",
+      engine: "minimax_h3",
+      output_seq: 107,
+    }),
+    makeOutput({
+      id: "v106",
+      workflow_id: "short-drama",
+      workflow_name: "短剧片场",
+      kind: "video",
+      filename: "海棠藏锋 04 她嫁进顾家 66_480P.mp4",
+      extension: "mp4",
+      size: 1_570_000,
+      created_at: 1700000200,
+      elapsed: 126,
+      cu_consumed: 0.46,
+      gpu_name: "NVIDIA L4",
+      engine: "minimax_h3",
+      output_seq: 106,
+    }),
+    makeOutput({
+      id: "a1",
+      task_id: "album-fashion",
+      workflow_id: "fashion-tryon-h3",
+      workflow_name: "AI 模特换装棚拍",
+      kind: "image",
+      filename: "look_01.png",
+      size: 3_000_000,
+      created_at: 1700000100,
+      elapsed: 40,
+      cu_consumed: 1.2,
+      prompt_id: "p1",
+    }),
+    makeOutput({
+      id: "a2",
+      task_id: "album-fashion",
+      workflow_id: "fashion-tryon-h3",
+      workflow_name: "AI 模特换装棚拍",
+      kind: "image",
+      filename: "look_02.png",
+      size: 2_500_000,
+      created_at: 1700000105,
+      elapsed: 40,
+      cu_consumed: 1.2,
+      prompt_id: "p1",
+    }),
+    makeOutput({
+      id: "au1",
+      workflow_id: "audio-extract",
+      workflow_name: "声音提取",
+      kind: "audio",
+      filename: "voice_track.wav",
+      extension: "wav",
+      size: 9_800_000,
+      created_at: 1700000050,
+      elapsed: 18,
+      cu_consumed: 0.05,
+    }),
+  ];
+
+  const groups = groupColabOneOutputs(sampleOutputs);
+
+  it("filters by kind including album, video, image, and audio", () => {
+    expect(groups.filter((g) => matchesColabOneOutputKindFilter(g, "all"))).toHaveLength(4);
+    expect(groups.filter((g) => matchesColabOneOutputKindFilter(g, "video"))).toHaveLength(2);
+    expect(groups.filter((g) => matchesColabOneOutputKindFilter(g, "image"))).toHaveLength(1);
+    expect(groups.filter((g) => matchesColabOneOutputKindFilter(g, "album"))).toHaveLength(1);
+    expect(groups.filter((g) => matchesColabOneOutputKindFilter(g, "audio"))).toHaveLength(1);
+  });
+
+  it("supports multi-token search across filename, sequence, GPU, and extra summary text", () => {
+    const v107 = groups.find((g) => g.id === "item:v107")!;
+    const v106 = groups.find((g) => g.id === "item:v106")!;
+
+    expect(matchesColabOneOutputSearchQuery(v107, "海棠 原声")).toBe(true);
+    expect(matchesColabOneOutputSearchQuery(v106, "海棠 原声")).toBe(false);
+    expect(matchesColabOneOutputSearchQuery(v107, "#107 a100")).toBe(true);
+    expect(
+      matchesColabOneOutputSearchQuery(v107, "初剪 38秒", "480P 初剪 · 5 镜 · 38秒"),
+    ).toBe(true);
+  });
+
+  it("toggles column sort direction and sorts by size, elapsed, CU, name, and unread-only", () => {
+    expect(toggleColabOneOutputColumnSort("createdAt:desc", "createdAt")).toBe(
+      "createdAt:asc",
+    );
+    expect(toggleColabOneOutputColumnSort("createdAt:desc", "size")).toBe(
+      "size:desc",
+    );
+    expect(toggleColabOneOutputColumnSort("size:desc", "size")).toBe("size:asc");
+    expect(toggleColabOneOutputColumnSort("createdAt:desc", "name")).toBe(
+      "name:asc",
+    );
+    expect(toggleColabOneOutputColumnSort("name:asc", "name")).toBe("name:desc");
+
+    const bySizeDesc = filterAndSortColabOneOutputGroups(groups, {
+      sortKey: "size:desc",
+    });
+    expect(bySizeDesc.map((g) => g.id)).toEqual([
+      "item:au1",
+      "item:v107",
+      "album:album-fashion",
+      "item:v106",
+    ]);
+
+    const byCuDesc = filterAndSortColabOneOutputGroups(groups, {
+      sortKey: "cu:desc",
+    });
+    expect(byCuDesc.map((g) => g.id)).toEqual([
+      "item:v107",
+      "album:album-fashion",
+      "item:v106",
+      "item:au1",
+    ]);
+
+    const byElapsedAsc = filterAndSortColabOneOutputGroups(groups, {
+      sortKey: "elapsed:asc",
+    });
+    expect(byElapsedAsc.map((g) => g.id)).toEqual([
+      "item:au1",
+      "album:album-fashion",
+      "item:v106",
+      "item:v107",
+    ]);
+
+    const unreadFiltered = filterAndSortColabOneOutputGroups(groups, {
+      unreadOnly: true,
+      isGroupUnread: (g) => g.id === "item:v107" || g.id === "item:au1",
+      searchQuery: "海棠",
+    });
+    expect(unreadFiltered.map((g) => g.id)).toEqual(["item:v107"]);
   });
 });

@@ -18344,3 +18344,248 @@ test("Short Drama Subtitle Studio supports presets, live safe zone, cue edits, c
   await panel.getByTestId("drama-subtitles-tab-card").click();
   await expect(panel.locator(".co-sub-card-preview")).toBeVisible();
 });
+
+test("outputs drawer defaults to cards, supports persistent list view with key fields, search, kind/unread filters, and column sorting", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await mock(page, false);
+  const seedOutputs = async () => {
+    await page.evaluate(() => {
+      const s = (window as any).__state;
+      s.setup.colab = true;
+      s.setup.drive = false;
+      s.setup.drive_authorized = true;
+      s.setup.drive_headless = true;
+      s.account.logged_in = true;
+      s.account.email = "creator@example.com";
+      s.drive_outputs_status = {
+        syncing: false,
+        can_direct_read: true,
+        count: 4,
+        error: "",
+      };
+      s.comfy_outputs = [
+        {
+          id: "list-out-v107",
+          workflow_id: "short-drama-h3",
+          workflow_name: "短剧片场",
+          kind: "video",
+          filename: "海棠藏锋 04 她嫁进顾家 06_480P_原声版.mp4",
+          extension: "mp4",
+          mime: "video/mp4",
+          size: 7_361_000,
+          created_at: 1_764_093_608,
+          elapsed: 1333,
+          cu_consumed: 4.85,
+          cu_rate: 12.48,
+          gpu_name: "NVIDIA A100-SXM4-40GB",
+          engine: "minimax_h3",
+          output_seq: 107,
+          storage: "drive",
+          drive_synced: true,
+          drive_exported: true,
+          drive_path: "My Drive/ColabOne_Drive/outputs/haitang_06.mp4",
+          drive_file_id: "file-v107",
+          drive_previewable: true,
+        },
+        {
+          id: "list-out-album-1",
+          task_id: "task-fashion-album",
+          workflow_id: "fashion-tryon-h3",
+          workflow_name: "AI 模特换装棚拍",
+          kind: "image",
+          filename: "look_01.png",
+          extension: "png",
+          mime: "image/png",
+          size: 2_100_000,
+          created_at: 1_764_091_000,
+          elapsed: 85,
+          cu_consumed: 1.25,
+          gpu_name: "NVIDIA L4",
+          prompt_id: "p-album",
+          storage: "local_api",
+        },
+        {
+          id: "list-out-album-2",
+          task_id: "task-fashion-album",
+          workflow_id: "fashion-tryon-h3",
+          workflow_name: "AI 模特换装棚拍",
+          kind: "image",
+          filename: "look_02.png",
+          extension: "png",
+          mime: "image/png",
+          size: 2_400_000,
+          created_at: 1_764_091_010,
+          elapsed: 85,
+          cu_consumed: 1.25,
+          gpu_name: "NVIDIA L4",
+          prompt_id: "p-album",
+          storage: "local_api",
+        },
+        {
+          id: "list-out-old-audio",
+          workflow_id: "audio-extract",
+          workflow_name: "声音提取",
+          kind: "audio",
+          filename: "dialogue_master.wav",
+          extension: "wav",
+          mime: "audio/wav",
+          size: 14_200_000,
+          created_at: 1_764_080_000,
+          elapsed: 22,
+          cu_consumed: 0.08,
+          gpu_name: "NVIDIA T4",
+          storage: "drive",
+          drive_synced: true,
+          drive_exported: true,
+          drive_file_id: "file-audio",
+          drive_previewable: true,
+        },
+      ];
+    });
+  };
+  await page.evaluate(() => {
+    window.localStorage.removeItem("colabone.comfy.outputs.view_mode");
+    window.localStorage.setItem(
+      "colabone.outputs.read.v1",
+      JSON.stringify({
+        initialized: true,
+        baselineTs: 1_764_000_000,
+        readIds: ["list-out-old-audio"],
+        unreadIds: ["list-out-v107"],
+      }),
+    );
+  });
+  await seedOutputs();
+
+  await navItem(page, "ComfyUI").click();
+  await page.locator(".co-comfy-outputs-trigger").click();
+  const drawer = page.locator(
+    ".co-comfy-outputs-drawer-root .ant-drawer-content",
+  );
+  await expect(drawer).toBeVisible();
+
+  // 1. Default view mode is Cards.
+  await expect(drawer.getByTestId("comfy-outputs-card-view")).toBeVisible();
+  await expect(drawer.getByTestId("comfy-outputs-list-view")).toHaveCount(0);
+
+  // 2. Switch to List view and verify persistence key + key common fields.
+  await drawer.getByTestId("comfy-outputs-view-list").click();
+  await expect(drawer.getByTestId("comfy-outputs-list-view")).toBeVisible();
+  await expect(drawer.getByTestId("comfy-outputs-card-view")).toHaveCount(0);
+  const savedListMode = await page.evaluate(() =>
+    window.localStorage.getItem("colabone.comfy.outputs.view_mode"),
+  );
+  expect(savedListMode).toBe("list");
+
+  const rows = drawer.getByTestId("comfy-output-list-row");
+  await expect(rows).toHaveCount(3);
+  const firstRow = rows.nth(0);
+  await expect(firstRow.getByTestId("comfy-output-smart-title")).toContainText(
+    "#107",
+  );
+  await expect(firstRow).toContainText("海棠藏锋 04 她嫁进顾家 06_480P_原声版.mp4");
+  await expect(firstRow).toContainText("视频");
+  await expect(firstRow.getByTestId("comfy-output-size")).toContainText("MB");
+  await expect(firstRow.getByTestId("comfy-output-elapsed")).toContainText("22");
+  await expect(firstRow.getByTestId("comfy-output-cu")).toContainText("4.85 CU");
+  await expect(firstRow.getByTestId("comfy-output-drive-tag")).toContainText(
+    "已存至云盘",
+  );
+  await expect(firstRow.getByTestId("comfy-output-created-at")).toHaveText(
+    /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}$/,
+  );
+
+  // 3. Column sort (Size descending puts 14.2 MB audio first; clicking again reverses).
+  await drawer.getByTestId("comfy-outputs-col-sort-size").click();
+  await expect(rows.nth(0)).toContainText("dialogue_master.wav");
+  await drawer.getByTestId("comfy-outputs-col-sort-size").click();
+  await expect(rows.nth(0)).toContainText("AI 模特换装棚拍");
+
+  // 4. Search & Unread filters work seamlessly in List view.
+  await drawer.getByTestId("comfy-outputs-search-input").fill("海棠 原声");
+  await expect(rows).toHaveCount(1);
+  await expect(drawer.getByTestId("comfy-outputs-count-tag")).toContainText(
+    "1 / 3 件",
+  );
+  await drawer.getByTestId("comfy-outputs-local-filter-reset").click();
+  await expect(rows).toHaveCount(3);
+  await expect(drawer.getByTestId("comfy-outputs-count-tag")).toContainText(
+    "3 件",
+  );
+
+  await drawer.getByTestId("comfy-outputs-unread-filter").click();
+  await expect(rows).toHaveCount(2);
+  await expect(drawer).not.toContainText("dialogue_master.wav");
+  await drawer.getByTestId("comfy-outputs-local-filter-reset").click();
+
+  // 5. Provenance drawer expands cleanly right inside a list row.
+  await firstRow.getByTestId("comfy-output-provenance-toggle").click();
+  await expect(
+    firstRow.getByTestId("comfy-output-provenance-drawer"),
+  ).toBeVisible();
+
+  // 6. Verify list view has zero horizontal overflow, zero CU pill bleed, unclipped drawer title, and readable mobile titles across desktop, compact desktop, and mobile viewports.
+  for (const width of [1280, 960, 390, 360]) {
+    await page.setViewportSize({ width, height: 840 });
+    const metrics = await drawer.evaluate((el) => {
+      const body = el.querySelector(".ant-drawer-body") as HTMLElement | null;
+      const overflow = body ? body.scrollWidth - body.clientWidth : 0;
+      const titleEl = el.querySelector(
+        '[data-testid="comfy-outputs-drawer-title"]',
+      ) as HTMLElement | null;
+      const titleWidth = titleEl ? titleEl.getBoundingClientRect().width : 999;
+      let cuBleed = 0;
+      for (const cuCell of Array.from(
+        el.querySelectorAll<HTMLElement>(".co-comfy-list-col-cu"),
+      )) {
+        const cr = cuCell.getBoundingClientRect();
+        if (cr.width === 0) continue;
+        const pill = cuCell.querySelector<HTMLElement>(".co-comfy-list-cu-pill");
+        if (!pill) continue;
+        const pr = pill.getBoundingClientRect();
+        if (pr.left < cr.left - 2 || pr.right > cr.right + 2) {
+          cuBleed += 1;
+        }
+      }
+      let squeezedTitle = 0;
+      for (const tBtn of Array.from(
+        el.querySelectorAll<HTMLElement>(".co-comfy-list-title-btn"),
+      )) {
+        const tr = tBtn.getBoundingClientRect();
+        if (tr.width > 0 && tr.width < 110 && tBtn.scrollWidth > tBtn.clientWidth + 2) {
+          squeezedTitle += 1;
+        }
+      }
+      return { overflow, titleWidth, cuBleed, squeezedTitle };
+    });
+    expect(metrics.overflow).toBeLessThanOrEqual(1);
+    expect(metrics.titleWidth).toBeGreaterThanOrEqual(60);
+    expect(metrics.cuBleed).toBe(0);
+    expect(metrics.squeezedTitle).toBe(0);
+  }
+  await page.setViewportSize({ width: 1280, height: 840 });
+
+  // 7. Remembered across drawer close + reopen AND full app reload!
+  await drawer.getByTestId("comfy-outputs-drawer-close-btn").click();
+  await expect(drawer).toBeHidden();
+  await page.locator(".co-comfy-outputs-trigger").click();
+  await expect(drawer.getByTestId("comfy-outputs-list-view")).toBeVisible();
+
+  await page.reload();
+  await seedOutputs();
+  await navItem(page, "ComfyUI").click();
+  await page.locator(".co-comfy-outputs-trigger").click();
+  await expect(drawer.getByTestId("comfy-outputs-list-view")).toBeVisible();
+
+  // 8. Switching back to Cards is also remembered on next open.
+  await drawer.getByTestId("comfy-outputs-view-cards").click();
+  await expect(drawer.getByTestId("comfy-outputs-card-view")).toBeVisible();
+  expect(
+    await page.evaluate(() =>
+      window.localStorage.getItem("colabone.comfy.outputs.view_mode"),
+    ),
+  ).toBe("cards");
+});
+
