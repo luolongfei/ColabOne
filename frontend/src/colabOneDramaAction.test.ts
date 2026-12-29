@@ -154,6 +154,37 @@ describe("Shot motion and prop continuity", () => {
     expect(colabOneDramaAction(shot).handheld).toBe(true);
     expect(colabOneDramaActionNotes(shot, [])).toContain("same hand");
   });
+  it.each([
+    "星野双手垂下，林安右手由下托住星野左手，掌心有一道血痕。",
+    "左手指尖将手枪收回右手袖口。",
+    "林安右手从钱包抽出一叠纸钞。",
+    "星野双手放下花束，林安说“右手拿好手枪”。",
+  ])("leaves ambiguous hand beats to the approved action in %s", (note) => {
+    const { plan, shot, direction } = episode();
+    shot.setup = { propContinuity: note };
+    shot.direction = colabOneDramaDirection(shot, plan, direction);
+    const prompt = submit(plan).visual_prompt;
+    expect(prompt).toContain(direction.action);
+    expect(prompt).toContain("natural occlusion");
+    expect(prompt).not.toMatch(
+      /scripted prop|visible in the same hand|Match .*hand/,
+    );
+  });
+  it("transfers only the declared object and keeps the container separate", () => {
+    const { plan, shot, direction } = episode();
+    shot.setup = {
+      propContinuity: "星野左手托住钱包，星野右手取出纸钞。林安左手接稳。",
+      blockingBeat: "道具交接",
+      initiator: "星野",
+      recipient: "林安",
+    };
+    shot.direction = colabOneDramaDirection(shot, plan, direction);
+    const prompt = submit(plan).visual_prompt;
+    expect(prompt).toContain("performer 2, wallet, left hand");
+    expect(prompt).toContain("performer 2, banknotes, right hand");
+    expect(prompt).toContain("Other items keep their owners");
+    expect(prompt).not.toContain("single prop");
+  });
   it("keeps other cast, offscreen commands and unrelated prop mentions out of the action", () => {
     const { shot, plan, direction } = episode();
     shot.desc = "她听见枪声，抬手看向窗外。";

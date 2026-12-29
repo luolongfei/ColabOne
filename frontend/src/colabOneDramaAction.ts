@@ -176,6 +176,8 @@ const propNames: [RegExp, string][] = [
   [/相机|相機|\bcamera\b/i, "camera"],
   [/玫瑰|\brose\b/i, "rose"],
   [/花束|捧花|\bbouquet\b/i, "bouquet"],
+  [/钱包|錢包|\bwallet\b/i, "wallet"],
+  [/纸钞|钞票|纸币|\bbanknotes?\b/i, "banknotes"],
   [/伞|傘|\bumbrella\b/i, "umbrella"],
   [/警徽|\bbadge\b/i, "badge"],
   [/戒指|指环|\bring\b/i, "ring"],
@@ -209,19 +211,29 @@ function propCue(
     !/\bperformer\s*\d/i.test(note)
   )
     return note.slice(0, 180);
-  const source = note || stagedAction([s.setup?.props, s.desc].join("。"));
+  const source = stagedAction(note || [s.setup?.props, s.desc].join("。"));
   const actorIDs = new Set(colabOneDramaCast(s));
   const parts = new Set<string>();
-  for (const part of source.split(/[。；;，,！!]/)) {
+  for (const part of source.split(/[。；;，,！!\n]/)) {
     const found = propNames.find(([match]) => match.test(part));
-    const hand = part.includes("右手")
+    // Contact between two hands is not a prop. Leave changes of grip,
+    // containers and their contents to the shot's timed direction.
+    if (
+      !found ||
+      /松开|放下|收回|收进|换手|递给|交给|并未|没有|不再|不要/.test(part)
+    )
+      continue;
+    const hands = new Set(part.match(/右手|左手|双手/g));
+    const rest = part.replace(found[0], "");
+    if (hands.size > 1 || propNames.some(([match]) => match.test(rest)))
+      continue;
+    const hand = hands.has("右手")
       ? "right hand"
-      : part.includes("左手")
+      : hands.has("左手")
         ? "left hand"
-        : part.includes("双手")
+        : hands.has("双手")
           ? "both hands"
           : "";
-    if (!found && !(note && hand)) continue;
     if (!hand && !note && !heldChinese.test(part)) continue;
     const owners = roles.filter((r) => r.name && part.includes(r.name));
     if (owners.length > 1 || (owners.length && !actorIDs.has(owners[0].id)))
@@ -230,12 +242,10 @@ function propCue(
       technical && owners.length && !s.excludeCast && s.kind !== "cutaway"
         ? "performer " + (roles.indexOf(owners[0]) + 1)
         : "";
-    const color =
-      found &&
-      part
-        .slice(0, part.search(found[0]))
-        .match(/([红黑白金蓝绿银])色?的?$/)?.[1];
-    const object = found?.[1] ?? "scripted prop";
+    const color = part
+      .slice(0, part.search(found[0]))
+      .match(/([红黑白金蓝绿银])色?的?$/)?.[1];
+    const object = found[1];
     const item = color ? colors[color] + " " + object : object;
     parts.add([actor, item, hand].filter(Boolean).join(", "));
     if (parts.size === 2) break;
@@ -305,7 +315,7 @@ export function colabOneDramaActionNotes(
       (cue ? "Match " + cue.replace(/\.$/, "") + ". " : "") +
         "Preserve prop size and color. Ignore incidental objects in costume photos." +
         (actors
-          ? " Keep each held prop visible in the same hand until scripted release or transfer."
+          ? " Keep each object in the same hand through natural occlusion until a scripted change of grip, release or transfer."
           : ""),
     );
   }

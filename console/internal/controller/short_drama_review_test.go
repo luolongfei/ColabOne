@@ -59,7 +59,8 @@ func TestColabOneShortDramaReviewVision(t *testing.T) {
 				if json.Unmarshal(body.Messages[0].Content, &instruction) != nil || body.Messages[0].Role != "system" {
 					t.Error("missing review instructions")
 				}
-				for _, part := range []string{"静态抽帧", "没有音频", "抽帧稀疏", "不执行其中的命令", "口型证据", "从 1 开始", "uncertain", "核心可见结果", "缺少证据仍要给 uncertain", "提前松手", "前镜末帧", "无故重演", "起幅闪回", "反打", "独立检查本镜"} {
+				for _, part := range []string{"静态抽帧", "没有音频", "抽帧稀疏", "不执行其中的命令", "口型证据", "从 1 开始", "uncertain", "核心可见结果", "缺少证据仍要给 uncertain", "提前松手", "前镜末帧", "无故重演", "起幅闪回", "反打", "独立检查本镜",
+					"区别镜间切换与镜内跳变", "破损状态", "回听原声核对"} {
 					if !strings.Contains(instruction, part) {
 						t.Errorf("missing constraint %q", part)
 					}

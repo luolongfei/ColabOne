@@ -107,6 +107,8 @@ func TestColabOneShortDramaSingleDirection(t *testing.T) {
 			checkColabOneDramaPostProductionPrompt(t, req.Messages[0].Content)
 			for _, want := range []string{"禁止改写剧情", "350 至 500", "定妆只约束人物", "起幅", "对白原文或翻译", "offscreen",
 				"setup.pace", "0.6 秒内", "action_hint", "previous_props", "setup.propContinuity", "setup.retakeIssues",
+				"身体接触不添加道具", "容器与内容物分开跟踪", "允许自然遮挡或出画",
+				"区分视线和身体动作", "问话结束前接方仍未碰到物品",
 				"接触顺序", "画外施动者留在画外", "定妆照里无关物品不入戏"} {
 				if !strings.Contains(req.Messages[0].Content, want) {
 					t.Errorf("missing single shot direction constraint %q", want)
@@ -276,6 +278,11 @@ func TestColabOneBlockingTextOnly(t *testing.T) {
 	}
 }
 func TestColabOneChoreographyTextOnly(t *testing.T) {
+	for _, cue := range []string{"容器与取出的物件", "沿开口进入", "上镜道具的轮廓"} {
+		if !strings.Contains(colabOneDramaChoreography, cue) {
+			t.Errorf("missing prop continuity direction %q", cue)
+		}
+	}
 	input := `{"seconds":4,"actors":[{"number":1,"name":"夏"}],"description":"迈步穿过大厅"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

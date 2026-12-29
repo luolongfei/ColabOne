@@ -41,6 +41,20 @@ describe("human checks before final delivery", () => {
     ]);
   });
 
+  it("tracks palm support and the two sides of a sleeve reveal", () => {
+    const shots = [
+      "他扶臂托掌",
+      "两人对视",
+      "她抽回左手，退开半步",
+      "银色道具从右袖口滑出",
+      "她把道具收回右袖",
+      "他没有扶臂托掌",
+      "雨水滑过袖口",
+    ].map((desc) => ({ ...movieShot(desc), scene: "车站" }));
+    expect(colabOneDramaHandReviews(shots, []).map((s) => s.index)).toEqual([
+      0, 1, 2, 3, 4,
+    ]);
+  });
   it("includes the intervening two-shot while the same pair remains in contact", () => {
     const shots = ["她在他怀里抬头", "他们同时看向远处", "她从他怀里退开"].map(
       (desc) => ({ ...movieShot(desc), scene: "车站" }),

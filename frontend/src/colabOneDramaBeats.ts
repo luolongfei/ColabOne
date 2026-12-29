@@ -28,7 +28,7 @@ export const colabOneDramaBeats = [
     b: "接取者",
     match: /(?:递给|递出|交给|递过).{0,24}(?:接住|接稳|接过|接下)/,
     cue: (a: string, b: string) =>
-      `${a || "The giver"} presents the single prop. ${b || "The recipient"} takes hold before the giver lets go. Keep the handoff visible. End with the recipient alone holding it.`,
+      `${a || "The giver"} presents only the item being transferred. ${b || "The recipient"} takes hold before the giver lets go. Show the handoff. Other items keep their owners.`,
   },
   {
     name: "撞击脱身",
