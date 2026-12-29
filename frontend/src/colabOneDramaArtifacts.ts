@@ -1356,14 +1356,21 @@ export function buildColabOneDramaShelfItems(
     }>;
   }
 
-  const untitledItems: ColabOneDramaShelfItem[] = [];
+  const seriesBlocks: Array<{
+    items: ColabOneDramaShelfItem[];
+    hasRecent: boolean;
+    hasProjects: boolean;
+    latestAt: number;
+    firstIndex: number;
+  }> = [];
+
   const projectSeriesMap = new Map<string, SeriesProjectBucket>();
 
   projects.forEach((project, idx) => {
     const meta = parseColabOneDramaProjectMeta(project);
     if (meta.isUntitled) {
       const linkedOutputs = resolveProjectDirectOutputs(project, outputs);
-      untitledItems.push({
+      const item: ColabOneDramaShelfItem = {
         id: `project:${project.id}`,
         kind: "episode",
         seriesName: meta.seriesName,
@@ -1377,7 +1384,17 @@ export function buildColabOneDramaShelfItems(
         recent: project.id === currentId,
         project,
         deliverableOutputs: linkedOutputs,
-        sortTime: Number.MAX_SAFE_INTEGER - idx,
+        sortTime: linkedOutputs[0]?.created_at || 0,
+      };
+      // Keep each untitled draft as its own standalone block so multiple untitled
+      // projects never collapse into one series while still honoring "recent first"
+      // ordering relative to named projects and multi-episode series.
+      seriesBlocks.push({
+        items: [item],
+        hasRecent: item.recent,
+        hasProjects: true,
+        latestAt: linkedOutputs[0]?.created_at || 0,
+        firstIndex: idx,
       });
       return;
     }
@@ -1399,14 +1416,6 @@ export function buildColabOneDramaShelfItems(
     ...projectSeriesMap.keys(),
     ...outputSeriesMap.keys(),
   ]);
-
-  const seriesBlocks: Array<{
-    items: ColabOneDramaShelfItem[];
-    hasRecent: boolean;
-    hasProjects: boolean;
-    latestAt: number;
-    firstIndex: number;
-  }> = [];
 
   for (const key of allSeriesKeys) {
     const projBucket = projectSeriesMap.get(key);
@@ -1689,7 +1698,7 @@ export function buildColabOneDramaShelfItems(
     return a.firstIndex - b.firstIndex;
   });
 
-  return [...untitledItems, ...seriesBlocks.flatMap((b) => b.items)];
+  return seriesBlocks.flatMap((b) => b.items);
 }
 
 function resolveProjectDirectOutputs(

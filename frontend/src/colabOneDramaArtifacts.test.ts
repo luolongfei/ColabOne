@@ -377,6 +377,35 @@ describe("buildColabOneDramaShelfItems", () => {
     expect(solo?.kind).toBe("episode");
     expect(parseColabOneDramaProjectMeta(projects[7]).isIntermediate).toBe(false);
   });
+
+  it("places a recently opened named project ahead of older untitled drafts without merging untitled projects", () => {
+    const projects: ColabOneDramaProject[] = [
+      makeProject("untitled-1", ""),
+      makeProject("untitled-2", "未命名短剧"),
+      makeProject("named-recent", "山间来信"),
+    ];
+
+    const shelf = buildColabOneDramaShelfItems(projects, [], "named-recent");
+    expect(shelf.map((i) => i.project?.id)).toEqual([
+      "named-recent",
+      "untitled-1",
+      "untitled-2",
+    ]);
+    expect(shelf[0].recent).toBe(true);
+    expect(shelf[1].recent).toBe(false);
+    expect(shelf[2].recent).toBe(false);
+
+    const activeUntitledShelf = buildColabOneDramaShelfItems(
+      projects,
+      [],
+      "untitled-2",
+    );
+    expect(activeUntitledShelf.map((i) => i.project?.id)).toEqual([
+      "untitled-2",
+      "untitled-1",
+      "named-recent",
+    ]);
+  });
 });
 
 describe("colabOneDramaReviewStatus", () => {
