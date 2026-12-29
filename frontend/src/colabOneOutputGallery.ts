@@ -1,3 +1,4 @@
+import type { ColabOneDramaGroupMeta } from "./colabOneDramaArtifacts";
 import type { ColabOneOutputShareGroupInput } from "./colabOneOutputShare";
 import { COLABONE_STORAGE_KEYS } from "./storage";
 import type { WorkflowOutput } from "./types";
@@ -53,6 +54,7 @@ export interface ColabOneOutputGroup {
   hasImage: boolean;
   hasVideo: boolean;
   hasAudio: boolean;
+  drama?: ColabOneDramaGroupMeta;
 }
 
 /**
@@ -850,6 +852,11 @@ function buildColabOneOutputGroupSearchHaystack(
     group.workflowName,
     group.workflowId,
     group.taskId,
+    group.drama?.seriesName || "",
+    group.drama?.episodeTitle || "",
+    group.drama?.cutLabel || "",
+    group.drama?.stageLabel || "",
+    ...(group.drama?.subGroups?.map((s) => `${s.title} ${s.stageLabel}`) || []),
     extraSearchText,
   ];
   for (const item of group.items) {

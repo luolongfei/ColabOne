@@ -484,3 +484,71 @@ func TestLocalTaskOutputAutoExportRespectsAccountSwitchAndDiscardsStaleQueue(t *
 		t.Fatalf("stale AccountKey entry uploaded under current Account B: uploads=%d", uploadCount.Load())
 	}
 }
+
+func TestLocalAPIOutputVideoLimitAndDramaMetadataRoundTrip(t *testing.T) {
+	if got := colabOneLocalOutputMaxFileSizeForExt("png"); got != colabOneLocalOutputsMaxFileSize {
+		t.Fatalf("expected 64 MiB limit for images, got %d", got)
+	}
+	if got := colabOneLocalOutputMaxFileSizeForExt("mp4"); got != colabOneLocalOutputsMaxVideoFileSize {
+		t.Fatalf("expected 2 GiB limit for mp4 videos, got %d", got)
+	}
+
+	dir := t.TempDir()
+	c := &ColabOneController{directory: dir}
+	if err := os.MkdirAll(c.localOutputsDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("d", 32)
+	videoBytes := []byte("ftypmp42-test-video-payload")
+	if err := os.WriteFile(filepath.Join(c.localOutputsDir(), id+".mp4"), videoBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	idx := colabOneLocalOutputsIndex{
+		Version: 1,
+		Items: map[string]*ColabOneLocalAPIOutputRecord{
+			id: {
+				ID:                id,
+				WorkflowID:        "short-drama-h3",
+				WorkflowName:      "短剧片场 · MiniMax H3",
+				Kind:              "video",
+				Filename:          "04-她嫁进顾家.mp4",
+				Extension:         "mp4",
+				Mime:              "video/mp4",
+				Size:              int64(len(videoBytes)),
+				CreatedAt:         1798400000,
+				ProviderName:      "本机成片",
+				DramaSeries:       "海棠藏锋",
+				DramaEpisode:      4,
+				DramaEpisodeTitle: "她嫁进顾家",
+				DramaArtifactRole: "episode",
+				DramaCutLabel:     "480P 初剪",
+				DramaStageLabel:   "单集初剪",
+			},
+		},
+	}
+	if err := AtomicJSON(c.localOutputsIndexPath(), idx); err != nil {
+		t.Fatal(err)
+	}
+
+	c.loadLocalAPIOutputs()
+	if !c.hasLocalAPIOutput(id) {
+		t.Fatal("expected local mp4 deliverable to load from index")
+	}
+	f, size, ok := c.openLocalAPIOutputFile(id)
+	if !ok || size != int64(len(videoBytes)) {
+		t.Fatalf("openLocalAPIOutputFile failed: ok=%v size=%d", ok, size)
+	}
+	_ = f.Close()
+
+	merged := c.mergeLocalAPIOutputsForSnapshot(nil)
+	if len(merged) != 1 {
+		t.Fatalf("expected 1 merged output, got %d", len(merged))
+	}
+	m := asMap(merged[0])
+	if asString(m["drama_series"]) != "海棠藏锋" || asString(m["drama_episode_title"]) != "她嫁进顾家" || asString(m["drama_artifact_role"]) != "episode" || asString(m["drama_cut_label"]) != "480P 初剪" {
+		t.Fatalf("drama metadata did not survive toOutputMap: %#v", m)
+	}
+	if ep, ok := asInt(m["drama_episode"]); !ok || ep != 4 {
+		t.Fatalf("expected drama_episode=4, got %#v", m["drama_episode"])
+	}
+}

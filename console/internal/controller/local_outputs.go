@@ -22,11 +22,20 @@ import (
 )
 
 const (
-	colabOneLocalOutputsDirName     = "local-outputs"
-	colabOneLocalOutputsIndexName   = "index.json"
-	colabOneLocalOutputsMaxItems    = 240
-	colabOneLocalOutputsMaxFileSize = 64 * 1024 * 1024
+	colabOneLocalOutputsDirName          = "local-outputs"
+	colabOneLocalOutputsIndexName        = "index.json"
+	colabOneLocalOutputsMaxItems         = 240
+	colabOneLocalOutputsMaxFileSize      = 64 * 1024 * 1024
+	colabOneLocalOutputsMaxVideoFileSize = 2 * 1024 * 1024 * 1024
 )
+
+func colabOneLocalOutputMaxFileSizeForExt(ext string) int64 {
+	clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
+	if km, ok := allowedDriveOutputKindMIME[clean]; ok && (km[0] == "video" || km[0] == "audio") {
+		return colabOneLocalOutputsMaxVideoFileSize
+	}
+	return colabOneLocalOutputsMaxFileSize
+}
 
 // ColabOneLocalAPIOutputRecord stores metadata for images generated locally via
 // official third-party APIs (e.g., Seedream or OpenAI) without booting Colab GPU.
@@ -58,9 +67,15 @@ type ColabOneLocalAPIOutputRecord struct {
 	DriveExported        bool    `json:"drive_exported,omitempty"`
 	DrivePath       string  `json:"drive_path,omitempty"`
 	DriveFolder     string  `json:"drive_folder,omitempty"`
-	DriveFileID     string  `json:"drive_file_id,omitempty"`
-	DriveWebViewURL string  `json:"drive_web_view_link,omitempty"`
-	DriveAccountKey string  `json:"drive_account_key,omitempty"`
+	DriveFileID          string  `json:"drive_file_id,omitempty"`
+	DriveWebViewURL      string  `json:"drive_web_view_link,omitempty"`
+	DriveAccountKey      string  `json:"drive_account_key,omitempty"`
+	DramaSeries          string  `json:"drama_series,omitempty"`
+	DramaEpisode         int     `json:"drama_episode,omitempty"`
+	DramaEpisodeTitle    string  `json:"drama_episode_title,omitempty"`
+	DramaArtifactRole    string  `json:"drama_artifact_role,omitempty"`
+	DramaCutLabel        string  `json:"drama_cut_label,omitempty"`
+	DramaStageLabel      string  `json:"drama_stage_label,omitempty"`
 }
 
 type colabOneLocalOutputsIndex struct {
@@ -174,6 +189,24 @@ func (r *ColabOneLocalAPIOutputRecord) toOutputMap() map[string]any {
 			m["drive_web_view_link"] = r.DriveWebViewURL
 		}
 	}
+	if r.DramaSeries != "" {
+		m["drama_series"] = r.DramaSeries
+	}
+	if r.DramaEpisode > 0 {
+		m["drama_episode"] = r.DramaEpisode
+	}
+	if r.DramaEpisodeTitle != "" {
+		m["drama_episode_title"] = r.DramaEpisodeTitle
+	}
+	if r.DramaArtifactRole != "" {
+		m["drama_artifact_role"] = r.DramaArtifactRole
+	}
+	if r.DramaCutLabel != "" {
+		m["drama_cut_label"] = r.DramaCutLabel
+	}
+	if r.DramaStageLabel != "" {
+		m["drama_stage_label"] = r.DramaStageLabel
+	}
 	return m
 }
 
@@ -241,7 +274,8 @@ func (c *ColabOneController) loadLocalAPIOutputs() {
 		}
 		filePath := filepath.Join(dir, cleanID+"."+ext)
 		info, stErr := os.Lstat(filePath)
-		if stErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > colabOneLocalOutputsMaxFileSize {
+		maxSize := colabOneLocalOutputMaxFileSizeForExt(ext)
+		if stErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxSize {
 			continue
 		}
 		rec.ID = cleanID
@@ -461,7 +495,8 @@ func (c *ColabOneController) openLocalAPIOutputFile(identity string) (*os.File, 
 		return nil, 0, false
 	}
 	opened, err := f.Stat()
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) || opened.Size() <= 0 || opened.Size() > colabOneLocalOutputsMaxFileSize {
+	maxSize := colabOneLocalOutputMaxFileSizeForExt(ext)
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) || opened.Size() <= 0 || opened.Size() > maxSize {
 		_ = f.Close()
 		return nil, 0, false
 	}

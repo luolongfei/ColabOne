@@ -562,6 +562,12 @@ export interface WorkflowOutput {
   hand_guard?: string;
   run_config?: ColabOneOutputRunConfig | null;
   protected_by_admin_share?: boolean;
+  drama_series?: string;
+  drama_episode?: number;
+  drama_episode_title?: string;
+  drama_artifact_role?: "episode" | "compilation" | "intermediate";
+  drama_cut_label?: string;
+  drama_stage_label?: string;
 }
 export interface ColabOneDriveOutputsStatus {
   syncing: boolean;

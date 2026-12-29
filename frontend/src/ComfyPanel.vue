@@ -250,6 +250,17 @@ import {
   type ColabOneOutputsViewMode,
 } from "./colabOneOutputGallery";
 import {
+  formatColabOneDramaReviewLabel,
+  organizeColabOneDramaOutputGroups,
+  type ColabOneDramaIntermediateBucket,
+} from "./colabOneDramaArtifacts";
+import {
+  colabOneDramaReviewStatusMap,
+  setColabOneDramaReviewStatus,
+  type ColabOneDramaReviewState,
+} from "./colabOneDramaReviewStatus";
+import type { ColabOneDramaReviewEntry } from "./ColabOneDramaReviewModal.vue";
+import {
   findColabOneGroupForCompletedBanner,
   pickColabOnePreferredOutputItemId,
   type ColabOneCompletedWorkflowRecord,
@@ -380,6 +391,12 @@ import type {
 } from "./types";
 
 const ColabOneShortDramaStudio = defineAsyncComponent(() => import("./ColabOneShortDramaStudio.vue"));
+const ColabOneDramaIntermediateModal = defineAsyncComponent(
+  () => import("./ColabOneDramaIntermediateModal.vue"),
+);
+const ColabOneDramaReviewModal = defineAsyncComponent(
+  () => import("./ColabOneDramaReviewModal.vue"),
+);
 
 const props = defineProps<{
   state: ColabOneSnapshot;
@@ -9955,8 +9972,155 @@ interface OutputPreviewError {
 }
 const outputs = computed(() => props.state.comfy_outputs || []);
 const groupedOutputs = computed<ColabOneOutputGroup[]>(() =>
-  groupColabOneOutputs(outputs.value),
+  organizeColabOneDramaOutputGroups(groupColabOneOutputs(outputs.value)),
 );
+
+const selectedDramaCutByGroup = ref<Record<string, string>>({});
+const dramaIntermediateModalOpen = ref(false);
+const dramaIntermediateGroupId = ref("");
+const dramaReviewModalOpen = ref(false);
+const dramaReviewSeriesName = ref("");
+const dramaReviewActiveEntryId = ref("");
+const dramaReviewInitialOutputId = ref("");
+
+function getActiveDramaCutItem(group: ColabOneOutputGroup): WorkflowOutput | null {
+  if (!group.items.length) return null;
+  if (group.drama && group.drama.kind !== "intermediate") {
+    const selectedId = selectedDramaCutByGroup.value[group.id];
+    if (selectedId) {
+      const found = group.items.find((it) => it.id === selectedId);
+      if (found) return found;
+    }
+  }
+  return group.items[0] ?? null;
+}
+
+function getSingleCardItemsForGroup(group: ColabOneOutputGroup): WorkflowOutput[] {
+  if (group.isAlbum) return [];
+  if (group.drama && group.drama.kind !== "intermediate") {
+    const active = getActiveDramaCutItem(group);
+    return active ? [active] : [];
+  }
+  return group.items;
+}
+
+function selectDramaCutForGroup(group: ColabOneOutputGroup, itemId: string) {
+  selectedDramaCutByGroup.value = {
+    ...selectedDramaCutByGroup.value,
+    [group.id]: itemId,
+  };
+  const target = group.items.find((it) => it.id === itemId);
+  if (target && canLoadOutputAsset(target) && !getOutputPreviewSrc(target)) {
+    void loadOutputPreview(target);
+  }
+}
+
+function getDramaGroupReviewState(
+  group: ColabOneOutputGroup,
+): ColabOneDramaReviewState {
+  const key = group.drama?.reviewKey;
+  if (!key) return "pending";
+  return colabOneDramaReviewStatusMap.value[key] ?? "pending";
+}
+
+function setDramaGroupReviewState(
+  group: ColabOneOutputGroup,
+  state: ColabOneDramaReviewState,
+) {
+  const key = group.drama?.reviewKey;
+  if (!key) return;
+  setColabOneDramaReviewStatus(key, state);
+}
+
+const activeDramaIntermediateGroup = computed<ColabOneOutputGroup | null>(() => {
+  if (!dramaIntermediateModalOpen.value || !dramaIntermediateGroupId.value) {
+    return null;
+  }
+  return (
+    groupedOutputs.value.find(
+      (g) =>
+        g.id === dramaIntermediateGroupId.value &&
+        g.drama?.kind === "intermediate",
+    ) || null
+  );
+});
+
+const dramaReviewModalEntries = computed<ColabOneDramaReviewEntry[]>(() => {
+  if (!dramaReviewModalOpen.value) return [];
+  const series = dramaReviewSeriesName.value;
+  return groupedOutputs.value
+    .filter(
+      (g) =>
+        g.drama &&
+        g.drama.kind !== "intermediate" &&
+        (!series || g.drama.seriesName === series) &&
+        g.items.some((it) => it.kind === "video"),
+    )
+    .map((g) => {
+      const drama = g.drama!;
+      const shortLabel =
+        drama.kind === "compilation"
+          ? drama.stageLabel || "全剧合集"
+          : drama.episodeNumber !== null
+            ? `第 ${drama.episodeNumber} 集`
+            : drama.seriesName;
+      return {
+        id: g.id,
+        title: drama.displayTitle,
+        shortLabel,
+        seriesName: drama.seriesName,
+        reviewKey: drama.reviewKey,
+        outputs: g.items.filter((it) => it.kind === "video"),
+        versionCuts: drama.versionCuts,
+      };
+    });
+});
+
+function openDramaIntermediateModal(group: ColabOneOutputGroup) {
+  markOutputGroupRead(group);
+  clearInlineAutoplay();
+  pauseOutputsDrawerMedia();
+  dramaIntermediateGroupId.value = group.id;
+  dramaIntermediateModalOpen.value = true;
+}
+
+function closeDramaIntermediateModal() {
+  dramaIntermediateModalOpen.value = false;
+  dramaIntermediateGroupId.value = "";
+}
+
+function openDramaReviewForGroup(
+  group: ColabOneOutputGroup,
+  outputId?: string,
+) {
+  if (!group.drama || group.drama.kind === "intermediate") {
+    openOutputGallery(group, outputId, "stage");
+    return;
+  }
+  markOutputGroupRead(group);
+  clearInlineAutoplay();
+  pauseOutputsDrawerMedia();
+  dramaReviewSeriesName.value = group.drama.seriesName;
+  dramaReviewActiveEntryId.value = group.id;
+  dramaReviewInitialOutputId.value =
+    outputId || getActiveDramaCutItem(group)?.id || "";
+  dramaReviewModalOpen.value = true;
+}
+
+function closeDramaReviewModal() {
+  dramaReviewModalOpen.value = false;
+  dramaReviewActiveEntryId.value = "";
+  dramaReviewInitialOutputId.value = "";
+}
+
+function handlePlayIntermediateOutput(
+  item: WorkflowOutput,
+  _bucket: ColabOneDramaIntermediateBucket,
+) {
+  const group = activeDramaIntermediateGroup.value;
+  if (!group) return;
+  openOutputGallery(group, item.id, "stage");
+}
 
 const outputWorkflowBuckets = computed<ColabOneOutputWorkflowBucketRef[]>(() =>
   studioEntries.value.map((entry) => ({
@@ -11038,6 +11202,9 @@ const displayedGroupedOutputs = computed<ColabOneOutputGroup[]>(() =>
 );
 
 function getOutputListRowTitleInfo(group: ColabOneOutputGroup) {
+  if (group.drama) {
+    return getOutputGroupTitleInfo(group);
+  }
   if (group.isAlbum || !group.items[0]) {
     return getOutputGroupTitleInfo(group);
   }
@@ -11089,6 +11256,16 @@ function getOutputListRowElapsed(group: ColabOneOutputGroup): number {
   return group.isAlbum ? group.totalElapsed : group.items[0]?.elapsed || 0;
 }
 
+function getOutputListRowSize(group: ColabOneOutputGroup): number {
+  if (group.drama && group.drama.kind !== "intermediate") {
+    const active = getActiveDramaCutItem(group);
+    if (active && Number.isFinite(active.size) && active.size > 0) {
+      return active.size;
+    }
+  }
+  return group.totalSize;
+}
+
 function getOutputListRowCUBadge(group: ColabOneOutputGroup): string {
   if (group.isAlbum) return formatGroupCUBadge(group);
   return group.items[0] ? formatOutputCUBadge(group.items[0]) : "";
@@ -11118,6 +11295,14 @@ function formatOutputCreatedAtParts(epochSeconds: number | null | undefined): {
 function openOutputListRowPreview(group: ColabOneOutputGroup) {
   if (outputMultiSelectMode.value) {
     toggleOutputGroupSelection(group.id);
+    return;
+  }
+  if (group.drama?.kind === "intermediate") {
+    openDramaIntermediateModal(group);
+    return;
+  }
+  if (group.drama) {
+    openDramaReviewForGroup(group);
     return;
   }
   const first = group.items[0];
@@ -11409,6 +11594,32 @@ function isGroupProtectedByAdminShare(group: ColabOneOutputGroup): boolean {
 }
 
 function getOutputGroupTitleInfo(group: ColabOneOutputGroup) {
+  if (group.drama) {
+    const activeItem = getActiveDramaCutItem(group) || group.items[0];
+    const activeCut =
+      group.drama.versionCuts?.find((c) => c.itemId === activeItem?.id)
+        ?.cutLabel || group.drama.cutLabel;
+    const compactTitle =
+      group.drama.kind === "intermediate"
+        ? group.drama.displayTitle
+        : group.drama.kind === "compilation"
+          ? `《${group.drama.seriesName}》${group.drama.stageLabel || "全剧合集"}${activeCut ? ` · ${activeCut}` : ""}`
+          : group.drama.episodeNumber !== null
+            ? `第 ${group.drama.episodeNumber} 集${group.drama.episodeTitle ? ` 《${group.drama.episodeTitle}》` : ""}${activeCut ? ` · ${activeCut}` : ""}`
+            : `《${group.drama.seriesName}》${activeCut ? ` · ${activeCut}` : ""}`;
+    const fullTooltip = [
+      `《${group.drama.seriesName}》`,
+      compactTitle,
+      activeItem?.filename || "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return {
+      compactTitle,
+      fullTooltip,
+      seqLabel: "",
+    };
+  }
   const primary = group.items[0];
   return buildColabOneOutputTitleInfo(
     primary,
@@ -19412,8 +19623,13 @@ defineExpose({
                 'is-selectable': outputMultiSelectMode,
                 'is-selected': selectedOutputGroupIdSet.has(group.id),
                 'is-unread': isOutputGroupUnread(group),
+                'is-drama-intermediate': group.drama?.kind === 'intermediate',
               }"
-              data-testid="comfy-output-album-card"
+              :data-testid="
+                group.drama?.kind === 'intermediate'
+                  ? 'comfy-drama-intermediate-card'
+                  : 'comfy-output-album-card'
+              "
             >
               <div
                 class="co-comfy-output-frame co-comfy-album-frame"
@@ -19429,22 +19645,30 @@ defineExpose({
                     ? group.workflowName
                       ? tb(group.workflowName)
                       : group.title || t('comfy.defaultWorkflowName')
-                    : t('outputGallery.openAlbum')
+                    : group.drama?.kind === 'intermediate'
+                      ? '展开中间产物二级列表'
+                      : t('outputGallery.openAlbum')
                 "
                 @click="
                   outputMultiSelectMode
                     ? toggleOutputGroupSelection(group.id)
-                    : openOutputGallery(group)
+                    : group.drama?.kind === 'intermediate'
+                      ? openDramaIntermediateModal(group)
+                      : openOutputGallery(group)
                 "
                 @keydown.enter.prevent="
                   outputMultiSelectMode
                     ? toggleOutputGroupSelection(group.id)
-                    : openOutputGallery(group)
+                    : group.drama?.kind === 'intermediate'
+                      ? openDramaIntermediateModal(group)
+                      : openOutputGallery(group)
                 "
                 @keydown.space.prevent="
                   outputMultiSelectMode
                     ? toggleOutputGroupSelection(group.id)
-                    : openOutputGallery(group)
+                    : group.drama?.kind === 'intermediate'
+                      ? openDramaIntermediateModal(group)
+                      : openOutputGallery(group)
                 "
               >
                 <div
@@ -19458,7 +19682,39 @@ defineExpose({
                   />
                 </div>
 
+                <!-- Structured 2-level preview for Drama Intermediate Collection Card -->
                 <div
+                  v-if="group.drama?.kind === 'intermediate'"
+                  class="co-drama-inter-card-cover"
+                >
+                  <div class="co-drama-inter-card-cover-head">
+                    <span class="co-drama-inter-card-cover-label">
+                      <PhStack :size="15" weight="duotone" />
+                      <span>中间产物 · {{ group.drama.subGroups?.length || 0 }} 组</span>
+                    </span>
+                    <span class="co-drama-inter-card-cover-total">
+                      {{ group.items.length }} 项
+                    </span>
+                  </div>
+                  <ul class="co-drama-inter-card-preview-list">
+                    <li
+                      v-for="sub in (group.drama.subGroups || []).slice(0, 4)"
+                      :key="sub.id"
+                    >
+                      <span class="co-drama-inter-preview-name">{{ sub.title }}</span>
+                      <span class="co-drama-inter-preview-cnt">{{ sub.items.length }} 条</span>
+                    </li>
+                    <li
+                      v-if="(group.drama.subGroups?.length || 0) > 4"
+                      class="is-more"
+                    >
+                      + 其余 {{ (group.drama.subGroups?.length || 0) - 4 }} 个分组
+                    </li>
+                  </ul>
+                </div>
+
+                <div
+                  v-else
                   class="co-comfy-album-collage"
                   :class="`is-count-${Math.min(4, Math.max(1, group.coverItems.length))}`"
                 >
@@ -19534,7 +19790,10 @@ defineExpose({
                   </div>
                 </div>
 
-                <div class="co-comfy-album-count-pill">
+                <div
+                  v-if="group.drama?.kind !== 'intermediate'"
+                  class="co-comfy-album-count-pill"
+                >
                   <PhImages :size="13" weight="duotone" aria-hidden="true" />
                   <span>
                     {{
@@ -19553,8 +19812,17 @@ defineExpose({
                   v-if="!outputMultiSelectMode"
                   class="co-comfy-album-hover-pill"
                 >
-                  <PhMagnifyingGlassPlus :size="13" aria-hidden="true" />
-                  <span>{{ t("outputGallery.openAlbum") }}</span>
+                  <PhStack
+                    v-if="group.drama?.kind === 'intermediate'"
+                    :size="13"
+                    aria-hidden="true"
+                  />
+                  <PhMagnifyingGlassPlus v-else :size="13" aria-hidden="true" />
+                  <span>{{
+                    group.drama?.kind === "intermediate"
+                      ? "查看二级列表"
+                      : t("outputGallery.openAlbum")
+                  }}</span>
                 </div>
               </div>
 
@@ -19857,19 +20125,45 @@ defineExpose({
 
                 <div class="co-comfy-output-actions">
                   <div class="co-comfy-action-primary">
-                    <ColabOneTooltip :title="t('outputGallery.openAlbum')">
+                    <ColabOneTooltip
+                      :title="
+                        group.drama?.kind === 'intermediate'
+                          ? '展开中间产物二级列表'
+                          : t('outputGallery.openAlbum')
+                      "
+                    >
                       <AButton
                         size="small"
                         type="primary"
                         ghost
                         class="co-comfy-primary-action-btn"
-                        data-testid="comfy-album-open-btn"
-                        :aria-label="t('outputGallery.openAlbum')"
-                        @click="openOutputGallery(group)"
+                        :data-testid="
+                          group.drama?.kind === 'intermediate'
+                            ? 'comfy-drama-intermediate-open-btn'
+                            : 'comfy-album-open-btn'
+                        "
+                        :aria-label="
+                          group.drama?.kind === 'intermediate'
+                            ? '展开中间产物二级列表'
+                            : t('outputGallery.openAlbum')
+                        "
+                        @click="
+                          group.drama?.kind === 'intermediate'
+                            ? openDramaIntermediateModal(group)
+                            : openOutputGallery(group)
+                        "
                       >
-                        <template #icon><PhImages :size="14" /></template>
+                        <template #icon>
+                          <PhStack
+                            v-if="group.drama?.kind === 'intermediate'"
+                            :size="14"
+                          />
+                          <PhImages v-else :size="14" />
+                        </template>
                         <span class="co-comfy-action-label">{{
-                          t("outputGallery.openAlbumShort")
+                          group.drama?.kind === "intermediate"
+                            ? "展开列表"
+                            : t("outputGallery.openAlbumShort")
                         }}</span>
                       </AButton>
                     </ColabOneTooltip>
@@ -20094,9 +20388,9 @@ defineExpose({
               </div>
             </article>
 
-            <!-- Single-Item Output Card -->
+            <!-- Single-Item Output Card (and Drama Episode / Compilation Deliverable Card) -->
             <article
-              v-for="item in group.isAlbum ? [] : group.items"
+              v-for="item in getSingleCardItemsForGroup(group)"
               :key="item.id"
               :ref="(el) => registerOutputCardEl(group.id, el)"
               :data-output-group-id="group.id"
@@ -20105,7 +20399,14 @@ defineExpose({
                 'is-selectable': outputMultiSelectMode,
                 'is-selected': selectedOutputGroupIdSet.has(group.id),
                 'is-unread': isOutputItemUnread(item),
+                'is-drama-deliverable':
+                  Boolean(group.drama && group.drama.kind !== 'intermediate'),
               }"
+              :data-testid="
+                group.drama && group.drama.kind !== 'intermediate'
+                  ? 'comfy-drama-deliverable-card'
+                  : undefined
+              "
             >
               <div
                 class="co-comfy-output-frame"
@@ -20410,7 +20711,56 @@ defineExpose({
               </div>
 
               <div class="co-comfy-output-body">
-                <div class="co-comfy-output-title-row">
+                <!-- Drama Deliverable Badge Row (Series + Cut/Compilation) -->
+                <div
+                  v-if="group.drama && group.drama.kind !== 'intermediate'"
+                  class="co-drama-card-badges"
+                >
+                  <ATag
+                    v-if="group.drama.seriesName"
+                    color="blue"
+                    class="co-drama-card-badge"
+                  >
+                    《{{ group.drama.seriesName }}》
+                  </ATag>
+                  <ATag
+                    v-if="group.drama.kind === 'compilation'"
+                    color="purple"
+                    class="co-drama-card-badge"
+                  >
+                    全剧合集
+                  </ATag>
+                  <ATag
+                    v-if="
+                      (group.drama.versionCuts?.find((c) => c.itemId === item.id)
+                        ?.cutLabel ||
+                        group.drama.cutLabel)
+                    "
+                    :color="
+                      (
+                        group.drama.versionCuts?.find((c) => c.itemId === item.id)
+                          ?.cutLabel || group.drama.cutLabel
+                      ).includes('正式')
+                        ? 'success'
+                        : 'default'
+                    "
+                    class="co-drama-card-badge"
+                  >
+                    {{
+                      group.drama.versionCuts?.find((c) => c.itemId === item.id)
+                        ?.cutLabel || group.drama.cutLabel
+                    }}
+                  </ATag>
+                </div>
+
+                <div
+                  class="co-comfy-output-title-row"
+                  :class="{
+                    'is-drama-title': Boolean(
+                      group.drama && group.drama.kind !== 'intermediate',
+                    ),
+                  }"
+                >
                   <ColabOneTooltip
                     :title="
                       isOutputItemUnread(item)
@@ -20434,14 +20784,87 @@ defineExpose({
                       <span class="co-comfy-read-dot" aria-hidden="true" />
                     </button>
                   </ColabOneTooltip>
-                  <ColabOneTooltip :title="getOutputItemTitleInfo(item).fullTooltip">
+                  <ColabOneTooltip
+                    :title="
+                      group.drama
+                        ? getOutputGroupTitleInfo(group).fullTooltip
+                        : getOutputItemTitleInfo(item).fullTooltip
+                    "
+                  >
                     <strong data-testid="comfy-output-smart-title">{{
-                      getOutputItemTitleInfo(item).compactTitle
+                      group.drama && group.drama.kind !== "intermediate"
+                        ? group.drama.kind === "compilation"
+                          ? group.drama.stageLabel || "全剧合集"
+                          : group.drama.episodeNumber !== null
+                            ? `第 ${group.drama.episodeNumber} 集${group.drama.episodeTitle ? ` 《${group.drama.episodeTitle}》` : ""}`
+                            : `《${group.drama.seriesName}》`
+                        : group.drama
+                          ? getOutputGroupTitleInfo(group).compactTitle
+                          : getOutputItemTitleInfo(item).compactTitle
                     }}</strong>
                   </ColabOneTooltip>
-                  <ATag :color="outputKindColor(item.kind)">
+                  <ATag
+                    v-if="!group.drama || group.drama.kind === 'intermediate'"
+                    :color="outputKindColor(item.kind)"
+                  >
                     {{ outputKindLabel(item.kind) }}
                   </ATag>
+                </div>
+
+                <!-- Drama Deliverable Review Bar & Cut Switcher -->
+                <div
+                  v-if="group.drama && group.drama.kind !== 'intermediate'"
+                  class="co-drama-card-bar"
+                  data-testid="comfy-drama-review-bar"
+                  @click.stop
+                >
+                  <div
+                    class="co-drama-review-pills"
+                    role="group"
+                    aria-label="审片状态"
+                  >
+                    <button
+                      v-for="st in ['pending', 'approved', 'needs_revision'] as const"
+                      :key="st"
+                      type="button"
+                      class="co-drama-review-pill"
+                      :class="[
+                        'is-' + st,
+                        { 'is-active': getDramaGroupReviewState(group) === st },
+                      ]"
+                      :aria-pressed="getDramaGroupReviewState(group) === st"
+                      :data-testid="'comfy-drama-review-' + st"
+                      @click="setDramaGroupReviewState(group, st)"
+                    >
+                      <PhCheckCircle v-if="st === 'approved'" :size="12" />
+                      <PhWarningCircle
+                        v-else-if="st === 'needs_revision'"
+                        :size="12"
+                      />
+                      <PhClock v-else :size="12" />
+                      <span>{{ formatColabOneDramaReviewLabel(st) }}</span>
+                    </button>
+                  </div>
+                  <div
+                    v-if="
+                      group.drama.versionCuts &&
+                      group.drama.versionCuts.length > 1
+                    "
+                    class="co-drama-cut-pills"
+                    role="group"
+                    aria-label="切换版本"
+                  >
+                    <button
+                      v-for="cut in group.drama.versionCuts"
+                      :key="cut.itemId"
+                      type="button"
+                      class="co-drama-cut-pill"
+                      :class="{ 'is-active': item.id === cut.itemId }"
+                      @click="selectDramaCutForGroup(group, cut.itemId)"
+                    >
+                      {{ cut.cutLabel }}
+                    </button>
+                  </div>
                 </div>
 
                 <ColabOneTooltip :title="item.filename">
@@ -20702,6 +21125,29 @@ defineExpose({
                 <div class="co-comfy-output-actions">
                   <div class="co-comfy-action-primary">
                     <ColabOneTooltip
+                      v-if="
+                        group.drama &&
+                        group.drama.kind !== 'intermediate' &&
+                        item.kind === 'video'
+                      "
+                      title="打开逐集审片播放器"
+                    >
+                      <AButton
+                        size="small"
+                        type="primary"
+                        ghost
+                        class="co-comfy-primary-action-btn"
+                        data-testid="comfy-drama-review-play-btn"
+                        :disabled="!canLoadOutputAsset(item)"
+                        @click="openDramaReviewForGroup(group, item.id)"
+                      >
+                        <template #icon>
+                          <PhPlay :size="14" weight="fill" />
+                        </template>
+                        <span class="co-comfy-action-label">播放审片</span>
+                      </AButton>
+                    </ColabOneTooltip>
+                    <ColabOneTooltip
                       v-if="!isShareMode || shareCanDownloadOutput"
                       :title="
                         !canLoadOutputAsset(item)
@@ -20732,7 +21178,14 @@ defineExpose({
                       </AButton>
                     </ColabOneTooltip>
                     <ColabOneTooltip
-                      v-if="!isShareMode"
+                      v-if="
+                        !isShareMode &&
+                        !(
+                          group.drama &&
+                          group.drama.kind !== 'intermediate' &&
+                          item.kind === 'video'
+                        )
+                      "
                       :title="t('outputGallery.shareBtn')"
                     >
                       <AButton
@@ -20751,6 +21204,25 @@ defineExpose({
                   </div>
 
                   <div class="co-comfy-action-utils">
+                    <ColabOneTooltip
+                      v-if="
+                        !isShareMode &&
+                        group.drama &&
+                        group.drama.kind !== 'intermediate' &&
+                        item.kind === 'video'
+                      "
+                      :title="t('outputGallery.shareBtn')"
+                    >
+                      <AButton
+                        size="small"
+                        class="co-comfy-icon-action-btn"
+                        data-testid="comfy-output-share-btn"
+                        :aria-label="t('outputGallery.shareBtn')"
+                        @click="openOutputShareForGroups([group.id])"
+                      >
+                        <template #icon><PhShareNetwork :size="14" /></template>
+                      </AButton>
+                    </ColabOneTooltip>
                     <template v-if="isShareMode">
                       <ColabOneTooltip
                         v-if="isOutputExportedToDrive(item)"
@@ -21439,6 +21911,29 @@ defineExpose({
                           {{ getOutputListRowTitleInfo(group).compactTitle }}
                         </button>
                       </ColabOneTooltip>
+                      <button
+                        v-if="group.drama && group.drama.kind !== 'intermediate'"
+                        type="button"
+                        class="co-drama-list-review-badge"
+                        :class="'is-' + getDramaGroupReviewState(group)"
+                        title="点击切换审片状态"
+                        @click.stop="
+                          setDramaGroupReviewState(
+                            group,
+                            getDramaGroupReviewState(group) === 'pending'
+                              ? 'approved'
+                              : getDramaGroupReviewState(group) === 'approved'
+                                ? 'needs_revision'
+                                : 'pending',
+                          )
+                        "
+                      >
+                        {{
+                          formatColabOneDramaReviewLabel(
+                            getDramaGroupReviewState(group),
+                          )
+                        }}
+                      </button>
                     </div>
 
                     <div class="co-comfy-list-subline">
@@ -21569,8 +22064,11 @@ defineExpose({
                   class="co-comfy-list-col-size co-comfy-mono"
                   role="cell"
                   data-testid="comfy-output-size"
+                  :title="formatOutputSize(getOutputListRowSize(group))"
                 >
-                  {{ formatOutputSize(group.totalSize) }}
+                  <span class="co-comfy-list-cell-truncate">
+                    {{ formatOutputSize(getOutputListRowSize(group)) }}
+                  </span>
                 </div>
 
                 <!-- Col 4: Elapsed -->
@@ -21578,15 +22076,22 @@ defineExpose({
                   class="co-comfy-list-col-elapsed co-comfy-mono"
                   role="cell"
                   data-testid="comfy-output-elapsed"
+                  :title="
+                    Number.isFinite(getOutputListRowElapsed(group)) &&
+                    getOutputListRowElapsed(group) > 0
+                      ? formatOutputElapsed(getOutputListRowElapsed(group))
+                      : ''
+                  "
                 >
-                  <template
+                  <span
                     v-if="
                       Number.isFinite(getOutputListRowElapsed(group)) &&
                       getOutputListRowElapsed(group) > 0
                     "
+                    class="co-comfy-list-cell-truncate"
                   >
                     {{ formatOutputElapsed(getOutputListRowElapsed(group)) }}
-                  </template>
+                  </span>
                   <span v-else class="co-comfy-list-muted-dash">-</span>
                 </div>
 
@@ -22214,7 +22719,7 @@ defineExpose({
                     {{ outputKindLabel(group.items[0].kind) }}
                   </ATag>
                   <span class="co-comfy-list-mobile-chip co-comfy-mono">
-                    {{ formatOutputSize(group.totalSize) }}
+                    {{ formatOutputSize(getOutputListRowSize(group)) }}
                   </span>
                   <span
                     v-if="
@@ -22495,6 +23000,31 @@ defineExpose({
       @export-config="handleGalleryExportConfig"
       @refine-hands="handleGalleryRefineHands"
       @open-ai-provider-config="(pid) => openAIProviderModal(pid)"
+    />
+
+    <!-- Short Drama Intermediate Collection Nested Accordion Modal ("List of Lists") -->
+    <ColabOneDramaIntermediateModal
+      :open="dramaIntermediateModalOpen && Boolean(activeDramaIntermediateGroup)"
+      :series-name="activeDramaIntermediateGroup?.drama?.seriesName || ''"
+      :sub-groups="activeDramaIntermediateGroup?.drama?.subGroups || []"
+      :allow-download="!isShareMode || shareCanDownloadOutput"
+      :allow-delete-output="!isShareMode || (shareCanDeleteOutput && !sharePaused)"
+      :deleting-output-ids="deletingOutputs"
+      :downloading-output-ids="exportingOutputs"
+      @close="closeDramaIntermediateModal"
+      @play-output="handlePlayIntermediateOutput"
+      @download-output="exportOutput"
+      @delete-output="deleteOutput"
+    />
+
+    <!-- Short Drama Episode-by-Episode Direct Review Player Modal -->
+    <ColabOneDramaReviewModal
+      :open="dramaReviewModalOpen && dramaReviewModalEntries.length > 0"
+      :entries="dramaReviewModalEntries"
+      :active-entry-id="dramaReviewActiveEntryId"
+      :initial-output-id="dramaReviewInitialOutputId"
+      @close="closeDramaReviewModal"
+      @select-entry="(id) => (dramaReviewActiveEntryId = id)"
     />
 
     <!-- Full Workflow Configuration Details Modal -->
@@ -25471,14 +26001,14 @@ button.co-comfy-wf-cta:focus-visible {
 .co-comfy-output-list-main {
   display: grid;
   grid-template-columns:
-    minmax(230px, 1fr)
+    minmax(190px, 1fr)
     74px
-    70px
-    84px
+    78px
+    98px
     92px
     112px
-    84px
-    156px;
+    92px
+    168px;
   align-items: center;
   column-gap: 8px;
   padding-inline: 12px;
@@ -25489,25 +26019,25 @@ button.co-comfy-wf-cta:focus-visible {
 .co-comfy-output-list-main.has-select {
   grid-template-columns:
     22px
-    minmax(208px, 1fr)
+    minmax(170px, 1fr)
     74px
-    70px
-    84px
+    78px
+    98px
     92px
     112px
-    84px
-    156px;
+    92px
+    168px;
 }
 
 .co-comfy-output-list-head.is-share-mode,
 .co-comfy-output-list-main.is-share-mode {
   grid-template-columns:
-    minmax(240px, 1fr)
+    minmax(220px, 1fr)
     76px
-    72px
-    86px
+    78px
+    98px
     118px
-    86px
+    92px
     124px;
 }
 
@@ -25747,10 +26277,20 @@ button.co-comfy-wf-cta:focus-visible {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  min-width: 0;
+  overflow: hidden;
   font-size: 12px;
   color: var(--co-text);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.co-comfy-list-cell-truncate {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .co-comfy-list-col-elapsed {
@@ -25819,6 +26359,8 @@ button.co-comfy-wf-cta:focus-visible {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .co-comfy-list-time-stack {
@@ -28083,5 +28625,217 @@ button.co-comfy-wf-cta:focus-visible {
   font-size: 12px;
   line-height: 1.55;
   color: var(--co-secondary-text);
+}
+
+.co-drama-inter-card-cover {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  background:
+    radial-gradient(
+      circle at 18% 12%,
+      color-mix(in srgb, var(--co-accent, #3b82f6) 14%, transparent),
+      transparent 60%
+    ),
+    var(--co-surface);
+  color: var(--co-text);
+  overflow: hidden;
+}
+
+.co-drama-inter-card-cover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--co-accent-strong, var(--co-accent, #3b82f6));
+}
+
+.co-drama-inter-card-cover-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-drama-inter-card-cover-total {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: var(--co-selected, rgba(59, 130, 246, 0.14));
+  border: 1px solid color-mix(in srgb, var(--co-accent, #3b82f6) 28%, transparent);
+  color: var(--co-accent-strong, var(--co-accent, #3b82f6));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.co-drama-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.co-drama-card-badge {
+  margin-inline-end: 0 !important;
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.co-comfy-output-title-row.is-drama-title {
+  align-items: flex-start;
+}
+
+.co-comfy-output-title-row.is-drama-title strong {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.4;
+}
+
+.co-comfy-output-item.is-drama-deliverable .co-comfy-output-actions {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.co-drama-inter-card-preview-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.co-drama-inter-card-preview-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--co-elevated, #1e293b) 78%, transparent);
+  border: 1px solid var(--co-border-secondary);
+  font-size: 11.5px;
+}
+
+.co-drama-inter-card-preview-list li.is-more {
+  justify-content: center;
+  background: transparent;
+  border-style: dashed;
+  color: var(--co-secondary-text);
+}
+
+.co-drama-inter-preview-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.co-drama-inter-preview-cnt {
+  flex: 0 0 auto;
+  color: var(--co-secondary-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.co-drama-card-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.co-drama-review-pills,
+.co-drama-cut-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.co-drama-review-pill,
+.co-drama-cut-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--co-border-secondary);
+  background: transparent;
+  color: var(--co-secondary-text);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.co-drama-review-pill:hover,
+.co-drama-cut-pill:hover {
+  border-color: var(--co-accent, #3b82f6);
+  color: var(--co-text);
+}
+
+.co-drama-review-pill.is-pending.is-active {
+  background: var(--co-track, rgba(148, 163, 184, 0.16));
+  border-color: var(--co-border, rgba(148, 163, 184, 0.45));
+  color: var(--co-text);
+  font-weight: 600;
+}
+
+.co-drama-review-pill.is-approved.is-active {
+  background: var(--co-success-bg, rgba(34, 197, 94, 0.14));
+  border-color: var(--co-success-border, rgba(34, 197, 94, 0.5));
+  color: var(--co-success-text, #15803d);
+  font-weight: 600;
+}
+
+.co-drama-review-pill.is-needs_revision.is-active {
+  background: var(--co-warning-bg, rgba(245, 158, 11, 0.14));
+  border-color: var(--co-warning-border, rgba(245, 158, 11, 0.5));
+  color: var(--co-warning-text, #b45309);
+  font-weight: 600;
+}
+
+.co-drama-cut-pill.is-active {
+  background: var(--co-selected, rgba(59, 130, 246, 0.14));
+  border-color: color-mix(in srgb, var(--co-accent, #2563eb) 48%, transparent);
+  color: var(--co-accent-strong, var(--co-accent, #2563eb));
+  font-weight: 600;
+}
+
+.co-drama-list-review-badge {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  border: 1px solid var(--co-border-secondary);
+  background: transparent;
+  color: var(--co-secondary-text);
+  font-size: 11px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.co-drama-list-review-badge.is-approved {
+  background: var(--co-success-bg, rgba(34, 197, 94, 0.14));
+  border-color: var(--co-success-border, rgba(34, 197, 94, 0.5));
+  color: var(--co-success-text, #15803d);
+}
+
+.co-drama-list-review-badge.is-needs_revision {
+  background: var(--co-warning-bg, rgba(245, 158, 11, 0.14));
+  border-color: var(--co-warning-border, rgba(245, 158, 11, 0.5));
+  color: var(--co-warning-text, #b45309);
 }
 </style>

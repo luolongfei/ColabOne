@@ -89,6 +89,15 @@ import {
 } from "./colabOneDramaScore";
 import ColabOneDramaDeliveryPanel from "./ColabOneDramaDelivery.vue";
 import ColabOneDramaProjects from "./ColabOneDramaProjects.vue";
+import ColabOneDramaIntermediateModal from "./ColabOneDramaIntermediateModal.vue";
+import ColabOneDramaReviewModal, {
+  type ColabOneDramaReviewEntry,
+} from "./ColabOneDramaReviewModal.vue";
+import {
+  buildColabOneDramaShelfItems,
+  type ColabOneDramaIntermediateBucket,
+  type ColabOneDramaShelfItem,
+} from "./colabOneDramaArtifacts";
 import ColabOneDramaFrames from "./ColabOneDramaFrames.vue";
 import ColabOneDramaBoards from "./ColabOneDramaBoards.vue";
 import {
@@ -682,6 +691,102 @@ function projectHome() {
   home.value = true;
   open("");
   void save();
+}
+
+const shelfIntermediateSeries = ref("");
+const shelfReviewOpen = ref(false);
+const shelfReviewEntries = ref<ColabOneDramaReviewEntry[]>([]);
+const shelfReviewActiveId = ref("");
+const shelfReviewInitialOutputId = ref("");
+
+const activeShelfIntermediateItem = computed<ColabOneDramaShelfItem | null>(() => {
+  const series = shelfIntermediateSeries.value;
+  if (!series) return null;
+  const items = buildColabOneDramaShelfItems(
+    desk.value.projects,
+    outputs.value,
+    desk.value.current,
+  );
+  return (
+    items.find(
+      (it) => it.kind === "intermediate" && it.seriesName === series,
+    ) || null
+  );
+});
+
+function openShelfIntermediates(item: ColabOneDramaShelfItem) {
+  shelfIntermediateSeries.value = item.seriesName;
+}
+
+function closeShelfIntermediates() {
+  shelfIntermediateSeries.value = "";
+}
+
+function openShelfDeliverableReview(
+  target: ColabOneDramaShelfItem,
+  outputId?: string,
+) {
+  const allItems = buildColabOneDramaShelfItems(
+    desk.value.projects,
+    outputs.value,
+    desk.value.current,
+  );
+  const sameSeries = allItems.filter(
+    (it) =>
+      it.kind !== "intermediate" &&
+      it.seriesName === target.seriesName &&
+      it.deliverableOutputs.length > 0,
+  );
+  const pool = sameSeries.length > 0 ? sameSeries : [target];
+  shelfReviewEntries.value = pool.map((it) => ({
+    id: it.id,
+    title: it.cutLabel ? `${it.displayTitle} · ${it.cutLabel}` : it.displayTitle,
+    shortLabel:
+      it.kind === "compilation"
+        ? "全剧合集"
+        : it.episodeNumber !== null
+          ? `第 ${it.episodeNumber} 集`
+          : it.displayTitle,
+    seriesName: it.seriesName,
+    reviewKey: it.reviewKey,
+    projectId: it.project?.id,
+    outputs: it.deliverableOutputs,
+    versionCuts: it.versionCuts,
+  }));
+  shelfReviewActiveId.value = target.id;
+  shelfReviewInitialOutputId.value =
+    outputId || target.deliverableOutputs[0]?.id || "";
+  shelfReviewOpen.value = true;
+}
+
+function playShelfIntermediateClip(
+  clip: import("./types").WorkflowOutput,
+  bucket: ColabOneDramaIntermediateBucket,
+) {
+  const series = shelfIntermediateSeries.value;
+  shelfReviewEntries.value = bucket.items.map((item, idx) => ({
+    id: `inter:${item.id}`,
+    title: `${bucket.title} · ${item.filename}`,
+    shortLabel: `#${idx + 1}`,
+    seriesName: series,
+    reviewKey: "",
+    outputs: [item],
+  }));
+  shelfReviewActiveId.value = `inter:${clip.id}`;
+  shelfReviewInitialOutputId.value = clip.id;
+  shelfReviewOpen.value = true;
+}
+
+function closeShelfReview() {
+  shelfReviewOpen.value = false;
+  shelfReviewActiveId.value = "";
+  shelfReviewInitialOutputId.value = "";
+}
+
+function openProjectFromModal(projectId: string) {
+  closeShelfIntermediates();
+  closeShelfReview();
+  switchProject(projectId);
 }
 function switchProject(id?: string) {
   editingStory.value = false;
@@ -4230,10 +4335,13 @@ const currentShotReviewTime = computed(() => {
                   :projects="desk.projects"
                   :current="desk.current"
                   :photos="photos"
+                  :outputs="outputs"
                   @create="switchProject()"
                   @import="projectInput?.click()"
                   @select="switchProject"
                   @remove="askDeleteProject"
+                  @play-deliverable="openShelfDeliverableReview"
+                  @open-intermediates="openShelfIntermediates"
                 />
               <section v-else-if="!['trial', 'audition', 'around'].includes(panel) && p.step === 0">
                 <div class="co-row co-between co-hero">
@@ -8060,5 +8168,27 @@ const currentShotReviewTime = computed(() => {
         </footer>
       </div>
     </div>
+    <ColabOneDramaIntermediateModal
+      :open="Boolean(activeShelfIntermediateItem)"
+      :series-name="activeShelfIntermediateItem?.seriesName || ''"
+      :sub-groups="activeShelfIntermediateItem?.intermediateBuckets || []"
+      :snapshot-projects="activeShelfIntermediateItem?.snapshotProjects || []"
+      :allow-download="false"
+      :allow-delete-output="false"
+      :allow-delete-project="true"
+      @close="closeShelfIntermediates"
+      @play-output="playShelfIntermediateClip"
+      @open-project="openProjectFromModal"
+      @delete-project="askDeleteProject"
+    />
+    <ColabOneDramaReviewModal
+      :open="shelfReviewOpen && shelfReviewEntries.length > 0"
+      :entries="shelfReviewEntries"
+      :active-entry-id="shelfReviewActiveId"
+      :initial-output-id="shelfReviewInitialOutputId"
+      @close="closeShelfReview"
+      @select-entry="(id) => (shelfReviewActiveId = id)"
+      @edit-project="openProjectFromModal"
+    />
   </ADrawer>
 </template>

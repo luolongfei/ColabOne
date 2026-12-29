@@ -18589,3 +18589,201 @@ test("outputs drawer defaults to cards, supports persistent list view with key f
   ).toBe("cards");
 });
 
+test("Outputs drawer and Short Drama Studio separate episode deliverables from nested intermediate collections", async ({
+  page,
+}) => {
+  const dramaTemplate = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  ).templates.find((t: any) => t.id === "short-drama-h3");
+  await page.setViewportSize({ width: 1280, height: 840 });
+  await mock(page, false);
+  await page.evaluate((t) => {
+    window.localStorage.removeItem("colabone.comfy.outputs.view_mode");
+    window.localStorage.removeItem("colabone.short_drama.review_status");
+    const s = (window as any).__state;
+    s.workflows = [t];
+    s.setup.colab = true;
+    s.setup.drive = false;
+    s.setup.drive_authorized = true;
+    s.setup.drive_headless = true;
+    s.account.logged_in = true;
+    s.account.email = "creator@example.com";
+    s.drive_outputs_status = {
+      syncing: false,
+      can_direct_read: true,
+      count: 6,
+      error: "",
+    };
+    s.comfy_outputs = [
+      {
+        id: "ht-ep2-deliverable",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "02-顾少爷买下整条花巷.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 39_000_000,
+        created_at: 1_798_400_900,
+        elapsed: 0,
+        storage: "local_api",
+        drama_series: "海棠藏锋",
+        drama_episode: 2,
+        drama_episode_title: "顾少爷买下整条花巷",
+        drama_artifact_role: "episode",
+        drama_cut_label: "480P 初剪",
+      },
+      {
+        id: "ht-ep1-deliverable",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "01-暴雨里的红玫瑰.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 38_000_000,
+        created_at: 1_798_400_500,
+        elapsed: 0,
+        storage: "local_api",
+        drama_series: "海棠藏锋",
+        drama_episode: 1,
+        drama_episode_title: "暴雨里的红玫瑰",
+        drama_artifact_role: "episode",
+        drama_cut_label: "480P 初剪",
+      },
+      {
+        id: "ht-comp-5",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "海棠藏锋-前5集-480P初剪.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 316_000_000,
+        created_at: 1_798_401_000,
+        elapsed: 0,
+        storage: "local_api",
+        drama_series: "海棠藏锋",
+        drama_artifact_role: "compilation",
+        drama_stage_label: "全剧合集 · 前 5 集",
+        drama_cut_label: "480P 初剪",
+      },
+      {
+        id: "ht-inter-ep1-pickup",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "海棠藏锋  第一章  补拍 8-9_480P_原声版.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 2_270_000,
+        created_at: 1_798_400_300,
+        elapsed: 120,
+        storage: "drive",
+        drive_synced: true,
+        drive_file_id: "file-p1",
+        drive_previewable: true,
+      },
+      {
+        id: "ht-inter-ep2-b01",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "海棠藏锋  02 顾少爷买下整条花巷  01_480P_原声版.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 3_740_000,
+        created_at: 1_798_400_700,
+        elapsed: 180,
+        storage: "drive",
+        drive_synced: true,
+        drive_file_id: "file-b1",
+        drive_previewable: true,
+      },
+      {
+        id: "ht-inter-ep2-b02",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "海棠藏锋  02 顾少爷买下整条花巷  02_480P_原声版.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 2_930_000,
+        created_at: 1_798_400_750,
+        elapsed: 160,
+        storage: "drive",
+        drive_synced: true,
+        drive_file_id: "file-b2",
+        drive_previewable: true,
+      },
+    ];
+  }, dramaTemplate);
+
+  await navItem(page, "ComfyUI").click();
+  await page.locator(".co-comfy-outputs-trigger").click();
+  const drawer = page.locator(
+    ".co-comfy-outputs-drawer-root .ant-drawer-content",
+  );
+  await expect(drawer).toBeVisible();
+
+  // Outer cards: Ep 1, Ep 2 (ascending order!), Compilation, and 1 Intermediate collection card
+  const deliverableCards = drawer.getByTestId("comfy-drama-deliverable-card");
+  await expect(deliverableCards).toHaveCount(3);
+  await expect(
+    deliverableCards.nth(0).getByTestId("comfy-output-smart-title"),
+  ).toContainText("第 1 集 《暴雨里的红玫瑰》");
+  await expect(
+    deliverableCards.nth(1).getByTestId("comfy-output-smart-title"),
+  ).toContainText("第 2 集 《顾少爷买下整条花巷》");
+  await expect(
+    deliverableCards.nth(2).getByTestId("comfy-output-smart-title"),
+  ).toContainText("全剧合集 · 前 5 集");
+
+  // Mark Ep 1 as approved and verify state persists and syncs to Short Drama Studio
+  await deliverableCards.nth(0).getByTestId("comfy-drama-review-approved").click();
+  await expect(
+    deliverableCards.nth(0).getByTestId("comfy-drama-review-approved"),
+  ).toHaveAttribute("aria-pressed", "true");
+
+  // Open the single Intermediate collection card and verify nested 2-level list ("list of lists")
+  const interCard = drawer.getByTestId("comfy-drama-intermediate-card");
+  await expect(interCard).toHaveCount(1);
+  await interCard.getByTestId("comfy-drama-intermediate-open-btn").click();
+  const interModal = page.getByTestId("drama-intermediate-modal");
+  await expect(interModal).toBeVisible();
+  const nestedGroups = interModal.getByTestId("drama-intermediate-group");
+  await expect(nestedGroups).toHaveCount(2);
+  await expect(nestedGroups.nth(0)).toContainText("第 1 集 《暴雨里的红玫瑰》");
+  await expect(nestedGroups.nth(1)).toContainText("第 2 集 《顾少爷买下整条花巷》");
+  await interModal.getByTestId("drama-intermediate-toggle-all").click();
+  await expect(interModal.getByTestId("drama-intermediate-item-row")).toHaveCount(3);
+  await page.keyboard.press("Escape");
+  await expect(interModal).toBeHidden();
+  await drawer.getByTestId("comfy-outputs-drawer-close-btn").click();
+  await expect(drawer).toBeHidden();
+
+  // Open Short Drama Studio and verify shelf shows Ep 1, Ep 2, Compilation, 1 Intermediate card + synced Approved badge
+  await page.locator('[data-workflow-entry-key="short-drama-h3"]').click();
+  const studio = page.getByTestId("short-drama-studio");
+  await expect(studio).toBeVisible();
+  const shelfDeliverables = studio.getByTestId("drama-shelf-deliverable-card");
+  await expect(shelfDeliverables).toHaveCount(2);
+  await expect(shelfDeliverables.nth(0)).toContainText("第 1 集 《暴雨里的红玫瑰》");
+  await expect(shelfDeliverables.nth(1)).toContainText("第 2 集 《顾少爷买下整条花巷》");
+  await expect(
+    studio.getByTestId("drama-shelf-compilation-card"),
+  ).toContainText("全剧合集 · 前 5 集");
+  await expect(
+    studio.getByTestId("drama-shelf-intermediate-card"),
+  ).toContainText("中间产物");
+  // Synced review status from Outputs Drawer is immediately reflected on Ep 1 card in Drama Studio
+  await expect(
+    studio
+      .locator(".co-project-item")
+      .nth(0)
+      .getByTestId("drama-shelf-review-approved"),
+  ).toHaveAttribute("aria-pressed", "true");
+});
