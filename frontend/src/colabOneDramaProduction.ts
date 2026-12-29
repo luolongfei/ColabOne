@@ -1,5 +1,9 @@
 import { colabOneDramaMotionIssue } from "./colabOneDramaMotion";
 import {
+  colabOneDramaBoardTasks,
+  type ColabOneDramaBoardTask,
+} from "./colabOneDramaBoards";
+import {
   colabOneDramaIsDialogue,
   colabOneDramaSpeaker,
 } from "./colabOneDramaSpeech";
@@ -125,6 +129,7 @@ function recordShot(
   index: number,
   start: number,
   localized: boolean,
+  board?: ColabOneDramaBoardTask,
 ) {
   const role = (id: string) => plan.roles.find((r) => r.id === id);
   const name = (id: string) => role(id)?.name || "角色缺失";
@@ -148,7 +153,7 @@ function recordShot(
       "　" +
       line.text,
   );
-  const refs = isCard ? [] : colabOneDramaRefs(shot, plan.roles);
+  const refs = isCard ? [] : colabOneDramaRefs(shot, plan.roles, plan);
   const photos = refs.map(({ name, photo }) => {
     const actor = plan.roles.find((r) => r.name === name)!;
     const label =
@@ -161,13 +166,15 @@ function recordShot(
         : "自动";
     return name + " · " + label + "（" + mode + "）";
   });
+  const sendBoard = board?.usage === "scene_image" && board.status === "approved";
   const anchors = [
     shot.firstFrame && "首帧",
+    shot.continueFrom && "接拍上镜尾帧",
     shot.lastFrame && "尾帧",
-    shot.image && "构图",
+    (shot.image || sendBoard) && "构图",
     shot.motion?.enabled && "运动参考",
   ].filter(Boolean);
-  const images = isCard ? 0 : colabOneDramaFrameCount(shot) + refs.length;
+  const images = isCard ? 0 : colabOneDramaFrameCount(shot) + Number(sendBoard) + refs.length;
   const camera = colabOneDramaCameraFor(shot)?.name || shot.camera;
   const direction = colabOneDramaDirection(shot, plan);
   const action = isCard
@@ -178,6 +185,10 @@ function recordShot(
   const description =
     shot.desc.trim() || (isCard ? "" : colabOneDramaFramePrompt(shot));
   const issues: string[] = [];
+  if (board && board.status !== "approved") {
+    const status = { missing: "缺少构图参考", pending: "构图待审", stale: "构图资料已更改" };
+    issues.push(board.issue || status[board.status]);
+  }
   const motionIssue = colabOneDramaMotionIssue(shot, plan);
   if (motionIssue) issues.push(motionIssue);
   if (!description) issues.push(isCard ? "缺少字幕" : "缺少画面描述");
@@ -192,7 +203,7 @@ function recordShot(
         " 秒，" +
         (speech > 15 ? "建议拆镜" : "建议延长镜头"),
     );
-  if (!isCard && colabOneDramaMinimumRefs(shot, plan.roles) > 9)
+  if (!isCard && colabOneDramaMinimumRefs(shot, plan.roles, plan) > 9)
     issues.push("所需参考图超过 9 张，请精简选图或拆镜");
   const absent = cast.filter(
     (id) => role(id) && !refs.some((ref) => ref.name === name(id)),
@@ -241,6 +252,9 @@ type ColabOneDramaProductionScene = {
 // Filtering must not renumber shots, change timecodes or merge nonadjacent scenes.
 export function colabOneDramaProduction(plan: ColabOneDramaPlan) {
   const scenes: ColabOneDramaProductionScene[] = [];
+  const boards = new Map(colabOneDramaBoardTasks(plan)
+    .filter((task) => task.kind === "composition")
+    .map((task) => [task.shotId, task]));
   const localized = plan.shots.some((sh) => !!colabOneDramaDirection(sh, plan));
   let seconds = 0;
   let lines = 0;
@@ -254,7 +268,7 @@ export function colabOneDramaProduction(plan: ColabOneDramaPlan) {
       scene = { number: scenes.length + 1, name, seconds: 0, rows: [] };
       scenes.push(scene);
     }
-    const row = recordShot(plan, shot, index, seconds, localized);
+    const row = recordShot(plan, shot, index, seconds, localized, boards.get(shot.id));
     scene.rows.push(row);
     scene.seconds += shot.seconds;
     seconds += shot.seconds;

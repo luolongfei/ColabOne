@@ -303,6 +303,7 @@ def test_server_app_boots_offline_with_protocol_7_and_auth_contract(tmp_path, mo
             "comfyui_short_drama_views",
             "comfyui_short_drama_line_cue",
             "comfyui_short_drama_narration",
+            "comfyui_short_drama_readings",
             "comfyui_short_drama_1080p",
             "comfyui_short_drama_score",
             "comfyui_short_drama_motion",

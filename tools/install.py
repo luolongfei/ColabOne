@@ -40,6 +40,8 @@ COLABONE_HOST_PYTEST_TARGETS = (
     "tests/test_release_preflight.py",
 )
 COLABONE_MAX_PYTEST_RERUN_FAILURES = 5
+# The full offline suite includes Blender geometry and media encoding.
+COLABONE_PYTEST_TIMEOUT_SECONDS = 1200
 
 
 def _clean_env(*, keep_release_secrets: bool = False):
@@ -384,7 +386,7 @@ def _run_pytest(
     if durations > 0:
         base.append(f"--durations={durations}")
     if reruns <= 0:
-        run(base)
+        run(base, timeout=COLABONE_PYTEST_TIMEOUT_SECONDS)
         return
     lastfailed_file = ROOT / ".pytest_cache" / "v" / "cache" / "lastfailed"
     try:
@@ -392,7 +394,7 @@ def _run_pytest(
     except OSError:
         pass
     try:
-        run(base)
+        run(base, timeout=COLABONE_PYTEST_TIMEOUT_SECONDS)
         return
     except subprocess.CalledProcessError:
         failed_nodes = _read_pytest_lastfailed(ROOT)
@@ -418,7 +420,7 @@ def _run_pytest(
             if durations > 0:
                 rerun_cmd.append(f"--durations={durations}")
             try:
-                run(rerun_cmd)
+                run(rerun_cmd, timeout=COLABONE_PYTEST_TIMEOUT_SECONDS)
                 return
             except subprocess.CalledProcessError:
                 if attempt >= reruns:

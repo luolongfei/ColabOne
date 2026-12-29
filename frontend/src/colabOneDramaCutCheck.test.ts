@@ -17,7 +17,11 @@ afterEach(() => {
 
 // Synthetic 24 fps takes. Each letter denotes one composition at a cut,
 // within the first four frames, after settling, or at the end of a take.
-function fixture(sequence: string[], stalled = false) {
+function fixture(
+  sequence: string[],
+  stalled = false,
+  framing?: (frame: number) => number,
+) {
   class Video extends EventTarget {
     readyState = 2;
     videoWidth = 768;
@@ -54,12 +58,17 @@ function fixture(sequence: string[], stalled = false) {
         }
         const frame = Math.floor(video.currentTime * 24);
         const t = frame % 48;
+        if (framing) {
+          label = framing(frame) > 0.5 ? "B" : "A";
+          return;
+        }
         label =
           sequence[Math.floor(frame / 48)][
             t === 0 ? 0 : t <= 4 ? 1 : t < 43 ? 2 : t < 47 ? 3 : 4
           ];
       },
       getImageData() {
+        const blend = framing?.(Math.floor(video.currentTime * 24));
         const data = new Uint8ClampedArray(canvas.width * canvas.height * 4);
         for (let k = 0; k < data.length; k += 4) {
           const left = (k / 4) % canvas.width < canvas.width / 2;
@@ -75,7 +84,13 @@ function fixture(sequence: string[], stalled = false) {
                 : label === "C"
                   ? 126
                   : 0;
-          data.fill(shade, k, k + 3);
+          const value =
+            blend === undefined
+              ? shade
+              : left
+                ? 70 + blend * 95
+                : 180 - blend * 85;
+          data.fill(value, k, k + 3);
         }
         return { data };
       },
@@ -173,6 +188,94 @@ describe("local cut review", () => {
     expect(issues[0]).toMatchObject({ index: 1, kind: "reset" });
     expect(issues[0].reference).toBe(issues[0].opening);
     expect(issues[0].reason).toContain("定妆");
+  });
+  it("compares an internal backdrop switch against only this shot's local portraits", async () => {
+    fixture(["AAAAA"], false, (frame) => Number(frame < 22));
+    const decode = vi.fn(async () => {});
+    vi.stubGlobal(
+      "Image",
+      class {
+        decode = decode;
+        removeAttribute() {}
+      },
+    );
+    const roles = vi.fn(() => [
+      "data:image/png;base64,AAAA",
+      "https://other.test/elsewhere.png",
+    ]);
+    const issues = await colabOneDramaCutCheck(
+      "/local",
+      [shot("first")],
+      controller().signal,
+      undefined,
+      roles,
+    );
+    expect(decode).toHaveBeenCalledTimes(1);
+    expect(roles.mock.calls).toEqual([[0]]);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toMatchObject({
+      kind: "internal",
+      seconds: 22 / 24,
+      reference: issues[0].opening,
+    });
+    expect(issues[0].reason).toContain("定妆照");
+    fixture(["AAAAA"], false, (frame) => Number(frame === 15));
+    const flash = await colabOneDramaCutCheck(
+      "/local",
+      [shot("first")],
+      controller().signal,
+      undefined,
+      roles,
+    );
+    expect(roles).toHaveBeenCalledTimes(1);
+    expect(flash[0].reference).toBeUndefined();
+  });
+  it("locates persistent unplanned cuts inside a take at 24 fps", async () => {
+    fixture(["AAAAA", "AAAAA"], false, (frame) =>
+      frame >= 65 && frame < 82 ? 1 : 0,
+    );
+    const issues = await colabOneDramaCutCheck(
+      "/local",
+      pair,
+      controller().signal,
+    );
+    expect(issues.map((row) => [row.kind, row.index, row.seconds])).toEqual([
+      ["internal", 1, 65 / 24],
+      ["internal", 1, 82 / 24],
+    ]);
+    expect(issues[0].reason).toContain("第 18 帧");
+    expect(issues[0].before).not.toBe(issues[0].opening);
+    expect(issues[0].opening).toBe(issues[0].after);
+  });
+  it("includes a single shot and excludes a title card", async () => {
+    fixture(["AAAAA"], false, (frame) => Number(frame >= 22));
+    const check = (s: typeof pair) =>
+      colabOneDramaCutCheck("/local", s, controller().signal);
+    expect(await check([shot("one")])).toMatchObject([
+      { index: 0, seconds: 22 / 24, kind: "internal" },
+    ]);
+    expect(await check([shot("card", "card")])).toEqual([]);
+  });
+  it("ignores a moving camera and small expressions", async () => {
+    for (const change of [
+      (frame: number) => Math.min(1, Math.max(0, (frame - 16) / 6)),
+      (frame: number) => (frame > 22 ? 0.12 : 0),
+    ]) {
+      fixture(["AAAAA"], false, change);
+      expect(
+        await colabOneDramaCutCheck(
+          "/local",
+          [shot("one")],
+          controller().signal,
+        ),
+      ).toEqual([]);
+    }
+  });
+  it("surfaces an isolated frame inside the shot as a flash, not a new angle", async () => {
+    fixture(["AAAAA"], false, (frame) => Number(frame === 15));
+    expect(
+      await colabOneDramaCutCheck("/local", [shot("one")], controller().signal),
+    ).toMatchObject([{ kind: "flash", seconds: 15 / 24 }]);
   });
   it("fails closed on a mismatched timeline or cross-origin preview", async () => {
     const video = fixture(["AAAAA"]);

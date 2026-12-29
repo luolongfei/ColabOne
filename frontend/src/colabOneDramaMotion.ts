@@ -17,6 +17,7 @@ export type ColabOneDramaMotion = {
   generated?: boolean;
   source: string;
   anchors?: string;
+  composition?: string;
 };
 
 // Approval binds a guide to the actual opening/closing plates. Replacing a
@@ -171,7 +172,9 @@ export function colabOneDramaMotionIssue(
   p: ColabOneDramaPlan,
 ) {
   const anchors =
-    s.motion?.anchors === colabOneDramaMotionAnchors(s)
+    s.motion?.composition && s.motion.composition !== (s.image || p.boards?.shots[s.id]?.image)
+      ? "预演依据的构图已更换，请核对位置、道具和遮挡后重新确认白模。"
+      : s.motion?.anchors === colabOneDramaMotionAnchors(s)
       ? ""
       : "首尾帧或接拍设置已更换，请核对手势和持物位置后重新确认白模。";
   if (s.stage?.use || (s.motion?.generated && s.motion.enabled)) {

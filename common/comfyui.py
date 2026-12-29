@@ -1470,6 +1470,37 @@ class ColabOneAnimeEpisodeSpec(BaseModel):
         return self
 
 
+# Only the H3 speech prompt may use these sound-alikes. If no familiar
+# unambiguous character exists, retain the original and direct the reading.
+COLABONE_DRAMA_READINGS = {
+    "行": {"xing2": "形", "hang2": "航"},
+    "重": {"zhong4": "众", "chong2": "崇"},
+    "长": {"chang2": "常", "zhang3": "掌"},
+    "还": {"hai2": "孩", "huan2": "环"},
+    "得": {"de2": "德", "dei3": "得"},
+    "着": {"zhao2": "着", "zhuo2": "卓"},
+    "乐": {"yue4": "月", "le4": "乐"},
+    "藏": {"cang2": "藏", "zang4": "葬"},
+    "觉": {"jue2": "决", "jiao4": "叫"},
+    "便": {"bian4": "变", "pian2": "骈"},
+    "朝": {"chao2": "潮", "zhao1": "招"},
+    "差": {"cha1": "插", "cha4": "岔", "chai1": "钗"},
+    "薄": {"bao2": "雹", "bo2": "博"},
+    "传": {"chuan2": "船", "zhuan4": "传"},
+    "解": {"jie3": "姐", "xie4": "谢"},
+    "弹": {"dan4": "但", "tan2": "谈"},
+    "数": {"shu3": "暑", "shu4": "树"},
+    "角": {"jiao3": "脚", "jue2": "决"},
+}
+
+
+class ColabOneDramaReading(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    index: int = Field(ge=0, lt=1200)
+    char: str = Field(min_length=1, max_length=1)
+    pinyin: str = Field(pattern=r"^[a-z]{1,6}[1-4]$")
+
+
 class ColabOneShortDramaLine(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     speaker_name: str = Field(min_length=1, max_length=120)
@@ -1477,6 +1508,18 @@ class ColabOneShortDramaLine(BaseModel):
     language: Literal["zh", "ja", "en"] = "zh"
     emotion_prompt: str = Field(default="", max_length=240)
     delivery: Literal["dialogue", "narration", "inner"] = "dialogue"
+    readings: list[ColabOneDramaReading] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def matching_readings(self) -> ColabOneShortDramaLine:
+        seen: set[int] = set()
+        for hint in self.readings:
+            if self.language != "zh" or hint.pinyin not in COLABONE_DRAMA_READINGS.get(hint.char, {}):
+                raise ValueError("请选择支持的中文多音字读音")
+            if hint.index in seen or self.text_primary[hint.index:hint.index + 1] != hint.char:
+                raise ValueError("读音位置重复或与台词不符，请重新标注")
+            seen.add(hint.index)
+        return self
 
     @model_validator(mode="before")
     @classmethod

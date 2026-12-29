@@ -139,6 +139,69 @@ def _contact_target(call, count, env):
     return min(1 + round(at * 24), fixed["duration"] * 24), source, other
 
 
+def _screen_rule(call, env):
+    if call.keywords or len(call.args) not in (4, 5) or not all(
+            isinstance(arg, ast.Constant) and type(arg.value) is str for arg in call.args[:3]):
+        raise ValueError
+    a, b, side = (arg.value for arg in call.args[:3])
+    if a == b or side not in ("left", "right", "above", "below"):
+        raise ValueError
+    fixed = {k: env[k] for k in ("duration", "start", "end")}
+    times = [_number(_expr(node, fixed), 0, fixed["duration"]) for node in call.args[3:]]
+    if times[0] > times[-1]:
+        raise ValueError
+    frame = [min(round(t * 24), fixed["duration"] * 24 - 1) for t in times]
+    return a, b, side, frame[0], frame[-1]
+
+
+def _screen_center(shape, camera):
+    """Project the prop origin onto the 32 mm vertical film plane.
+
+    Same basis as Blender's -Z track, Y up, followed by local camera roll.
+    Distance is per prop. Comparing only world X fails on reverse angles.
+    """
+    kind, data = shape
+    point = _mix(data[0], data[1], .5) if kind == "rod" else data[0]
+    eye, target, lens, roll = camera
+    d = math.dist(eye, target)
+    x, y, z = ((t - e) / d for e, t in zip(eye, target))
+    h = math.hypot(x, y)
+    dx, dy, dz = (v - e for v, e in zip(point, eye))
+    depth = x*dx + y*dy + z*dz
+    if not .1 < depth < 1000:
+        return None
+    if h:
+        across = (y*dx - x*dy) / h
+        up = h*dz - z*(x*dx + y*dy) / h
+    else:
+        across, up = -z*dx, dy
+    c, s = math.cos(math.radians(roll)), math.sin(math.radians(roll))
+    return ((c*across + s*up)*lens/depth, (c*up - s*across)*lens/depth)
+
+
+def _check_screen(frames, rules, portrait):
+    # Only the declared centers and interval are constrained. An object may
+    # be intentionally occluded or off screen at other times.
+    half_width = 16 * (9/16 if portrait else 16/9)
+    sides = {"left": (0, -1, "左"), "right": (0, 1, "右"),
+             "above": (1, 1, "上"), "below": (1, -1, "下")}
+    for line, (a, b, side, first, last) in rules:
+        axis, sign, label = sides[side]
+        if a not in frames[0][1] or b not in frames[0][1]:
+            raise ColabOneTimelineError(line, "构图检查需要本镜已绘制的两件道具或部件")
+        for index in range(first, last + 1):
+            _, props, camera = frames[index]
+            pos = []
+            for name in (a, b):
+                center = _screen_center(props[name], camera)
+                if center is None or abs(center[0]) > half_width or abs(center[1]) > 16:
+                    raise ColabOneTimelineError(line, f"第 {index+1} 帧 {name} 的中心不在画内")
+                pos.append(center[axis])
+            if sign * (pos[0] - pos[1]) < .05:
+                raise ColabOneTimelineError(
+                    line, f"第 {index+1} 帧 {a} 应在 {b} 的画面{label}方，请核对道具和相机")
+
+
 def colabone_timeline(plan, contacts=None):
     """Parse once. Validate all frames and work bounds before touching scene data."""
     source = plan["script"]
@@ -152,7 +215,7 @@ def colabone_timeline(plan, contacts=None):
     if sum(1 for _ in ast.walk(tree)) > 3200:
         raise ColabOneTimelineError(0, "表达式过多")
     count, seconds = plan["count"], plan["seconds"]
-    frames, checks = [], []
+    frames, checks, screen_rules = [], [], []
     for f in range(seconds * 24):
         env = dict(t=f/24, duration=seconds, start=seconds*plan["start"]/100,
                    end=seconds*plan["end"]/100, pi=math.pi)
@@ -169,9 +232,17 @@ def colabone_timeline(plan, contacts=None):
                 if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
                     raise ValueError
                 call = stmt.value
-                if not isinstance(call.func, ast.Name) or call.func.id not in _commands:
+                if not isinstance(call.func, ast.Name):
                     raise ValueError
                 kind = call.func.id
+                if kind == "screen":
+                    if f == 0:
+                        if len(screen_rules) >= 24:
+                            raise ColabOneTimelineError(stmt.lineno, "每镜最多指定 24 个构图检查")
+                        screen_rules.append((stmt.lineno, _screen_rule(call, env)))
+                    continue
+                if kind not in _commands:
+                    raise ValueError
                 if kind == "touch":
                     if f == 0:
                         if len(checks) >= 24:
@@ -214,6 +285,7 @@ def colabone_timeline(plan, contacts=None):
         other = check[2]
         if isinstance(other, str) and other not in frames[0][1]:
             raise ColabOneTimelineError(line, "接触检查需要本镜已绘制的道具")
+    _check_screen(frames, screen_rules, plan.get("portrait", True))
     if contacts is not None:
         contacts.extend(check for _, check in checks)
     return frames

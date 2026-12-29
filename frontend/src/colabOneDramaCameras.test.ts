@@ -19,6 +19,21 @@ import { colabOneDramaFile, colabOneOpenDramaFile } from "./colabOneDramaFile";
 const find = (name: string) =>
   colabOneDramaCameras.find((c) => c.name === name)!;
 describe("Classic camera techniques", () => {
+  it("holds the observer side across two views through shutters without inventing a listener", () => {
+    const watcher = colabOneDramaShot();
+    watcher.cast = ["one"];
+    watcher.desc = "她从百叶窗缝窥视屋内";
+    const insert = colabOneDramaShot("cutaway");
+    insert.desc = "透过窗缝，只见灯下的账本";
+    const choices = colabOneDramaCameraPlan(
+      [watcher, insert],
+      [{ camera_name: "过肩镜头" }, { camera_name: "过肩镜头" }],
+    );
+    expect(choices.map(({ camera }) => camera.name)).toEqual([
+      "框式构图",
+      "移焦",
+    ]);
+  });
   it("applies real framing and camera prompts, preserving all approved script and reference fields", () => {
     const project = colabOneDramaProject();
     const shot = colabOneDramaShot();

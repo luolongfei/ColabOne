@@ -65,6 +65,17 @@ func TestColabOneShortDramaReviewVision(t *testing.T) {
 						t.Errorf("missing constraint %q", part)
 					}
 				}
+				for _, part := range []string{
+					"按样本核对可见因果", "物件由谁承重", "先后颠倒", "不凭嘴型、字幕或预计秒数",
+					"静止、克制、持续注视", "不按表情多少、点头次数", "不替角色推断心理",
+					"固定陈设、出入口", "不假设看过场景图", "两个不同样本", "接点对照图只算一个本镜样本",
+					"同一扇门窗", "能看到窗外不等于已开", "藏物未取就外露",
+					"核对机位和内外归属", "反光面边界和动作对应", "无依据穿窗", "人物分身", "陈设复制",
+				} {
+					if !strings.Contains(instruction, part) {
+						t.Errorf("missing visible action evidence instruction %q", part)
+					}
+				}
 				for _, part := range []string{"shot.handContact", "手与手", "穿模", "反腕", "多指", "手指黏连",
 					"接方托稳", "接触点被挡", "去向不明时给 uncertain", "三个不同样本", "不得给 pass"} {
 					if !strings.Contains(instruction, part) {
@@ -230,6 +241,43 @@ func TestColabOneShortDramaReviewVerdicts(t *testing.T) {
 	r["reason"], r["fix"] = "第二、三帧开口者是另一名演员。", "让指定演员开口。"
 	if v, err := colabOneDramaReviewDecision(r, 3, secret); err != nil || v["verdict"] != "retake" {
 		t.Fatal("rejected visible speaker evidence")
+	}
+}
+
+func TestColabOneShortDramaReviewPaceNeedsVisibleSequence(t *testing.T) {
+	// Sample 1 embeds the preceding shot. Its two panels are not two moments
+	// in this shot and cannot establish a delay by themselves.
+	const input = `{"shot":{"number":2,"description":"见门开立即避开"},"previousShot":{"number":1,"side":"left"},"times":[0.02,0.4,0.8,1.6]}`
+	check := func(reason string) map[string]any {
+		t.Helper()
+		result := map[string]any{
+			"verdict": "retake", "frame": float64(4), "issues": []any{"动作太慢"},
+			"reason": reason, "fix": "看到门打开就侧身避开",
+		}
+		report, err := colabOneDramaReviewShotDecision(input, result, 4, "")
+		if err != nil || len(report) != 5 || report["frame"] != 4 {
+			t.Fatalf("invalid pace review: %v, %v", report, err)
+		}
+		return report
+	}
+	const observed = "样本 2 门已打开，样本4 过了1.2秒仍挡在门前，没有按要求侧身。"
+	if r := check(observed); r["verdict"] != "retake" || r["reason"] != observed ||
+		r["fix"] == "" || !reflect.DeepEqual(r["issues"], []string{"动作太慢"}) {
+		t.Fatalf("lost observed timing issue: %v", r)
+	}
+	for _, unsupported := range []string{
+		"演员表情太平，听到台词后没有点头。",
+		"样本1左侧门开，样本1右侧还没动。",
+		"样本2仍未侧身。",
+		"样本0门开，样本4没动。",
+		"样本2门开，样本5没动。",
+		"样本2.5门开，样本4没动。",
+		"样本3门开，样本2没动。",
+	} {
+		r := check(unsupported)
+		if r["verdict"] != "uncertain" || r["fix"] != "" || !reflect.DeepEqual(r["issues"], []string{}) {
+			t.Errorf("insufficient timing evidence triggered a retake for %q: %v", unsupported, r)
+		}
 	}
 }
 

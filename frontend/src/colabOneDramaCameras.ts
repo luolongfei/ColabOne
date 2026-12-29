@@ -232,7 +232,7 @@ export const colabOneDramaCameras = [
     "Frame Within a Frame",
     "中远景",
     "以门窗或前景限定视域",
-    "借现场已有的门框、窗沿或前景边界形成窄框。摄影机在遮挡后静观，主体在框内行动，保持观察距离。",
+    "借已有门框、窗沿或前景边界限定视野。摄影机固定在观察者这一侧，保留遮挡和内外关系，只拍框内已有的主体。主观视点不带入观察者本人。",
   ),
   technique(
     "低机位仰拍",
@@ -476,8 +476,13 @@ export function colabOneDramaCameraPlan(
       options.push("固定机位反应镜头", "缓慢推轨");
     if (/惊愕|震惊|难以置信/.test(text)) options.push("滑动变焦");
     if (/奔跑|追赶|匆匆|飞奔/.test(text)) options.push("肩扛跟拍", "平行跟拍");
-    if (/门缝|窗外|隔着|窥视/.test(text))
-      options.push("框式构图", "横移揭示镜头");
+    if (
+      /门缝|窗缝|百叶[窗缝]|窥视|窥看|透过.{0,5}[窗帘]|through (?:the |a )?(?:slats|shutters|gap|crack)/i.test(
+        text,
+      )
+    )
+      options.push("框式构图", "移焦");
+    else if (/窗外|隔着/.test(text)) options.push("框式构图", "横移揭示镜头");
     if (/打开|翻开|抽屉|盒子|箱子|袋口/.test(text))
       options.push("物件主观镜头", "深焦摄影");
     if (/线索|发现|钥匙|纸条/.test(text)) options.push("移焦", "深焦摄影");

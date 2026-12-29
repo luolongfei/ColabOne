@@ -62,6 +62,10 @@ import {
   ColabOneDramaStorage,
 } from "./colabOneDramaStorage";
 import { colabOneDramaMusic } from "./colabOneDramaMusic";
+import {
+  COLABONE_DRAMA_READINGS_UPDATE,
+  colabOneDramaNeedsReadingsUpdate,
+} from "./colabOneDramaReadings";
 import ColabOneDramaScore from "./ColabOneDramaScore.vue";
 import ColabOneDramaSubtitles from "./ColabOneDramaSubtitles.vue";
 import ColabOneDramaSubtitleOverlay from "./ColabOneDramaSubtitleOverlay.vue";
@@ -86,6 +90,13 @@ import {
 import ColabOneDramaDeliveryPanel from "./ColabOneDramaDelivery.vue";
 import ColabOneDramaProjects from "./ColabOneDramaProjects.vue";
 import ColabOneDramaFrames from "./ColabOneDramaFrames.vue";
+import ColabOneDramaBoards from "./ColabOneDramaBoards.vue";
+import {
+  colabOneDramaBoards,
+  colabOneDramaBoardIssue,
+  colabOneDramaBoardImage,
+  colabOneDramaBoardTasks,
+} from "./colabOneDramaBoards";
 import ColabOneDramaBeatStrip from "./ColabOneDramaBeatStrip.vue";
 import ColabOneDramaMotion from "./ColabOneDramaMotion.vue";
 import {
@@ -188,6 +199,12 @@ import ColabOneDramaBeats from "./ColabOneDramaBeats.vue";
 import ColabOneDramaSheet from "./ColabOneDramaSheet.vue";
 import ColabOneDramaReview from "./ColabOneDramaReview.vue";
 import ColabOneDramaDraftApproval from "./ColabOneDramaDraftApproval.vue";
+import ColabOneDramaNeighborReview from "./ColabOneDramaNeighborReview.vue";
+import type { ColabOneDramaNeighborFrames } from "./colabOneDramaNeighborFrames";
+import {
+  colabOneDramaCleanSource,
+  colabOneDramaNeighborIssue,
+} from "./colabOneDramaNeighborEdit";
 import ColabOneDramaDirector from "./ColabOneDramaDirector.vue";
 import {
   colabOneRunDramaDirector,
@@ -241,6 +258,7 @@ const emit = defineEmits<{
 const db = new ColabOneDramaStorage();
 const home = ref(true);
 const fresh = colabOneDramaProject();
+fresh.boards = colabOneDramaBoards();
 const desk = ref<ColabOneDramaDesk>({
   current: "",
   projects: [],
@@ -261,6 +279,21 @@ const p = computed(
 );
 const s = computed(() => p.value.shots[p.value.index]);
 const count = computed(() => p.value.shots.length);
+const boardFocus = ref<string>();
+const boardTasks = computed(() => colabOneDramaBoardTasks(p.value));
+const approvedBoards = computed(
+  () => boardTasks.value.filter((t) => t.status === "approved").length,
+);
+const shotBoard = computed(() => s.value && colabOneDramaBoardImage(p.value, s.value));
+function reviewBoards(shot = "") {
+  pauseReview();
+  boardFocus.value = shot;
+}
+function editBoardShot(index: number) {
+  boardFocus.value = undefined;
+  go(1);
+  pick(index);
+}
 // Existing saved workspaces store casting, shot editing and playback as 0, 1 and 2.
 const dialogueRole = ref("");
 const galleryId = ref("");
@@ -401,7 +434,7 @@ function phaseSubtitle(id: number) {
         ? "无对白"
         : "写剧本";
   if (id === 1)
-    return count.value ? count.value + " 镜 · " + total.value + "s" : "待分镜";
+    return count.value ? count.value + " 镜 · " + total.value + " 秒" : "待分镜";
   if (id === 4)
     return markedTakes.value.length
       ? markedTakes.value.length + " 镜待重拍"
@@ -576,6 +609,7 @@ function checkpointCast() {
 }
 function restore(plan: ColabOneDramaPlan) {
   Object.assign(p.value, clone(plan));
+  if (!plan.boards) delete p.value.boards;
   p.value.autoCamera = plan.autoCamera;
   p.value.scoreMode = plan.scoreMode;
   p.value.index = Math.max(0, Math.min(p.value.index, count.value - 1));
@@ -653,6 +687,7 @@ function switchProject(id?: string) {
   editingStory.value = false;
   if (!id) {
     const item = colabOneDramaProject();
+    item.boards = colabOneDramaBoards();
     desk.value.projects.unshift(item);
     id = item.id;
   }
@@ -666,6 +701,20 @@ function switchProject(id?: string) {
   dialogueRole.value = "";
   advanced.value = false;
   open("");
+}
+function nextEpisode() {
+  if (busy.value || home.value) return;
+  const from = p.value;
+  const episode = colabOneDramaProject();
+  episode.title = (from.title.trim() || "未命名短剧").slice(0, 113) + " · 下一集";
+  episode.boards = colabOneDramaBoards(from);
+  episode.roles = clone(from.roles);
+  episode.style = from.style;
+  episode.format = from.format;
+  episode.step = 3;
+  desk.value.projects.unshift(episode);
+  switchProject(episode.id);
+  toast("新一集已沿用角色定妆、场景母版和画风，请填写剧本");
 }
 async function askDeleteProject(id: string) {
   if (busy.value || deleteDialog.value?.open) return;
@@ -1329,6 +1378,7 @@ async function create(
   mode:
     | "director"
     | "choreography"
+    | "choreography_stills"
     | "direction"
     | "dialogue"
     | "profile"
@@ -1337,7 +1387,7 @@ async function create(
     | "review",
   input: unknown,
   images?: string[],
-  frames?: { first?: string; last?: string },
+  frames?: { first?: string; last?: string; composition?: string },
 ) {
   const provider =
     mode === "portrait" ? imageProvider.value : textProvider.value;
@@ -1529,7 +1579,7 @@ async function rewrite(idx: number) {
       scene: sh.desc,
       kind: sh.kind,
       offscreen: !!sh.excludeCast,
-      lines: sh.lines,
+      lines: sh.lines.map(({ readings: _, ...line }) => line),
       seconds: sh.seconds,
       context: p.value.story,
     });
@@ -1694,14 +1744,18 @@ const ensemble = (v: ColabOneDramaShot) =>
   v.kind !== "card" &&
   !v.excludeCast &&
   !colabOneDramaFrameCount(v) &&
+  !colabOneDramaBoardImage(p.value, v) &&
   colabOneDramaCast(v).length > 1;
 const previewPhoto = (v: ColabOneDramaShot, progress = 0) => {
   const still = colabOneDramaPreviewStill(p.value.shots, v, progress);
-  if (v.continueFrom && !still) return;
-  return photos[still || colabOneDramaRefs(v, p.value.roles)[0]?.photo || ""];
+  if (still) return photos[still];
+  if (v.continueFrom) return;
+  return photos[colabOneDramaBoardImage(p.value, v) || colabOneDramaRefs(v, p.value.roles, p.value)[0]?.photo || ""];
 };
 const selectedImageCount = computed(() =>
-  s.value ? refs.value.length + colabOneDramaFrameCount(s.value) : 0,
+  s.value
+    ? refs.value.length + colabOneDramaFrameCount(s.value) + Number(!!shotBoard.value && !s.value.image)
+    : 0,
 );
 async function prepareDirections(only?: ColabOneDramaShot) {
   if (busy.value) return;
@@ -1773,7 +1827,7 @@ async function prepareDirections(only?: ColabOneDramaShot) {
   }
 }
 const refs = computed(() =>
-  s.value ? colabOneDramaRefs(s.value, p.value.roles) : [],
+  s.value ? colabOneDramaRefs(s.value, p.value.roles, p.value) : [],
 );
 const action = computed(
   () =>
@@ -1866,6 +1920,7 @@ function audition(r: ColabOneDramaRole) {
 function trialPlan(pass: ColabOneDramaPass) {
   const plan = colabOneDramaSnapshot(p.value);
   if (pass === "audition") {
+    delete plan.boards;
     const sh = colabOneDramaShot();
     const a = actor.value;
     sh.cast = [a.id];
@@ -2116,25 +2171,56 @@ function matchingCut(key: "draft" | ColabOneDramaDelivery) {
 }
 const draft = computed(() => matchingCut("draft"));
 const draftApproval = ref<InstanceType<typeof ColabOneDramaDraftApproval>>();
+const neighborSource = computed(() => {
+  const v = draft.value;
+  if (!v || version.value?.task !== v.task || showingOldTake.value) return "";
+  return colabOneDramaCleanSource(artifactsOf(v).clean, v.task);
+});
+function pinNeighborFrames(
+  index: number,
+  source: string,
+  frames: ColabOneDramaNeighborFrames,
+) {
+  const project = p.value;
+  if (
+    !source || source !== neighborSource.value || s.value !== project.shots[index] ||
+    busy.value || working.value || pendingCut.value || directorRun.value ||
+    colabOneDramaNeighborIssue(project, index)
+  ) return;
+  const first = frames.previousLast;
+  const last = frames.nextFirst;
+  if (![first, last].every(url => url.startsWith("data:image/png;base64,")))
+    return fail("没有取得有效的首尾帧，已保留原分镜。");
+  pauseReview();
+  leaveTakeReview();
+  setFrames(register(first), register(last));
+  project.shots[index].review = "retake";
+  editBoardShot(index);
+  void nextTick(() =>
+    document.querySelector("#co-short-drama .co-frame-pair")?.scrollIntoView({ block: "nearest" }),
+  );
+}
 function draftPortraits(index: number) {
   const plan = draft.value?.plan;
   const sh = plan?.shots[index];
   if (!plan || !sh || sh.firstFrame) return [];
   const actors = new Set<string>();
-  return colabOneDramaRefs(sh, plan.roles).flatMap(({ name, photo }) => {
+  return colabOneDramaRefs(sh, plan.roles, plan).flatMap(({ name, photo }) => {
     if (actors.has(name) || !photos[photo]) return [];
     actors.add(name);
     return [photos[photo]];
   });
 }
-function jumpToCut(index: number) {
+function jumpToCut(index: number, seconds?: number) {
   if (busy.value || !draft.value || version.value?.task !== draft.value.task)
     return;
   pauseReview();
   leaveTakeReview();
   seek(index);
-  // Seek to the opening frame, keeping review marks on the flagged shot.
-  seekToMs((lengthOf(p.value.shots.slice(0, index)) + 0.5 / 24) * 1000);
+  // Keep the flagged frame selected for stepping backwards and forwards.
+  const start = lengthOf(p.value.shots.slice(0, index));
+  inspectFrames.value = seconds !== undefined;
+  seekToMs(((seconds ?? start) + 0.5 / 24) * 1000);
   video.value?.scrollIntoView({ block: "center" });
 }
 // The run command can resolve before the next task snapshot arrives.
@@ -2721,8 +2807,12 @@ const needVoiceoverUpdate = computed(() =>
   props.state.runtime.state === "ready" &&
   !supportsVoiceovers.value,
 );
+const needReadingsUpdate = computed(() =>
+  props.state.runtime.state === "ready" &&
+  colabOneDramaNeedsReadingsUpdate(p.value, props.state.runtime.capabilities),
+);
 const canShoot = computed(
-  () => props.canRun && !needsUpgrade.value && !needVoiceoverUpdate.value,
+  () => props.canRun && !needsUpgrade.value && !needVoiceoverUpdate.value && !needReadingsUpdate.value,
 );
 const supportsViewHints = computed(() =>
   props.state.runtime.capabilities?.includes("comfyui_short_drama_views"),
@@ -2931,11 +3021,13 @@ watch(draft, (next, previous) => {
     reuseAudio.value = true;
 });
 const blocked = computed(() =>
-  needVoiceoverUpdate.value
-    ? "本剧有旁白或内心独白，请先热更新远端服务再拍摄。"
-    : needsUpgrade.value
-      ? "请先热更新远端服务，再拍摄短剧。"
-      : props.runHint || "当前无法提交，请检查 GPU 和任务队列。",
+  needReadingsUpdate.value
+    ? COLABONE_DRAMA_READINGS_UPDATE
+    : needVoiceoverUpdate.value
+      ? "本剧有旁白或内心独白，请先热更新远端服务再拍摄。"
+      : needsUpgrade.value
+        ? "请先热更新远端服务，再拍摄短剧。"
+        : props.runHint || "当前无法提交，请检查 GPU 和任务队列。",
 );
 const uploads = new Map<string, string>();
 watch(
@@ -2985,6 +3077,17 @@ async function shoot(
       : undefined;
   }
   if (!canShoot.value) return fail(blocked.value);
+  if (!remix && pass !== "audition") {
+    const problem = colabOneDramaBoardIssue(
+      execution?.replacements?.plan ?? p.value,
+      photos,
+      pass === "trial" ? [s.value.id] : undefined,
+    );
+    if (problem) {
+      if (!execution) reviewBoards(pass === "trial" ? s.value.id : "");
+      return fail("请先完成场景与分镜审图。" + problem);
+    }
+  }
   const needsApproval = pass === "final" && !remix;
   const approvedTask = draft.value?.task;
   const approved = () =>
@@ -3024,6 +3127,8 @@ async function shoot(
   busy.value = "正在准备参考图";
   try {
     const plan = execution?.replacements?.plan ?? trialPlan(pass);
+    if (colabOneDramaNeedsReadingsUpdate(plan, props.state.runtime.capabilities))
+      throw new Error(COLABONE_DRAMA_READINGS_UPDATE);
     if (!supportsVoiceovers.value && plan.shots.some((sh) =>
       sh.lines.some((l) => !colabOneDramaIsDialogue(l) && l.text.trim()),
     ))
@@ -3074,6 +3179,7 @@ async function shoot(
           plan.subtitles?.style,
         ),
       {
+        originalPlan: pass === "trial" ? p.value : undefined,
         scoreSupported: musicSupported,
         remix: !!remix && !repackageOnly,
         repackage: repackageOnly ? remix : undefined,
@@ -3222,10 +3328,36 @@ const nativeStage = computed(
   () => props.scope === "host" && !props.share && isColabOneDesktopRuntime(),
 );
 const stageRun = ref<AbortController>();
+const filmstripExpanded = ref(false);
+const pendingStagesExpanded = ref(false);
+const topFilmstrip = ref<HTMLElement>();
+const nleClips = ref<HTMLElement>();
 const unconfirmed = computed(() =>
   p.value.shots.flatMap((sh, i) =>
     sh.stage?.use && colabOneDramaMotionIssue(sh, p.value) ? [i] : [],
   ),
+);
+const unconfirmedSet = computed(() => new Set(unconfirmed.value));
+function onHorizontalWheel(event: WheelEvent) {
+  const el = event.currentTarget as HTMLElement | null;
+  if (!el || el.scrollWidth <= el.clientWidth) return;
+  if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.deltaY !== 0) {
+    el.scrollLeft += event.deltaY;
+    event.preventDefault();
+  }
+}
+watch(
+  () => p.value.index,
+  () => {
+    void nextTick(() => {
+      topFilmstrip.value
+        ?.querySelector<HTMLElement>(".co-thumb.is-current")
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      nleClips.value
+        ?.querySelector<HTMLElement>(".co-nle-clip.is-current")
+        ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+  },
 );
 function showStage(index: number) {
   go(1);
@@ -3255,7 +3387,13 @@ async function stageShots(
         busy.value = text;
       },
       write: textProvider.value
-        ? (input) => create("choreography", input)
+        ? (input, pictures) => pictures
+          ? create("choreography_stills", input, undefined, {
+              ...(pictures.first && { first: photo(pictures.first) }),
+              ...(pictures.last && { last: photo(pictures.last) }),
+              ...(pictures.composition && { composition: photo(pictures.composition) }),
+            })
+          : create("choreography", input)
         : undefined,
       render: async (layout, signal) => {
         const ticket = colabOneDramaId();
@@ -4043,6 +4181,24 @@ const currentShotReviewTime = computed(() => {
             </button>
           </div>
           <div
+            v-if="!home && !panel && [1, 2, 4].includes(p.step) && count && (!p.boards || boardTasks.length)"
+            class="co-board-check co-row co-between"
+          >
+            <div class="co-row co-gap">
+              <PhImage />
+              <strong>场景与分镜图</strong>
+              <span v-if="p.boards" class="co-meta">
+                已确认 {{ approvedBoards }} / {{ boardTasks.length }}
+              </span>
+              <span v-else class="co-meta">旧工程可启用拍前审图</span>
+            </div>
+            <button type="button" class="co-btn co-small" :disabled="!!busy"
+              :class="{ 'co-ai': p.boards && approvedBoards !== boardTasks.length }"
+              @click="reviewBoards()">
+              {{ p.boards && approvedBoards !== boardTasks.length ? "补图与审图" : "查看场景与构图" }}
+            </button>
+          </div>
+          <div
             class="co-stage-main"
             :inert="!!busy || isOverlayPanel || undefined"
           >
@@ -4487,18 +4643,50 @@ const currentShotReviewTime = computed(() => {
                     @change="setScore"
                     @seek="seek"
                   />
-                  <div v-if="unconfirmed.length" class="co-row co-gap">
-                    <strong>白模待确认</strong>
-                    <button
-                      v-for="index in unconfirmed"
-                      :key="index"
-                      type="button"
-                      class="co-btn co-small"
-                      :disabled="!!busy"
-                      @click="showStage(index)"
+                  <div
+                    v-if="unconfirmed.length"
+                    class="co-stage-pending"
+                    role="group"
+                    aria-label="白模待确认"
+                  >
+                    <div class="co-stage-pending-head">
+                      <div class="co-row">
+                        <strong>白模待确认</strong>
+                        <span class="co-meta">{{ unconfirmed.length }} 镜</span>
+                      </div>
+                      <button
+                        v-if="unconfirmed.length > 8"
+                        type="button"
+                        class="co-btn co-quiet co-small"
+                        :aria-expanded="pendingStagesExpanded"
+                        @click="pendingStagesExpanded = !pendingStagesExpanded"
+                      >
+                        {{ pendingStagesExpanded ? "收起单行" : "展开全部" }}
+                      </button>
+                    </div>
+                    <div
+                      class="co-stage-pending-list"
+                      :class="{
+                        'is-compact':
+                          unconfirmed.length > 8 && !pendingStagesExpanded,
+                      }"
+                      @wheel="
+                        unconfirmed.length > 8 && !pendingStagesExpanded
+                          ? onHorizontalWheel($event)
+                          : undefined
+                      "
                     >
-                      第 {{ index + 1 }} 镜
-                    </button>
+                      <button
+                        v-for="index in unconfirmed"
+                        :key="index"
+                        type="button"
+                        class="co-btn co-small"
+                        :disabled="!!busy"
+                        @click="showStage(index)"
+                      >
+                        第 {{ index + 1 }} 镜
+                      </button>
+                    </div>
                   </div>
                   <ColabOneDramaCameras
                     v-if="camerasOpen"
@@ -4526,13 +4714,25 @@ const currentShotReviewTime = computed(() => {
                     </button>
                   </div>
                   <!-- Top compact horizontal filmstrip (moved up from page bottom) -->
-                  <div class="co-stack co-drama-timeline is-top">
+                  <div
+                    class="co-stack co-drama-timeline is-top"
+                    :class="{ 'is-expanded': filmstripExpanded }"
+                  >
                     <div class="co-row co-between">
                       <div class="co-row co-gap">
                         <h3>镜头顺序</h3>
                         <span class="co-meta"
                           >第 {{ p.index + 1 }} / {{ count }} 镜</span
                         >
+                        <button
+                          v-if="count > 6"
+                          type="button"
+                          class="co-btn co-quiet co-small"
+                          :aria-expanded="filmstripExpanded"
+                          @click="filmstripExpanded = !filmstripExpanded"
+                        >
+                          {{ filmstripExpanded ? "收起单行" : "展开网格" }}
+                        </button>
                       </div>
                       <div class="co-row co-gap">
                         <button
@@ -4555,6 +4755,7 @@ const currentShotReviewTime = computed(() => {
                         >
                           <PhCaretRight />
                         </button>
+                        <span class="co-tool-sep" aria-hidden="true" />
                         <button
                           type="button"
                           class="co-btn co-tool"
@@ -4566,7 +4767,7 @@ const currentShotReviewTime = computed(() => {
                         </button>
                         <button
                           type="button"
-                          class="co-btn co-tool"
+                          class="co-btn co-tool co-tool-danger"
                           aria-label="删除本镜"
                           title="删除本镜"
                           :disabled="s.locked"
@@ -4574,6 +4775,7 @@ const currentShotReviewTime = computed(() => {
                         >
                           <PhTrash />
                         </button>
+                        <span class="co-tool-sep" aria-hidden="true" />
                         <button
                           type="button"
                           class="co-btn co-small"
@@ -4583,7 +4785,11 @@ const currentShotReviewTime = computed(() => {
                         </button>
                       </div>
                     </div>
-                    <div class="co-strip">
+                    <div
+                      ref="topFilmstrip"
+                      class="co-strip"
+                      @wheel="!filmstripExpanded ? onHorizontalWheel($event) : undefined"
+                    >
                       <button
                         v-for="(sh, i) in p.shots"
                         :key="sh.id"
@@ -4596,6 +4802,7 @@ const currentShotReviewTime = computed(() => {
                       >
                         <ColabOneDramaCastPreview
                           v-if="ensemble(sh)"
+                          :plan="p"
                           :shot="sh"
                           :roles="p.roles"
                           :photos="photos"
@@ -4617,6 +4824,18 @@ const currentShotReviewTime = computed(() => {
                           :class="{ 'is-good': sh.review === 'retain' }"
                         >
                           {{ sh.review === "retain" ? "选用" : "待重拍" }}
+                        </span>
+                        <span
+                          v-else-if="unconfirmedSet.has(i)"
+                          class="co-thumb-stage"
+                        >
+                          待确认
+                        </span>
+                        <span
+                          v-if="sh.kind !== 'card' && sh.title && (ensemble(sh) || previewPhoto(sh))"
+                          class="co-thumb-title"
+                        >
+                          {{ sh.title }}
                         </span>
                         <span class="co-sec"
                           ><PhLock v-if="sh.locked" />{{ sh.seconds }}s</span
@@ -4800,6 +5019,7 @@ const currentShotReviewTime = computed(() => {
                         >
                         <ColabOneDramaCastPreview
                           v-else-if="ensemble(s)"
+                          :plan="p"
                           :shot="s"
                           :roles="p.roles"
                           :photos="photos"
@@ -4885,10 +5105,10 @@ const currentShotReviewTime = computed(() => {
                           type="button"
                           :disabled="s.locked"
                           class="co-btn co-small"
-                          @click="shotInput?.click()"
+                          @click="p.boards && !s.image ? reviewBoards(s.id) : shotInput?.click()"
                         >
-                          <PhUploadSimple />{{
-                            s.image ? "替换构图" : "传构图"
+                          <PhImage v-if="p.boards && !s.image" /><PhUploadSimple v-else />{{
+                            s.image ? "替换构图" : p.boards ? "分镜构图" : "传构图"
                           }}
                         </button>
                         <button
@@ -4925,7 +5145,7 @@ const currentShotReviewTime = computed(() => {
                           <b>{{
                             s.motion?.enabled
                               ? "H3 · 运动参考"
-                              : refs.length || s.image
+                              : refs.length || shotBoard
                                 ? "H3 · 多参考"
                                 : s.firstFrame || s.lastFrame
                                   ? "H3 · 关键帧"
@@ -5409,6 +5629,7 @@ const currentShotReviewTime = computed(() => {
                           />
                           <ColabOneDramaCastPreview
                             v-else-if="ensemble(frame.sh)"
+                            :plan="p"
                             :shot="frame.sh"
                             :roles="p.roles"
                             :photos="photos"
@@ -5785,7 +6006,7 @@ const currentShotReviewTime = computed(() => {
                 <div v-if="!canShoot" class="co-row co-between co-callout">
                   <p>{{ blocked }}</p>
                   <button
-                    v-if="(needsUpgrade || needVoiceoverUpdate) && !share"
+                    v-if="(needsUpgrade || needVoiceoverUpdate || needReadingsUpdate) && !share"
                     class="co-btn co-small"
                     @click="emit('upgrade')"
                   >
@@ -5813,7 +6034,20 @@ const currentShotReviewTime = computed(() => {
                   :portraits="draftPortraits"
                   @draft="showVersion(draft)"
                   @jump="jumpToCut"
-                />
+                >
+                  <template #neighbors>
+                    <ColabOneDramaNeighborReview
+                      :source="neighborSource"
+                      :index="p.index"
+                      :shots="p.shots"
+                      :issue="colabOneDramaNeighborIssue(p, p.index)"
+                      :media="reviewMedia"
+                      :disabled="!!busy || working || !!directorRun"
+                      @pause="pauseReview"
+                      @apply="pinNeighborFrames"
+                    />
+                  </template>
+                </ColabOneDramaDraftApproval>
                 <ColabOneDramaDeliveryPanel
                   v-if="
                     reviewing &&
@@ -5861,6 +6095,7 @@ const currentShotReviewTime = computed(() => {
                     >
                       <ColabOneDramaCastPreview
                         v-if="ensemble(sh)"
+                        :plan="p"
                         :shot="sh"
                         :roles="p.roles"
                         :photos="photos"
@@ -5882,6 +6117,12 @@ const currentShotReviewTime = computed(() => {
                         :class="{ 'is-good': sh.review === 'retain' }"
                       >
                         {{ sh.review === "retain" ? "选用" : "待重拍" }}
+                      </span>
+                      <span
+                        v-if="sh.kind !== 'card' && sh.title && (ensemble(sh) || previewPhoto(sh))"
+                        class="co-thumb-title"
+                      >
+                        {{ sh.title }}
                       </span>
                       <span class="co-sec"
                         ><PhLock v-if="sh.locked" />{{ sh.seconds }}s</span
@@ -6114,6 +6355,7 @@ const currentShotReviewTime = computed(() => {
                       <span class="co-nle-row-thumb">
                         <ColabOneDramaCastPreview
                           v-if="ensemble(item.shot)"
+                          :plan="p"
                           :shot="item.shot"
                           :roles="p.roles"
                           :photos="photos"
@@ -6285,6 +6527,7 @@ const currentShotReviewTime = computed(() => {
                       >
                       <ColabOneDramaCastPreview
                         v-else-if="ensemble(s)"
+                        :plan="p"
                         :shot="s"
                         :roles="p.roles"
                         :photos="photos"
@@ -6315,18 +6558,50 @@ const currentShotReviewTime = computed(() => {
                 </div>
 
                 <div class="co-nle-script-pane">
-                  <div v-if="unconfirmed.length" class="co-row co-gap co-nle-unconfirmed">
-                    <strong>白模待确认</strong>
-                    <button
-                      v-for="index in unconfirmed"
-                      :key="index"
-                      type="button"
-                      class="co-btn co-small"
-                      :disabled="!!busy"
-                      @click="showStage(index)"
+                  <div
+                    v-if="unconfirmed.length"
+                    class="co-stage-pending co-nle-unconfirmed"
+                    role="group"
+                    aria-label="白模待确认"
+                  >
+                    <div class="co-stage-pending-head">
+                      <div class="co-row">
+                        <strong>白模待确认</strong>
+                        <span class="co-meta">{{ unconfirmed.length }} 镜</span>
+                      </div>
+                      <button
+                        v-if="unconfirmed.length > 8"
+                        type="button"
+                        class="co-btn co-quiet co-small"
+                        :aria-expanded="pendingStagesExpanded"
+                        @click="pendingStagesExpanded = !pendingStagesExpanded"
+                      >
+                        {{ pendingStagesExpanded ? "收起单行" : "展开全部" }}
+                      </button>
+                    </div>
+                    <div
+                      class="co-stage-pending-list"
+                      :class="{
+                        'is-compact':
+                          unconfirmed.length > 8 && !pendingStagesExpanded,
+                      }"
+                      @wheel="
+                        unconfirmed.length > 8 && !pendingStagesExpanded
+                          ? onHorizontalWheel($event)
+                          : undefined
+                      "
                     >
-                      第 {{ index + 1 }} 镜
-                    </button>
+                      <button
+                        v-for="index in unconfirmed"
+                        :key="index"
+                        type="button"
+                        class="co-btn co-small"
+                        :disabled="!!busy"
+                        @click="showStage(index)"
+                      >
+                        第 {{ index + 1 }} 镜
+                      </button>
+                    </div>
                   </div>
                   <div class="co-nle-script-card co-stack">
                     <div class="co-row co-between">
@@ -6631,9 +6906,9 @@ const currentShotReviewTime = computed(() => {
                             type="button"
                             :disabled="s.locked"
                             class="co-btn co-small"
-                            @click="shotInput?.click()"
+                            @click="p.boards && !s.image ? reviewBoards(s.id) : shotInput?.click()"
                           >
-                            <PhUploadSimple />{{ s.image ? "换构图" : "传构图" }}
+                            <PhImage v-if="p.boards && !s.image" /><PhUploadSimple v-else />{{ s.image ? "换构图" : p.boards ? "分镜构图" : "传构图" }}
                           </button>
                           <button
                             type="button"
@@ -6644,11 +6919,11 @@ const currentShotReviewTime = computed(() => {
                           </button>
                         </div>
                       </div>
-                      <div v-if="refs.length || s.image" class="co-refs">
-                        <div v-if="s.image">
+                      <div v-if="refs.length || shotBoard" class="co-refs">
+                        <div v-if="shotBoard">
                           <span class="co-img"
-                            ><img :src="photos[s.image]" alt="" /></span
-                          ><b>构图</b>
+                            ><img :src="photos[shotBoard]" alt="" /></span
+                          ><b>{{ s.image ? "手传构图" : "已审构图" }}</b>
                         </div>
                         <div v-for="r in refs" :key="r.photo">
                           <span class="co-img"
@@ -6756,6 +7031,7 @@ const currentShotReviewTime = computed(() => {
                   >
                     <PhCaretRight />
                   </button>
+                  <span class="co-tool-sep" aria-hidden="true" />
                   <button
                     type="button"
                     class="co-btn co-tool"
@@ -6767,7 +7043,7 @@ const currentShotReviewTime = computed(() => {
                   </button>
                   <button
                     type="button"
-                    class="co-btn co-tool"
+                    class="co-btn co-tool co-tool-danger"
                     aria-label="删除本镜"
                     title="删除本镜"
                     :disabled="s.locked"
@@ -6775,6 +7051,7 @@ const currentShotReviewTime = computed(() => {
                   >
                     <PhTrash />
                   </button>
+                  <span class="co-tool-sep" aria-hidden="true" />
                   <button
                     type="button"
                     class="co-btn co-small"
@@ -6784,7 +7061,11 @@ const currentShotReviewTime = computed(() => {
                   </button>
                 </div>
               </div>
-              <div class="co-nle-clips">
+              <div
+                ref="nleClips"
+                class="co-nle-clips"
+                @wheel="onHorizontalWheel"
+              >
                 <button
                   v-for="(sh, i) in p.shots"
                   :key="sh.id"
@@ -6907,6 +7188,15 @@ const currentShotReviewTime = computed(() => {
                 <p class="co-hint">
                   工程包含当前分镜、台词和参考照片。成片单独下载，在原作品库中可重新关联。
                 </p>
+                <div class="co-row co-gap">
+                  <button type="button" class="co-btn co-small" @click="nextEpisode">
+                    <PhPlus />沿用本集开新一集
+                  </button>
+                  <button type="button" class="co-btn co-small" @click="reviewBoards()">
+                    <PhImage />场景与分镜图
+                  </button>
+                </div>
+                <p class="co-hint">新一集沿用角色、定妆照、场景母版和画风。之后的修改只影响新一集。</p>
                 <label class="co-field"
                   ><span>片名</span
                   ><input
@@ -7548,10 +7838,10 @@ const currentShotReviewTime = computed(() => {
                       ><img :src="photos[s.lastFrame]" alt="" /></span
                     ><b>尾帧</b>
                   </div>
-                  <div v-if="s.image">
+                  <div v-if="shotBoard">
                     <span class="co-img"
-                      ><img :src="photos[s.image]" alt="" /></span
-                    ><b>构图</b>
+                      ><img :src="photos[shotBoard]" alt="" /></span
+                    ><b>{{ s.image ? "手传构图" : "已审构图" }}</b>
                   </div>
                   <div
                     v-for="r in refs"
@@ -7575,6 +7865,7 @@ const currentShotReviewTime = computed(() => {
                 />
                 <ColabOneDramaGallery
                   v-if="castVisible.length"
+                  :plan="p"
                   :roles="castVisible"
                   :photos="photos"
                   :shot="s"
@@ -7601,6 +7892,23 @@ const currentShotReviewTime = computed(() => {
             </aside>
           </div>
         </div>
+        <ColabOneDramaBoards
+          v-if="boardFocus !== undefined"
+          :key="p.id"
+          :project="p"
+          :photos="photos"
+          :initial="boardFocus"
+          :register="register"
+          :provider="imageProvider"
+          :provider-name="imageProvider ? names[imageProvider] : ''"
+          :external="allowExternal"
+          :download="!share || canDownload"
+          :readonly="!!busy || !!pendingCut"
+          @checkpoint="checkpoint(); error = ''"
+          @edit="editBoardShot"
+          @close="boardFocus = undefined"
+          @settings="boardFocus = undefined; open('settings')"
+        />
         <dialog
           ref="deleteDialog"
           class="co-delete-dialog"

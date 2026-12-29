@@ -1,4 +1,5 @@
 import type { ColabOnePrevisPlan } from "./colabOneBridge";
+import { colabOneDramaBoardTasks } from "./colabOneDramaBoards";
 import { colabOneDramaVoiceOnly } from "./colabOneDramaSpeech";
 import type {
   ColabOneDramaPlan,
@@ -73,6 +74,7 @@ export type ColabOneStageMode =
   | "preset"
   | {
       revision: string;
+      guided?: boolean;
     };
 type Shot = ColabOneDramaShot;
 type Plan = ColabOneDramaPlan;
@@ -445,10 +447,25 @@ export function colabOneStageScript(
   return result;
 }
 
+type ColabOneStagePictures = { first?: string; last?: string; composition?: string };
+
+// Use the actual boundaries first. A composition can guide placement but
+// never impersonates the previous take's (as yet unknown) last frame.
+export function colabOneStagePictures(s: Shot, p: Plan): ColabOneStagePictures {
+  if (s.firstFrame || s.lastFrame)
+    return { ...(s.firstFrame && {first:s.firstFrame}), ...(s.lastFrame && {last:s.lastFrame}) };
+  if (s.image) return { composition: s.image };
+  const board = p.boards?.shots[s.id];
+  if (board && board.approved === board.image && colabOneDramaBoardTasks(p).some(t =>
+    t.kind === "composition" && t.shotId === s.id && t.status === "approved"))
+    return {composition: board.image};
+  return {};
+}
+
 export type ColabOneStageHost = {
   plan: Plan;
   signal: AbortSignal;
-  write?: (input: unknown) => Promise<unknown>;
+  write?: (input: unknown, pictures?: ColabOneStagePictures) => Promise<unknown>;
   render: (layout: Layout, signal: AbortSignal) => Promise<string>;
   attach: (data: string) => string;
   checkpoint: () => void;
@@ -462,6 +479,9 @@ export async function colabOneStageShots(
   only?: number,
 ) {
   const { plan, signal } = host;
+  const guided = typeof mode === "object" && mode.guided;
+  if (guided && only === undefined)
+    throw new Error("看图预演请逐镜确认要发送的图片。");
   let generated = 0,
     skipped = 0;
   for (const [i, s] of plan.shots.entries()) {
@@ -472,8 +492,16 @@ export async function colabOneStageShots(
       continue;
     }
     const source = colabOneDramaMotionSource(s, plan);
+    const pictures = guided ? colabOneStagePictures(s, plan) : undefined;
+    if (pictures && !Object.keys(pictures).length)
+      throw new Error("请先确认本镜构图，或指定首尾帧。");
+    const frameVersion = () => JSON.stringify([s.firstFrame,s.lastFrame,s.continueFrom,s.image,
+      pictures?.composition && !s.image ? plan.boards?.shots[s.id] : null]);
+    const version = pictures && frameVersion();
     const current = () => {
       signal.throwIfAborted();
+      if (pictures && version !== frameVersion())
+        throw new Error("参考图已变化，请核对后重新预演。");
       if (
         plan.shots[i] !== s ||
         s.locked ||
@@ -498,6 +526,7 @@ export async function colabOneStageShots(
       if (s.motion?.generated) s.motion.enabled = false;
     };
     const write = async (diagnostic?: string) => {
+      current();
       const key = colabOneDramaStageKey(s, plan);
       const options = diagnostic ? (edit ?? { revision: "" }) : edit;
       host.status(
@@ -506,8 +535,10 @@ export async function colabOneStageShots(
           " 镜编写白模脚本",
       );
       const input = colabOneStageScriptInput(s, plan, options, diagnostic);
-      const answer = await host.write!(input);
+      const answer = pictures ? await host.write!(input, pictures) : await host.write!(input);
       current();
+      if (pictures && record(answer) && typeof answer.conflict === "string" && answer.conflict.trim())
+        throw new Error("请核对预演参考图。"+answer.conflict.trim().slice(0, 200));
       if (key !== colabOneDramaStageKey(s, plan))
         throw new Error("调度已变化，已停止编写。");
       const proposal = colabOneStageScript(
@@ -580,7 +611,8 @@ export async function colabOneStageShots(
     host.checkpoint();
     s.motion = {
       key: host.attach(data),
-      label: layout.script ? "逐镜脚本 · Blender" : "导演预演 · Blender",
+      label: pictures ? "看图预演 · Blender" : layout.script ? "逐镜脚本 · Blender" : "导演预演 · Blender",
+      ...(pictures?.composition && {composition: pictures.composition}),
       enabled: false,
       generated: true,
       source: key,

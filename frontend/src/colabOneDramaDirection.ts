@@ -8,6 +8,7 @@ import {
   type ColabOneDramaShot,
 } from "./colabOneShortDrama";
 import { colabOneDramaViewHint } from "./colabOneDramaViews";
+import { colabOneDramaBoardUsage } from "./colabOneDramaBoards";
 import { colabOneDramaIsDialogue } from "./colabOneDramaSpeech";
 import {
   colabOneDramaAction,
@@ -66,8 +67,9 @@ export function colabOneDramaDirectionInput(
   const references: { purpose: string; alias?: string; view?: string }[] = [];
   if (shot.firstFrame || shot.continueFrom) references.push({ purpose: "first frame" });
   if (shot.lastFrame) references.push({ purpose: "last frame" });
-  if (shot.image) references.push({ purpose: "composition" });
-  for (const { name, photo } of colabOneDramaRefs(shot, plan.roles)) {
+  if (shot.image || (plan.boards && colabOneDramaBoardUsage(shot) === "scene_image"))
+    references.push({ purpose: "composition" });
+  for (const { name, photo } of colabOneDramaRefs(shot, plan.roles, plan)) {
     const roleIndex = plan.roles.findIndex((r) => r.name === name);
     const label = plan.roles[roleIndex].photoLabels?.[photo];
     references.push({

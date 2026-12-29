@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from common.comfyui import (
+    COLABONE_DRAMA_READINGS,
     FONT_INPUT_EXTENSIONS,
+    ColabOneShortDramaLine,
     ColabOneDramaSubtitleCue,
     ColabOneShortDramaShot,
     ColabOneShortDramaSpec,
@@ -196,30 +198,102 @@ def _alignment(shot: ColabOneShortDramaShot, delivery: str = "") -> str:
     return ""
 
 
+def _rehearsal_direction(shot: ColabOneShortDramaShot) -> str:
+    if shot.kind == "cutaway" or shot.offscreen:
+        return ("<Video 1> ([Shot 1] timing): partially_preserved - follow the directed motion and camera path. "
+                "Discard rehearsal figures, colors and materials.")
+    return (
+        "<Video 1> ([Shot 1] blocking): partially_preserved - "
+        "follow only staging, movement timing, contact order and camera path. "
+        "Colors identify performers only. Preserve balance and shift weight naturally through visible supports. "
+        "Let posture and expression follow the scene. Avoid rigid poses and blank mannequin faces."
+        " Never copy simplified mannequin hands. Reconstruct visible hands with a natural wrist "
+        "aligned to the forearm, one thumb and four distinct fingers, allowing natural occlusion. "
+        "Keep fingers separate, bending around the contact surface without passing through another "
+        "hand, skin, fabric or a prop. Keep each held object continuous through occlusion. "
+        "For a handoff, establish the receiving grip before release."
+    )
+
+
+def _listener_direction(shot: ColabOneShortDramaShot, subjects: dict[str, str], action: str) -> str:
+    """Bind a two-person exchange when possible. The staged action assigns any larger group."""
+    spoken = [line.speaker_name for line in shot.dialogues if line.delivery == "dialogue"]
+    if not spoken or shot.offscreen or shot.kind == "cutaway":
+        return ""
+    # After alias substitution, remaining performer numbers are people without
+    # portraits. Do not assign a bystander a line meant for one of them.
+    participants = set(subjects).union(spoken, re.findall(r"\bperformer [0-9]+\b", action.lower()))
+    if len(participants) < 2:
+        return ""
+    if len(subjects) == len(participants) == 2:
+        listener = next(tag for name, tag in subjects.items() if name != spoken[0])
+        roles = f"On the first dialogue line {listener} listens to {subjects[spoken[0]]}. Follow each change of speaker."
+    else:
+        roles = "Follow the addressed listener in each exchange. Others keep their own timing."
+    return (roles + " The listener continues the existing action or stays still until the key words "
+            "or visible change register. Respond to urgent commands at their audible onset. "
+            "Avoid anticipatory reactions, automatic nods and mirrored gestures.")
+
+
+def _speech_text(line: ColabOneShortDramaLine) -> tuple[str, str]:
+    if not line.readings:
+        return line.text_primary, ""
+    # The model can ignore a direction alone for ambiguous Chinese text.
+    # Confine the phonetic spelling to the speech tag, never the transcript.
+    text = list(line.text_primary)
+    cues = []
+    for hint in sorted(line.readings, key=lambda x: x.index):
+        text[hint.index] = COLABONE_DRAMA_READINGS[hint.char][hint.pinyin]
+        cues.append(f"{hint.index + 1} {hint.pinyin}")
+    return "".join(text), " (Mandarin syllables by character position: " + ", ".join(cues) + ")"
+
+
 def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
     """Match the graph's picture order, including any previous shot's closing frame."""
     reference = _variant(shot) == "ref2va"
     anchors = {}
     definitions, retention = [], []
-    for slot, key in (("first frame", shot.has_first_frame), ("last frame", shot.end_keyframe),
-                      ("composition", shot.scene_image)):
+    for slot, key in (("first frame", shot.has_first_frame), ("last frame", shot.end_keyframe)):
         if not key:
             continue
         tag = f"<Picture {len(anchors) + 1}>"
         anchors[slot] = tag
         definitions.append(f"{tag} establishes the {slot} of [Shot 1].")
-        retention.append(f"{tag} ([Shot 1] {slot}): fully_preserved - layout, lighting and perspective.")
+        retention.append(f"{tag} ([Shot 1] {slot}): fully_preserved - match this endpoint only.")
+
+    # Only the two timed AddGuide slots are keyframes. A composition image
+    # shares their reference sequence but cannot override the action or camera.
+    sources = list(anchors.values())
+    composition = ""
+    if shot.scene_image:
+        composition = f"<Picture {len(sources) + 1}>"
+        sources.append(composition)
+        definitions.append(f"{composition} establishes the composition of [Shot 1].")
+        retention.append(
+            f"{composition} ([Shot 1] composition): partially_preserved - "
+            "preserve set layout, furnishings, light direction and screen axis. "
+            "Use framing, depth, occlusion and relative placement of scripted subjects and props as guides. "
+            "Ignore extra people, text and temporary props."
+        )
 
     views: dict[str, list[str]] = {}
-    for i, name in enumerate(shot.cast_image_names):
-        view = shot.cast_image_views[i] if shot.cast_image_views else ""
-        label = f"<Picture {len(anchors) + i + 1}>"
-        views.setdefault(name, []).append(f"{label} ({view})" if view else label)
+    if shot.kind == "cutaway" and shot.cast_images:
+        # A legacy shot may retain portraits after conversion to a cutaway.
+        for _ in shot.cast_images:
+            tag = f"<Picture {len(sources) + 1}>"
+            sources.append(tag)
+            definitions.append(f"{tag} is an unused portrait.")
+            retention.append(f"{tag} ([Shot 1]): weak_reference - exclude the sitter, pose and background.")
+    else:
+        for i, name in enumerate(shot.cast_image_names):
+            view = shot.cast_image_views[i] if shot.cast_image_views else ""
+            label = f"<Picture {len(sources) + i + 1}>"
+            views.setdefault(name, []).append(f"{label} ({view})" if view else label)
     subjects = {name: f"<Subject {i}>" for i, name in enumerate(views, 1)}
     for name, pictures in views.items():
         label = subjects[name]
         definitions.append(f"{label} is {name}, the same individual in {', '.join(pictures)}.")
-        retention.append(f"{label} (appears in [Shot 1]): fully_preserved - facial features, hair, build and wardrobe.")
+        retention.append(f"{label} (appears in [Shot 1]): fully_preserved - facial features, hair, build and wardrobe only.")
 
     style = spec.style if spec.style != "跟随参考图" else ""
     seconds = str(shot.duration_seconds)
@@ -231,32 +305,19 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
         tasks = []
         if anchors:
             tasks.append("keyframe completion")
-        if subjects or shot.motion_sheets:
-            tasks.append("reference generation")
-        sources = [*anchors.values(), *subjects.values()]
+        tasks.append("reference generation")
+        sources.extend(subjects.values())
         if shot.motion_sheets:
             sources.append("<Video 1>")
             definitions.append("<Video 1> is a silent blocking rehearsal for [Shot 1].")
-            instruction = ("<Video 1>: follow only staging, movement timing, contact order and camera path. "
-                           "Replace the mannequins and scenery with the described people and setting.")
-            if shot.kind != "cutaway":
-                instruction += (
-                    " Never copy simplified mannequin hands. Reconstruct visible hands with a natural wrist "
-                    "aligned to the forearm, one thumb and four distinct fingers, allowing natural occlusion. "
-                    "Keep fingers separate, bending around the contact surface without passing through another "
-                    "hand, skin, fabric or a prop. Keep each held object continuous through occlusion. "
-                    "For a handoff, establish the receiving grip before release."
-                )
-            if subjects:
-                instruction += " Keep identities and costumes from the pictures."
-            retention.append(instruction)
+            retention.append(_rehearsal_direction(shot))
         source_text = ", ".join(sources)
         sections.extend([
             "subject_definitions:\n" + "\n".join(definitions),
             f"summary: [{' + '.join(tasks)}] {duration} Follow the defined roles of {source_text}.",
             "retention_analysis:\n" + "\n".join(retention),
         ])
-        opening = style or "Keep the scene's lighting, color palette and spatial perspective consistent."
+        opening = style or "Keep the scene's lighting and color palette consistent."
         body = [f"detailed_description: {opening}\n[Shot 1]"]
     else:
         if instruction := _alignment(shot, spec.delivery):
@@ -269,29 +330,48 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
             body.append("This is the preceding take's actual closing frame. Continue in the same camera setup "
                         "from these exact poses, eyelines, wardrobe, hand positions and prop states. "
                         "Perform only the new beat. Never reset to a reference portrait or repeat a completed action.")
-    if scene := anchors.get("composition"):
-        body.append(f"Stage the action within the setting and spatial layout of {scene}.")
+    if composition:
+        body.append(f"Use {composition} for spatial continuity. Let poses, action and viewpoint evolve as directed.")
+    if shot.motion_sheets:
+        body.append("Fit the rehearsal motion in <Video 1> to the specified endpoints." if anchors else
+                    "Use <Video 1> for motion timing.")
     if subjects:
-        body.append("Use " + ", ".join(subjects.values()) + " for identity and clothing only. "
-                    "Let the actors move naturally in this scene, independent of the source backdrops and poses.")
+        body.append("For " + ", ".join(subjects.values()) + ", ignore portrait backgrounds, "
+                    "poses, expressions and incidental props.")
         if len(subjects) > 1:
-            body.append("Keep the people distinct in one shared space, with consistent eyelines and screen positions.")
+            body.append("Keep identities distinct and eyelines matched through the directed movement.")
     if shot.kind == "cutaway":
         body.append("The frame contains no people.")
-    if shot.offscreen:
+    offscreen = shot.offscreen or shot.kind == "cutaway"
+    if shot.offscreen or (shot.kind == "cutaway" and shot.dialogues):
         body.append("Keep all speakers off screen throughout.")
-    action_start = len(body)
     action = " ".join(filter(None, (shot.scene, shot.framing, shot.camera_motion, shot.continuity, shot.visual_prompt)))
     # English direction uses project-wide performer numbers. Subject numbers
     # are local to this shot and follow first appearance in its actual inputs.
     aliases = {key.lower(): tag for key, tag in subjects.items()}
-    body.append(re.sub(r"\bperformer [0-9]+\b", lambda m: aliases.get(m[0].lower(), m[0]), action, flags=re.I))
+    action = re.sub(r"\bperformer [0-9]+\b", lambda m: aliases.get(m[0].lower(), m[0]), action, flags=re.I)
+    if direction := _listener_direction(shot, subjects, action):
+        body.append(direction)
+    voiceover = any(line.delivery != "dialogue" for line in shot.dialogues)
+    if voiceover:
+        # A conditional or remembered event in narration is not a blocking cue.
+        # Keep this before line_cue=start, even if the shot opens with speech.
+        body.append("Narration and thoughts are audio only. Show only the directed visible action. "
+                    "Never act out events mentioned only in the voiceover.")
+        if shot.kind == "cutaway":
+            body.append("Keep props in their established positions unless the visual direction moves them. "
+                        "No hands, figures or reflections of people enter the empty frame.")
+    action_start = len(body)
+    body.append(action)
     if not shot.dialogues:
         body.append("No speech or narration.")
-    elif any(line.delivery != "dialogue" for line in shot.dialogues):
-        body.append("Deliver the lines once, in order. Voiceovers are audio only. Never add a person, "
-                    "cut to a speaker or animate lips for a voiceover.")
-        if not shot.offscreen and any(line.delivery == "dialogue" for line in shot.dialogues):
+    elif offscreen or voiceover:
+        body.append("Deliver the lines once, in order. Never add a person, cut to a speaker "
+                    "or animate lips for a voiceover.")
+        if shot.kind != "cutaway" and voiceover:
+            body.append("Only the audience hears narration or inner monologue. "
+                        "Continue the staged action without reacting to those words.")
+        if not offscreen and any(line.delivery == "dialogue" for line in shot.dialogues):
             body.append("Only the actor speaking an on-camera line moves their lips during that line.")
     else:
         body.append("Deliver the lines once, in order. Only the current speaker articulates the words.")
@@ -305,21 +385,23 @@ def _prompt(spec: ColabOneShortDramaSpec, shot: ColabOneShortDramaShot) -> str:
         language = {"zh": "Chinese", "en": "English", "ja": "Japanese"}[line.language]
         voice = f" ({line.emotion_prompt})" if line.emotion_prompt else ""
         who = f"{subjects.get(name, name)} (S{speaker_id})"
-        spoken = f"<d>[{language}] {line.text_primary}</d>"
+        text, readings = _speech_text(line)
+        voice += readings
+        spoken = f"<d>[{language}] {text}</d>"
         if narrator:
             speech = (f"An unseen external narrator (S{speaker_id}){voice} delivers a voiceover, {spoken} "
                       "while all visible lips remain closed.")
         elif line.delivery == "inner":
             speech = (f"Inner monologue in the voice of {who}{voice}, heard only as a private voiceover, "
                       f"{spoken} while all visible lips remain closed.")
-        elif shot.offscreen:
+        elif offscreen:
             speech = f"{who}{voice} says in an off-screen voiceover: {spoken} while all visible lips remain closed."
         else:
             speech = f"{who} speaks{voice}, {spoken}"
         # Ref2VA and base both read in playback order. A warning delivered
         # after the description of the reaction can land after everyone ducks.
         if index == 0 and shot.line_cue == "start":
-            body.insert(action_start, f"At the very first frame, {speech} The action begins on the first syllable.")
+            body.insert(action_start, f"At the very first frame, {speech}")
         elif index == 0 and shot.line_cue == "after":
             body.append(f"As the main movement settles, {speech}")
         else:
@@ -546,8 +628,8 @@ def _approved_draft(cache: Path, spec: ColabOneShortDramaSpec, shot: ColabOneSho
     if draft.is_file() and not draft.is_symlink() and draft.stat().st_size:
         return draft
     if (shot.line_cue or shot.motion_sheets or shot.continue_previous
-            or any(line.delivery != "dialogue" for line in shot.dialogues)):
-        # Legacy keys omit timing, motion, continuity and per-line voiceover direction.
+            or any(line.readings or line.delivery != "dialogue" for line in shot.dialogues)):
+        # Legacy keys omit timing, motion, continuity, voiceovers and readings.
         return None
     # Older clients also sampled text-only shots with the reference checkpoint.
     # Legacy clips may supply approved sound, never replace a new render.
@@ -1160,8 +1242,12 @@ class ColabOneShortDramaRunner:
                         )
                     )
             else:
-                if params_meta:
-                    base_run_config["params"] = params_meta
+                # Even without subtitle cues the file needs explicit provenance.
+                # A filename alone cannot prove that a frame is safe to reuse.
+                base_run_config["artifact_role"] = "clean_master"
+                base_run_config["params"] = {
+                    **params_meta, "artifact_role": "clean_master", "subtitle_burned_in": False,
+                }
                 records.append(
                     self.comfy.store.save_output_file(
                         src_path=result, workflow_id=wf["id"], workflow_name=wf["name"],

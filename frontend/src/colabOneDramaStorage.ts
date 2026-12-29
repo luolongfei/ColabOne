@@ -1,3 +1,4 @@
+import { colabOneDramaBoardMedia } from "./colabOneDramaBoards";
 import {
   colabOneDramaId,
   type ColabOneDramaDesk,
@@ -10,13 +11,14 @@ import {
   type ColabOneDramaSubtitleStyle,
 } from "./colabOneDramaSubtitles";
 
-function photoKeys(desk: ColabOneDramaDesk) {
+export function colabOneDramaPhotoKeys(desk: ColabOneDramaDesk) {
   const keys = new Set(desk.library.flatMap((role) => role.photos));
   function include(plan: ColabOneDramaPlan) {
     if (plan.subtitles?.style.customFontKey)
       keys.add(plan.subtitles.style.customFontKey);
     if (plan.cardStyle?.customFontKey) keys.add(plan.cardStyle.customFontKey);
     for (const role of plan.roles) for (const key of role.photos) keys.add(key);
+    for (const key of colabOneDramaBoardMedia(plan)) keys.add(key);
     for (const shot of plan.shots) {
       for (const key of [
         shot.image,
@@ -29,6 +31,7 @@ function photoKeys(desk: ColabOneDramaDesk) {
   }
   for (const project of desk.projects) {
     include(project);
+    if (project.pendingLinks) include(project.pendingLinks.plan);
     for (const version of project.versions) include(version.plan);
   }
   return keys;
@@ -90,7 +93,7 @@ export class ColabOneDramaStorage {
       tx.onabort = () => fail(tx.error);
       // Keep every version restorable. A cancelled cast edit never goes to disk.
       const store = tx.objectStore("photos");
-      const required = photoKeys(data);
+      const required = colabOneDramaPhotoKeys(data);
       const shelf = tx.objectStore("desk");
       shelf.put(data, "active");
       // Commit the receipt with the edit list and every photo. A later delete

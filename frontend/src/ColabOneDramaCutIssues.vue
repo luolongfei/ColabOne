@@ -20,7 +20,9 @@ const labels = computed(() =>
           ? "定妆照"
           : `第 ${current.value.matchIndex + 1} 镜起幅`,
       ]
-    : ["跳变前", "疑似闪帧", "恢复后"],
+    : current.value?.kind === "internal"
+      ? ["切换前一帧", "构图变化", "后三帧", "定妆照"]
+      : ["跳变前", "疑似闪帧", "恢复后"],
 );
 function jump(issue: ColabOneDramaCutIssue, i: number) {
   selected.value = i;
@@ -33,13 +35,13 @@ function jump(issue: ColabOneDramaCutIssue, i: number) {
     <div class="co-cut-actions">
       <button
         v-for="(issue, i) in issues"
-        :key="issue.shotId"
+        :key="`${issue.shotId}-${issue.kind}-${issue.seconds}`"
         class="co-btn co-small"
         type="button"
         :aria-pressed="current === issue"
         @click="jump(issue, i)"
       >
-        第 {{ issue.index + 1 }} 镜
+        第 {{ issue.index + 1 }} 镜 · {{ issue.seconds.toFixed(2) }} 秒
       </button>
     </div>
     <div aria-live="polite">

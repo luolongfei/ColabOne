@@ -1,4 +1,10 @@
 import { colabOneStageRead } from "./colabOneDramaStage";
+import {
+  colabOneDramaBoardMedia,
+  colabOneDramaBoardRemapSource,
+  type ColabOneDramaBoards,
+} from "./colabOneDramaBoards";
+import { colabOneDramaReadings } from "./colabOneDramaReadings";
 import { colabOneDramaLineDelivery } from "./colabOneDramaSpeech";
 import { colabOneDramaMotionAnchors, colabOneDramaMotionData } from "./colabOneDramaMotion";
 import {
@@ -75,6 +81,12 @@ export function colabOneDramaFile(
   if (plan.subtitles?.cues)
     plan.subtitles.cues = colabOneCleanDramaCues(plan.subtitles.cues);
   const keys = new Set(plan.roles.flatMap((r) => r.photos));
+  if (plan.boards) {
+    const shots = new Set(plan.shots.filter((s) => s.kind !== "card").map((s) => s.id));
+    for (const key of Object.keys(plan.boards.shots))
+      if (!shots.has(key)) delete plan.boards.shots[key];
+    for (const key of colabOneDramaBoardMedia(plan)) keys.add(key);
+  }
   if (plan.subtitles?.style.customFontKey)
     keys.add(plan.subtitles.style.customFontKey);
   if (plan.cardStyle?.customFontKey) keys.add(plan.cardStyle.customFontKey);
@@ -121,6 +133,11 @@ export function colabOneDramaFile(
     }
   }
   for (const [i, shot] of plan.shots.entries()) {
+    for (const line of shot.lines) {
+      const readings = colabOneDramaReadings(line.text, line.readings);
+      if (readings) line.readings = readings;
+      else delete line.readings;
+    }
     if (shot.stage) {
       try {
         colabOneStageRead(shot.stage);
@@ -449,13 +466,16 @@ export async function colabOneOpenDramaFile(
       lines: rows(s.lines, 8).map((raw) => {
         const line = record(raw);
         const delivery = colabOneDramaLineDelivery(line.delivery);
+        const body = text(line.text, 1200);
+        const readings = colabOneDramaReadings(body, line.readings);
         return {
           id: colabOneDramaId(),
           who: delivery === "narration" ? "" : actor(line.who),
           ...(delivery !== "dialogue" && { delivery }),
-          text: text(line.text, 1200),
+          text: body,
           mood: text(line.mood, 240),
           keep: line.keep === true,
+          ...(readings && { readings }),
         };
       }),
       image: s.image ? photo(s.image) : "",
@@ -478,6 +498,9 @@ export async function colabOneOpenDramaFile(
         source: text(motion.source, 64000),
         enabled: motion.enabled,
         ...(motion.generated === true && { generated: true }),
+        ...(motion.generated === true && motion.composition !== undefined && {
+          composition: id(motion.composition),
+        }),
       };
       // Remap approved anchors with the imported photos. Never turn a
       // previously mismatched guide into an approved one during import.
@@ -537,6 +560,39 @@ export async function colabOneOpenDramaFile(
     }
     return shot;
   });
+  if (raw.boards !== undefined) {
+    const b = record(raw.boards);
+    check(b.version === 1);
+    const boards: ColabOneDramaBoards = {
+      version: 1, seriesId: id(b.seriesId), sets: {}, shots: {},
+    };
+    for (const group of ["sets", "shots"] as const) {
+      const entries = Object.entries(record(b[group]));
+      check(entries.length <= (group === "shots" ? 64 : 1024));
+      for (const [key, item] of entries) {
+        if (group === "shots") check(shots.has(id(key)));
+        else check(key.length <= 320 && /^(?:scene:|unnamed:).+$/u.test(key));
+        const cell = record(item);
+        const image = photo(cell.image);
+        boards[group][key] = {
+          image,
+          source: typeof cell.source === "string" ? text(cell.source, 128000) : "",
+          ...(cell.approved === cell.image && { approved: image }),
+        };
+      }
+    }
+    // Translate immutable IDs only after loading all media, including the
+    // set shared by several shots. Do not recompute a signature from current
+    // edits, which would accidentally approve a stale or unknown picture.
+    const ids = new Map([...mapping, ...videos]);
+    for (const entry of [...Object.values(boards.sets), ...Object.values(boards.shots)])
+      entry.source = colabOneDramaBoardRemapSource(entry.source, ids);
+    project.boards = boards;
+  }
+  for (const shot of project.shots) {
+    if (shot.motion?.composition)
+      shot.motion.composition = mapping.get(shot.motion.composition) ?? "changed";
+  }
   if (project.subtitles?.cues?.length && !project.subtitles.cuesSignature) {
     project.subtitles.cuesSignature = colabOneDramaSubtitlePlanSignature(project);
   }

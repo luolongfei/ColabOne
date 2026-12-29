@@ -625,6 +625,23 @@ def test_runner_draft_final_and_repackage_multi_artifact_delivery(tmp_path, monk
     parsed = colabone_parse_drama_ass_timeline(ass_text)
     assert parsed is not None and parsed["alignment_source"] == "manual"
 
+    # Removing subtitles should leave explicit evidence for clean retake frames.
+    bare_ep = {k: v for k, v in draft_ep.items() if k != "subtitles"}
+    t4 = _FakeTask()
+    t4.id = "task-clean-4"
+    bare, = runner.run(
+        t4,
+        wf,
+        WorkflowRunRequest(
+            workflow_id="short-drama-h3",
+            overrides={"pipeline.episode_json": json.dumps(bare_ep, ensure_ascii=False)},
+        ),
+    )
+    assert h3_calls == 2
+    assert bare["run_config"]["artifact_role"] == "clean_master"
+    assert bare["run_config"]["params"]["subtitle_burned_in"] is False
+    assert final_records[0]["run_config"]["params"]["subtitle_burned_in"] is True
+
 
 def test_repackage_only_reencodes_changed_title_card_without_gpu_reshoot(tmp_path, monkeypatch):
     store = ColabOneComfyWorkflowStore(tmp_path / "root", builtin_templates=[])

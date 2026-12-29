@@ -21,22 +21,31 @@ const props = defineProps<{
   ) => Promise<{ url: string; release: () => void }>;
   portraits: (index: number) => string[];
 }>();
-const emit = defineEmits<{ draft: []; jump: [index: number] }>();
+const emit = defineEmits<{
+  draft: [];
+  jump: [index: number, seconds?: number];
+}>();
 const approved = ref(false);
 const checking = ref(false);
 const retry = ref(0);
 const progress = ref(0);
+const coverage = ref("");
 const unavailable = ref(false);
 const issues = ref<ColabOneDramaCutIssue[]>([]);
 
 watch(
-  [() => props.source, retry],
+  [
+    () => props.source,
+    retry,
+    () => JSON.stringify(props.shots.map((s) => [s.id, s.kind, s.seconds])),
+  ],
   async ([id], _, cleanup) => {
     approved.value = false;
     issues.value = [];
     unavailable.value = false;
     progress.value = 0;
-    checking.value = props.shots.length > 1;
+    coverage.value = "";
+    checking.value = props.shots.some((s) => s.kind !== "card");
     if (!checking.value) return;
     const abort = new AbortController();
     cleanup(() => abort.abort());
@@ -52,6 +61,9 @@ watch(
           if (!signal.aborted) progress.value = done;
         },
         props.portraits,
+        (full) => {
+          if (!signal.aborted) coverage.value = full ? "连续解码" : "间隔抽帧";
+        },
       );
       if (!signal.aborted) issues.value = found;
     } catch {
@@ -119,8 +131,10 @@ defineExpose({ ready: computed(() => eligible.value && approved.value) });
     <div class="co-row co-between">
       <strong>初剪验收 · 480P</strong>
       <span role="status" class="co-hint">
-        <template v-if="checking"
-          >正在核对镜头衔接 · {{ progress }} / {{ shots.length }}</template
+        <template v-if="checking && !coverage">正在读取初剪画面</template>
+        <template v-else-if="checking"
+          >{{ coverage }} · 正在核对镜内变化和镜头衔接 · {{ progress }} /
+          {{ shots.length }}</template
         >
         <template v-else-if="unavailable"
           >无法自动核对，请手动逐镜查看
@@ -134,10 +148,11 @@ defineExpose({ ready: computed(() => eligible.value && approved.value) });
           </button>
         </template>
         <template v-else-if="issues.length"
-          >发现 {{ issues.length }} 处疑似跳帧或重复起幅</template
+          >{{ coverage }} · 发现
+          {{ issues.length }} 处疑似跳切、闪帧或重复起幅</template
         >
-        <template v-else-if="shots.length > 1"
-          >抽帧未发现明显跳帧或重复起幅</template
+        <template v-else-if="shots.some((s) => s.kind !== 'card')"
+          >{{ coverage }} · 未发现明显跳切、闪帧或重复起幅</template
         >
       </span>
     </div>
@@ -153,8 +168,9 @@ defineExpose({ ready: computed(() => eligible.value && approved.value) });
       <ColabOneDramaCutIssues
         v-if="issues.length"
         :issues="issues"
-        @jump="(issue) => emit('jump', issue.index)"
+        @jump="(issue) => emit('jump', issue.index, issue.seconds)"
       />
+      <slot v-if="!checking" name="neighbors" />
       <div v-if="unresolved.length" class="co-row co-gap">
         <span class="co-hint"
           >有 {{ unresolved.length }} 镜待复核，请重拍或核对后标为选用</span

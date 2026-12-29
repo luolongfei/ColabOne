@@ -13,9 +13,16 @@ import {
   colabOneStageShots,
   colabOneStageDefault,
   colabOneStageInput,
+  colabOneStagePictures,
   colabOneStageDecision,
   colabOneStageRead,
 } from "./colabOneDramaStage";
+import {
+  colabOneDramaApproveBoard,
+  colabOneDramaBoards,
+  colabOneDramaBoardTasks,
+  colabOneDramaSetBoard,
+} from "./colabOneDramaBoards";
 import { colabOneDramaFile, colabOneOpenDramaFile } from "./colabOneDramaFile";
 import {
   colabOneDramaMotionIssue,
@@ -88,6 +95,86 @@ function setup() {
     );
   return { plan, host, shot, media, ac, payload };
 }
+it("只在单镜主动看图时发送指定首尾帧，文字和批量预演不附素材", async () => {
+  const { host, shot } = setup();
+  shot.firstFrame = "head";
+  shot.lastFrame = "tail";
+  const write = vi.fn(async (..._args: unknown[]) => written);
+  await colabOneStageShots({ ...host, write }, "auto");
+  expect(write.mock.calls[0]).toHaveLength(1);
+  await expect(
+    colabOneStageShots({ ...host, write }, { revision: "", guided: true }),
+  ).rejects.toThrow("逐镜");
+  await colabOneStageShots(
+    { ...host, write },
+    { revision: "手托盒底", guided: true },
+    0,
+  );
+  expect(write.mock.calls[1][1]).toEqual({ first: "head", last: "tail" });
+  expect(JSON.stringify(write.mock.calls[1])).not.toContain("private");
+  expect(shot.motion?.enabled).toBe(false);
+});
+it("复用已确认的构图，冲突时保留原预演，换构图后重审", async () => {
+  const { host, plan, shot, media } = setup();
+  plan.boards = colabOneDramaBoards();
+  const opts = { revision: "", guided: true };
+  expect(colabOneStagePictures(shot, plan)).toEqual({});
+  for (const i of [0, 1]) {
+    const task = () => colabOneDramaBoardTasks(plan)[i];
+    colabOneDramaSetBoard(plan, task(), "pic" + i);
+    media["pic" + i] = "data:image/webp;base64," + btoa("pic" + i);
+    colabOneDramaApproveBoard(plan, task());
+  }
+  expect(colabOneStagePictures(shot, plan)).toEqual({ composition: "pic1" });
+  await expect(
+    colabOneStageShots(
+      { ...host, write: async () => ({ conflict: "同一串钥匙数量不同" }) },
+      opts,
+      0,
+    ),
+  ).rejects.toThrow("钥匙数量不同");
+  expect(host.render).not.toHaveBeenCalled();
+  const write = vi.fn(async (..._args: unknown[]) => written);
+  host.render.mockRejectedValueOnce(
+    new Error("白模手部穿模，第 42 帧 触到盒侧"),
+  );
+  await colabOneStageShots({ ...host, write }, opts, 0);
+  expect(write.mock.calls.map((x) => x[1])).toEqual([
+    { composition: "pic1" },
+    { composition: "pic1" },
+  ]);
+  shot.motion!.enabled = true;
+  const { project } = await colabOneOpenDramaFile(
+    colabOneDramaFile(plan, media),
+    new Set(),
+    [],
+  );
+  const copy = project.shots[0];
+  expect(copy.motion?.composition).toEqual(
+    project.boards!.shots[copy.id].image,
+  );
+  expect(colabOneDramaMotionIssue(copy, project)).toBe("");
+  project.boards!.shots[copy.id].image = "another";
+  expect(colabOneDramaMotionIssue(copy, project)).toContain("构图");
+});
+it("等待期间调换首帧即丢弃旧调度，不回退到文字猜测", async () => {
+  const { host, shot } = setup();
+  const opts = { revision: "", guided: true };
+  const write = vi.fn(async () => {
+    shot.firstFrame = "new";
+    return written;
+  });
+  await expect(colabOneStageShots({ ...host, write }, opts, 0)).rejects.toThrow(
+    "请先确认",
+  );
+  expect(write).not.toHaveBeenCalled();
+  shot.firstFrame = "old";
+  await expect(colabOneStageShots({ ...host, write }, opts, 0)).rejects.toThrow(
+    "参考图已变化",
+  );
+  expect(host.render).not.toHaveBeenCalled();
+});
+
 it("classifies a storyboard without giving the model access to images or execution paths", () => {
   const { shot, plan } = setup();
   const base = colabOneStageDefault(shot, plan);
@@ -176,9 +263,13 @@ it.each(["preset", "script"])(
     await colabOneStageShots(
       kind === "script" ? { ...host, write: async () => written } : host,
     );
-    expect(colabOneDramaVisual(shot, plan).visual_prompt).not.toContain("blue =");
+    expect(colabOneDramaVisual(shot, plan).visual_prompt).not.toContain(
+      "blue =",
+    );
     shot.motion!.enabled = true;
-    expect(colabOneDramaVisual(shot, plan).visual_prompt).toContain("blue = 林, amber = 杜");
+    expect(colabOneDramaVisual(shot, plan).visual_prompt).toContain(
+      "blue = 林, amber = 杜",
+    );
     const key = JSON.parse(shot.motion!.source);
     expect(key.pop()).toEqual([1, 2]);
     plan.roles.unshift({ ...plan.roles[0], name: "陈", id: "opening" });
@@ -188,7 +279,9 @@ it.each(["preset", "script"])(
     const oldClip = shot.motion!.key;
     for (const old of [key, [...key, [1, 2]]]) {
       shot.motion!.source = JSON.stringify(old);
-      expect(colabOneDramaVisual(shot, plan).visual_prompt).not.toContain("blue =");
+      expect(colabOneDramaVisual(shot, plan).visual_prompt).not.toContain(
+        "blue =",
+      );
       expect(colabOneDramaStageReady(shot, plan)).toBe(false);
       expect(payload).toThrow(/旧版白模未分指/);
     }
@@ -213,9 +306,12 @@ it("requires rechecking the hands after a plate or continuation changes, includi
   media.plate = "data:image/png;base64,YWJj";
   media.end = "data:image/png;base64,ZGVm";
   expect(payload).toThrow(/首尾帧或接拍/);
-  const reopen = () => colabOneOpenDramaFile(colabOneDramaFile(plan, media), new Set(), []);
+  const reopen = () =>
+    colabOneOpenDramaFile(colabOneDramaFile(plan, media), new Set(), []);
   const pending = (await reopen()).project;
-  expect(colabOneDramaMotionIssue(pending.shots[0], pending)).toContain("重新确认");
+  expect(colabOneDramaMotionIssue(pending.shots[0], pending)).toContain(
+    "重新确认",
+  );
   shot.motion!.anchors = colabOneDramaMotionAnchors(shot);
   expect(payload().shots[0].motion_video).toBe(media.render1);
   const approved = (await reopen()).project;
@@ -550,22 +646,30 @@ it("respects the writer's skip and does not interpret a broken reply as a preset
 it.each(["白模手部穿模", "白模接触落空"])(
   "returns %s to the writer once and holds the repaired shot for review",
   async (reason) => {
-  const { host, shot, plan, payload } = setup();
-  const previous = { ...shot, id: "prior", desc: "林双手护住花枝。", firstFrame: "private-photo" };
-  plan.shots.unshift(previous);
-  const input = colabOneStageInput(shot, plan);
-  expect(input.previousShot?.description).toBe(previous.desc);
-  expect(JSON.stringify(input)).not.toContain("private-photo");
-  previous.scene = "另一地点";
-  expect(colabOneStageInput(shot, plan).previousShot).toBeUndefined();
-  plan.shots.shift();
-  const write = vi.fn(async (_input: unknown) => written);
-  host.render.mockRejectedValueOnce(new Error(reason + "，第 25 帧（1.00 秒）角色 2 的左手食指与 Stem 相交"));
-  await colabOneStageShots({ ...host, write });
-  expect(write).toHaveBeenCalledTimes(2);
-  expect(write.mock.calls[1][0]).toMatchObject({
-    diagnostic: expect.stringContaining("角色 2 的左手食指"),
-  });
-  expect(shot.motion?.enabled).toBe(false);
-  expect(payload).toThrow(/预览并确认/);
-});
+    const { host, shot, plan, payload } = setup();
+    const previous = {
+      ...shot,
+      id: "prior",
+      desc: "林双手护住花枝。",
+      firstFrame: "private-photo",
+    };
+    plan.shots.unshift(previous);
+    const input = colabOneStageInput(shot, plan);
+    expect(input.previousShot?.description).toBe(previous.desc);
+    expect(JSON.stringify(input)).not.toContain("private-photo");
+    previous.scene = "另一地点";
+    expect(colabOneStageInput(shot, plan).previousShot).toBeUndefined();
+    plan.shots.shift();
+    const write = vi.fn(async (_input: unknown) => written);
+    host.render.mockRejectedValueOnce(
+      new Error(reason + "，第 25 帧（1.00 秒）角色 2 的左手食指与 Stem 相交"),
+    );
+    await colabOneStageShots({ ...host, write });
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write.mock.calls[1][0]).toMatchObject({
+      diagnostic: expect.stringContaining("角色 2 的左手食指"),
+    });
+    expect(shot.motion?.enabled).toBe(false);
+    expect(payload).toThrow(/预览并确认/);
+  },
+);

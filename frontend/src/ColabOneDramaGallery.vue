@@ -11,6 +11,7 @@ import {
   colabOneDramaChosenViews,
   colabOneDramaMinimumRefs,
   colabOneDramaRefs,
+  type ColabOneDramaPlan,
   type ColabOneDramaRole,
   type ColabOneDramaShot,
 } from "./colabOneShortDrama";
@@ -20,6 +21,7 @@ import {
   colabOneDramaPreferNeutral,
 } from "./colabOneDramaViews";
 const props = defineProps<{
+  plan?: ColabOneDramaPlan;
   roles: ColabOneDramaRole[];
   photos: Record<string, string>;
   initial?: string;
@@ -61,7 +63,7 @@ const used = computed(
   () =>
     new Set(
       props.shot
-        ? colabOneDramaRefs(props.shot, props.roles)
+        ? colabOneDramaRefs(props.shot, props.roles, props.plan)
             .filter((r) => r.name === role.value?.name)
             .map((r) => r.photo)
         : [],
@@ -106,7 +108,7 @@ const alternatives = computed(() => {
   delete views[who.id];
   delete priority[who.id];
   const auto = { ...sh, views, priority };
-  const slots = colabOneDramaRefs(auto, props.roles).filter(
+  const slots = colabOneDramaRefs(auto, props.roles, props.plan).filter(
     (ref) => ref.name === who.name,
   ).length;
   const neutral = colabOneDramaNeutralViews(auto, who);
@@ -177,7 +179,7 @@ function apply(keys: string[], priority?: string) {
   else delete views[who.id];
   if (
     keys.length > chosen.value.length &&
-    colabOneDramaMinimumRefs({ ...sh, views }, props.roles) > 9
+    colabOneDramaMinimumRefs({ ...sh, views }, props.roles, props.plan) > 9
   )
     return emit(
       "error",

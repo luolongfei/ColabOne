@@ -899,6 +899,7 @@ def test_comfy_run_route_uploads_inputs_saves_output_and_snapshot_hides_canvas_t
             "comfyui_short_drama_views",
             "comfyui_short_drama_line_cue",
             "comfyui_short_drama_narration",
+            "comfyui_short_drama_readings",
             "comfyui_short_drama_1080p",
             "comfyui_short_drama_score",
             "comfyui_short_drama_motion",

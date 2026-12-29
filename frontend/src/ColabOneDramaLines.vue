@@ -12,6 +12,7 @@ import {
   PhX,
 } from "@phosphor-icons/vue";
 import ColabOneDramaInsert from "./ColabOneDramaInsert.vue";
+import ColabOneDramaLineText from "./ColabOneDramaLineText.vue";
 import {
   colabOneDramaIsDialogue,
   colabOneDramaLineDelivery,
@@ -278,22 +279,12 @@ function moveLine(j: number, delta: -1 | 1) {
             </button>
           </div>
         </div>
-        <textarea
-          class="co-line-text"
-          :id="'co-drama-line-' + l.id"
-          rows="1"
-          aria-label="输入台词"
-          :placeholder="
-            '输入' + colabOneDramaLineTypes[l.delivery ?? 'dialogue']
-          "
-          maxlength="1200"
-          v-model="l.text"
-          @input="
-            added = '';
-            delete shot.music;
-            l.keep = true;
-          "
-          @blur="added = ''"
+        <ColabOneDramaLineText
+          :line="l"
+          :shot="shot"
+          @checkpoint="emit('checkpoint')"
+          @error="emit('error', $event)"
+          @edited="added = ''"
         />
       </div>
     </template>

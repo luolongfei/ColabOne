@@ -1,0 +1,4 @@
+interface:
+  display_name: "短剧分镜导演与审片"
+  short_description: "从剧本原文设计空景、构图、表演与白模，逐镜检查 H3 初剪"
+  default_prompt: "用 $colabone-direct-drama 按这份剧本安排场景、分镜与白模，核对表演和动作衔接，制作首版初剪。"

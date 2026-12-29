@@ -11,6 +11,7 @@ import {
   colabOneStageEligible,
   colabOneStageOptions,
   colabOneStagePair,
+  colabOneStagePictures,
 } from "./colabOneDramaStage";
 import {
   colabOneDramaMotionSource,
@@ -48,6 +49,12 @@ const approved = computed(
   () => rendered.value && stage.value?.use && !colabOneDramaMotionIssue(props.shot, props.plan),
 );
 const revision = ref("");
+const guidedLabels = computed(() => {
+  if (!eligible.value || !props.ai) return "";
+  const pictures = colabOneStagePictures(props.shot, props.plan);
+  return [pictures.first && "首帧", pictures.last && "尾帧", pictures.composition && "构图"]
+    .filter(Boolean).join("和");
+});
 const nextReview = computed(() =>
   colabOneNextDramaRehearsal(props.shot, props.plan),
 );
@@ -148,7 +155,11 @@ function use(on: boolean) {
   stage.value!.use = on;
   if (props.shot.motion?.generated) {
     props.shot.motion.enabled = on;
-    if (on) props.shot.motion.anchors = colabOneDramaMotionAnchors(props.shot);
+    if (on) {
+      props.shot.motion.anchors = colabOneDramaMotionAnchors(props.shot);
+      if (props.shot.motion.composition)
+        props.shot.motion.composition = props.shot.image || props.plan.boards?.shots[props.shot.id]?.image;
+    }
   }
 }
 </script>
@@ -198,7 +209,7 @@ function use(on: boolean) {
     <p v-else-if="eligible" class="co-hint">
       {{
         ai
-          ? "导演会按分镜写脚本，仅发送分镜文字。"
+          ? "默认只发分镜文字。需要核对手位和道具时，可在下方选择看图预演。"
           : "按分镜动作和摄影设置判断。"
       }}本机 Blender 渲染，确认后才用于拍摄。
     </p>
@@ -220,6 +231,15 @@ function use(on: boolean) {
       <button class="co-btn co-small" @click="emit('stage', { revision })">
         {{ stage?.notes ? "改写并预演" : "编写并预演" }}
       </button>
+      <template v-if="guidedLabels">
+        <p class="co-hint">
+          看图预演会额外把本镜{{ guidedLabels }}发给已配置的文字服务，核对动作、道具和机位。需要支持图像输入，可能计费。脚本校验未通过时可随图重试一次。
+        </p>
+        <button type="button" class="co-btn co-small" @click="emit('stage', { revision, guided: true })">
+          看图编排本镜
+        </button>
+      </template>
+      <p v-else class="co-hint">先确认本镜构图或指定首尾帧，即可看图预演。</p>
     </details>
     <template v-if="stage && layout">
       <p v-if="!fresh" class="co-hint">分镜已修改，请重新判断本镜。</p>

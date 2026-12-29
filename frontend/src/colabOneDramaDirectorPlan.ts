@@ -198,7 +198,7 @@ function bindShot(
     if (prior) line.id = prior.id;
     line.keep = prior?.keep || plan.story.includes(line.text);
   }
-  if (colabOneDramaMinimumRefs(shot, plan.roles) > 9)
+  if (colabOneDramaMinimumRefs(shot, plan.roles, plan) > 9)
     throw new Error(label + "保留指定参考图后超出 9 张，请拆镜或调整选图。");
   return shot;
 }

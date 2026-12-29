@@ -26,6 +26,31 @@ func checkColabOneDramaPostProductionPrompt(t *testing.T, system string) {
 	}
 }
 
+// Assert against the assembled provider request in all three visual modes.
+// A useful cue in the director alone is lost on per-shot retranslations.
+func checkColabOneDramaPerformancePrompt(t *testing.T, system string) {
+	t.Helper()
+	for _, cue := range []string{
+		"action 要能独立拍摄", "可见的固定参照物", "动机落实为可拍的选择",
+		"听到关键语意或看见变化后", "不在揭示前预知", "不按每句话点头打拍",
+		"允许沉默、静止和克制", "不要堆叠微表情", "支撑脚、重心转移",
+		"物件随承重手移动", "环境变化", "变化后保持新状态",
+		"隔玻璃可见不代表已开", "若下镜才开启", "藏物露出前只描写遮挡面",
+		"主观镜头（POV）", "近景保留其肩背", "机位在哪侧", "移焦不穿窗",
+		"反光面内对应原物", "禁止在两侧复制人物或陈设", "不写画外观察者",
+		"其他人听不见独白和旁白", "不据此安排反应",
+	} {
+		if !strings.Contains(system, cue) {
+			t.Errorf("missing performance or spatial direction %q", cue)
+		}
+	}
+	for _, conflict := range []string{"镜内角色仅以神态回应", "旁白或内心独白期间，用眼神、手或相关物件表现反应", "每镜一个连贯动作"} {
+		if strings.Contains(system, conflict) {
+			t.Errorf("unexpected mandatory action %q", conflict)
+		}
+	}
+}
+
 func TestColabOneShortDramaDirector(t *testing.T) {
 	input := `{"story":"雨后重逢","cast":[{"name":"林安","id":"a","personality":"冷静克制"}]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +83,18 @@ func TestColabOneShortDramaDirector(t *testing.T) {
 		}
 		if len(req.Messages) > 0 {
 			checkColabOneDramaPostProductionPrompt(t, req.Messages[0].Content)
+			checkColabOneDramaPerformancePrompt(t, req.Messages[0].Content)
+			for _, cue := range []string{
+				"中文定场依据", "同一场次逐字沿用场景名称", "在 continuity 固定",
+				"setup.lighting", "无人场景图", "不要为定场另加镜头", "中文构图参考",
+				"frame 定景别", "setup.angle", "setup.composition", "setup.blocking", "不在起幅提前展示动作结果",
+				"供白模预演", "不返回额外图像字段", "静止镜头写应保持的关系",
+				"门窗开度、闩锁", "藏露状态", "不选要求第二人的机位", `空镜和字幕填 "cast":[]`,
+			} {
+				if !strings.Contains(req.Messages[0].Content, cue) {
+					t.Errorf("missing editable scene or composition instruction %q", cue)
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
@@ -105,7 +142,10 @@ func TestColabOneShortDramaSingleDirection(t *testing.T) {
 				return
 			}
 			checkColabOneDramaPostProductionPrompt(t, req.Messages[0].Content)
+			checkColabOneDramaPerformancePrompt(t, req.Messages[0].Content)
 			for _, want := range []string{"禁止改写剧情", "350 至 500", "定妆只约束人物", "起幅", "对白原文或翻译", "offscreen",
+				"previous_continuity", "next_continuity", "没有最低字数", "场景图用于固定空间关系与光向", "构图参考 composition",
+				"指定人物和道具的相对位置", "实际动作", "不能因构图参考而冻结姿势",
 				"setup.pace", "0.6 秒内", "action_hint", "previous_props", "setup.propContinuity", "setup.retakeIssues",
 				"身体接触不添加道具", "容器与内容物分开跟踪", "允许自然遮挡或出画",
 				"区分视线和身体动作", "问话结束前接方仍未碰到物品",
@@ -183,6 +223,10 @@ func TestColabOneShortDramaFrameInference(t *testing.T) {
 				t.Error("missing timing, keyframe or direction instructions for frame inference")
 			}
 			checkColabOneDramaPostProductionPrompt(t, system)
+			checkColabOneDramaPerformancePrompt(t, system)
+			if !strings.Contains(system, "首尾相近可维持原状") || !strings.Contains(system, "构图参考 composition") {
+				t.Error("frame inference must permit stillness and separate framing from keyframes")
+			}
 			var parts []struct {
 				Type, Text string
 				Image      map[string]string `json:"image_url"`
@@ -278,7 +322,14 @@ func TestColabOneBlockingTextOnly(t *testing.T) {
 	}
 }
 func TestColabOneChoreographyTextOnly(t *testing.T) {
-	for _, cue := range []string{"容器与取出的物件", "沿开口进入", "上镜道具的轮廓"} {
+	for _, cue := range []string{
+		"容器与取出的物件", "沿开口进入", "上镜道具的轮廓", "不把布景镜像翻转",
+		"缺少对白时机时不猜台词", "触发与反应", "静听可保持原姿",
+		"锁住世界坐标", "接稳后才随接方移动", "持续持物可全程不松手",
+		"让掌心距杆轴", "仍用 touch 核对实际接触",
+		"门窗沿用开度", "相机留在观察者一侧", "不为表现倒影另建人物",
+		"不为检查替换为握手", "不额外安排低头", "不强制每镜停顿",
+	} {
 		if !strings.Contains(colabOneDramaChoreography, cue) {
 			t.Errorf("missing prop continuity direction %q", cue)
 		}

@@ -3,11 +3,13 @@ import { computed } from "vue";
 import {
   colabOneDramaCast,
   colabOneDramaRefs,
+  type ColabOneDramaPlan,
   type ColabOneDramaRole,
   type ColabOneDramaShot,
 } from "./colabOneShortDrama";
 
 const props = defineProps<{
+  plan?: ColabOneDramaPlan;
   shot: ColabOneDramaShot;
   roles: ColabOneDramaRole[];
   photos: Record<string, string>;
@@ -16,7 +18,7 @@ const props = defineProps<{
 // A cast list for the local rehearsal, never a composite image sent to H3.
 // Prefer a recognizable portrait among the actual views used for this shot.
 const people = computed(() => {
-  const selected = colabOneDramaRefs(props.shot, props.roles);
+  const selected = colabOneDramaRefs(props.shot, props.roles, props.plan);
   return colabOneDramaCast(props.shot).flatMap((id) => {
     const role = props.roles.find((r) => r.id === id);
     if (!role) return [];

@@ -15355,6 +15355,8 @@ async function openShortDramaStudio(
   finishCuts = false,
   score = false,
   narration = false,
+  boards: "new" | "legacy" | "generate" = "new",
+  readings = false,
 ) {
   const template = JSON.parse(
     fs.readFileSync(
@@ -15363,13 +15365,14 @@ async function openShortDramaStudio(
     ),
   ).templates.find((t: any) => t.id === "short-drama-h3");
   await mock(page, true);
-  const settings = { t: template, finishCuts, score, narration };
-  await page.evaluate(({ t, finishCuts, score, narration }) => {
+  const settings = { t: template, finishCuts, score, narration, boards, readings };
+  await page.evaluate(({ t, finishCuts, score, narration, boards, readings }) => {
     const w = window as any;
     const state = w.__state;
     state.workflows = [t];
     if (score) state.runtime.capabilities.push("comfyui_short_drama_score");
     if (narration) state.runtime.capabilities.push("comfyui_short_drama_narration");
+    if (readings) state.runtime.capabilities.push("comfyui_short_drama_readings");
     state.runtime.capabilities.push(
       "comfyui_short_drama_h3",
       "comfyui_short_drama_frames",
@@ -15380,6 +15383,7 @@ async function openShortDramaStudio(
       openai: {
         provider_id: "openai",
         prompt_ready: true,
+        image_ready: boards === "generate",
         configured: true,
         text_model: "test",
       },
@@ -15393,8 +15397,20 @@ async function openShortDramaStudio(
         req.action === "short_drama.create"
       ) {
         w.__calls.push(req);
+        if (["scene", "composition", "landing"].includes(req.payload.mode)) {
+          if (boards !== "generate") throw new Error("Unexpected image request");
+          const canvas = document.createElement("canvas");
+          canvas.width = 90;
+          canvas.height = 160;
+          const ctx = canvas.getContext("2d")!;
+          ctx.fillStyle = "hsl(" + w.__calls.length * 25 + " 55% 55%)";
+          ctx.fillRect(0, 0, 90, 160);
+          return JSON.stringify({ image: canvas.toDataURL() });
+        }
         if (req.payload.mode === "choreography")
           return JSON.stringify({ needed:false, reason:"保持原有表演" });
+        if (req.payload.mode === "choreography_stills")
+          return JSON.stringify({ conflict:"两张图中的窗轴方向不同" });
         if (req.payload.mode === "direction") {
           const input = JSON.parse(req.payload.input);
           return JSON.stringify({
@@ -15474,11 +15490,62 @@ async function openShortDramaStudio(
   const studio = page.getByTestId("short-drama-studio");
   await expect(studio.getByRole("heading", { name: "我的工程" })).toBeVisible();
   if (!create) return { studio, card };
-  await studio.getByRole("button", { name: "新建工程" }).click();
+  if (boards === "legacy") {
+    // Exercise the real pre-board file importer for tests of historical
+    // reference allocation and older productions with text-only actors.
+    await studio.getByLabel("选择短剧工程").setInputFiles({
+      name: "episode.colabone.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify({
+        format: "colabone.short-drama.v1",
+        plan: { id: "episode", title: "未命名短剧", story: "", style: "跟随参考图", format: "9:16", roles: [], shots: [] },
+        media: {},
+      })),
+    });
+  } else await studio.getByRole("button", { name: "新建工程" }).click();
   await expect(
     studio.getByRole("heading", { name: "选角与定妆" }),
   ).toBeVisible();
   return { studio, card };
+}
+
+async function approveShortDramaBoards(studio: import("@playwright/test").Locator) {
+  await studio.getByRole("button", { name: "补图与审图" }).click();
+  const panel = studio.getByRole("dialog", { name: "场景与分镜图" });
+  const files = await panel.locator(".co-board-entry").evaluateAll((entries) =>
+    entries.map((entry, i) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 90;
+      canvas.height = 160;
+      const ctx = canvas.getContext("2d")!;
+      ctx.fillStyle = "hsl(" + i * 57 + " 55% 55%)";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      return {
+        name: entry.getAttribute("title")!.split(" · ")[0] + ".png",
+        base64: canvas.toDataURL().split(",")[1],
+      };
+    }),
+  );
+  expect(files.length).toBeGreaterThanOrEqual(2);
+  await panel.getByLabel("批量选择场景与分镜图").setInputFiles(files.reverse().map((file) => ({
+    name: file.name, mimeType: "image/png", buffer: Buffer.from(file.base64, "base64"),
+  })));
+  await panel.getByRole("button", { name: "确认导入" }).click();
+  for (let i = 0; i < files.length; i++)
+    await panel.getByRole("button", { name: "确认这张" }).click();
+  await expect(panel.getByText("已确认 " + files.length + " / " + files.length)).toBeVisible();
+  await panel.getByRole("button", { name: "关闭审图" }).click();
+}
+
+async function addShortDramaPortrait(studio: import("@playwright/test").Locator) {
+  const chooser = studio.page().waitForEvent("filechooser");
+  await studio.getByText("上传角色照片").click();
+  await (await chooser).setFiles({
+    name: "portrait.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+  });
+  await expect(studio.getByText("参考图 · 1 张")).toBeVisible();
 }
 
 async function approveShortDramaDraft(studio: import("@playwright/test").Locator) {
@@ -15498,6 +15565,7 @@ async function shootShortDramaSample(
   await click("剧本对白");
   await studio.getByLabel("整段剧情").fill("候车室里空无一人。");
   await click("按原文分镜");
+  await approveShortDramaBoards(studio);
   await click("生成初剪");
   const choice = antSelect(studio, "成品规格");
   await expect(choice).toContainText("768P · H3 原画");
@@ -15508,6 +15576,163 @@ async function shootShortDramaSample(
     submit: studio.getByRole("button", { name: /确认初剪，制作正式版/ }),
   };
 }
+
+test("Short Drama Studio pins an approved composition without generating or sending another image", async ({ page }) => {
+  const { studio } = await openShortDramaStudio(page, true, true, true, false, "generate");
+  const click = (name: string) => studio.getByRole("button", { name, exact: true }).click();
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill("内景 · 花房 · 夜\n一枚花瓣沿着玻璃落下。");
+  await click("按原文分镜");
+  await approveShortDramaBoards(studio);
+  const counts = () => page.evaluate(() => (window as any).__calls
+    .filter((c: any) => c.action === "short_drama.create" || c.action === "comfyui.run").length);
+  const initial = await counts();
+  await click("分镜构图");
+  await click("将构图设为首帧");
+  await click("恢复为构图参考");
+  await click("将构图设为首帧");
+  await click("关闭审图");
+  await click("分镜构图");
+  await expect(studio.getByText(/本图已固定为首帧/)).toBeVisible();
+  await click("关闭审图");
+  expect(await counts()).toBe(initial);
+  await click("生成初剪");
+  await expect(studio.getByRole("region", { name: "初剪验收" })).toBeVisible();
+  const shot = await page.evaluate(() => JSON.parse((window as any).__calls
+    .find((r: any) => r.action === "comfyui.run").payload.overrides["pipeline.episode_json"]).shots[0]);
+  expect(shot.start_keyframe).toMatch(/^input:/);
+  expect(shot.end_keyframe).toBeUndefined();
+  expect(shot.scene_image).toBeUndefined();
+});
+
+test("Short Drama Studio reviews an optional closing pose separately and sends both approved frames", async ({ page }) => {
+  const { studio } = await openShortDramaStudio(page, true, true, true, false, "generate");
+  const click = (name: string) => studio.getByRole("button", { name, exact: true }).click();
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill("内景 · 茶室 · 日\n风吹开虚掩的窗。");
+  await click("按原文分镜");
+  await approveShortDramaBoards(studio);
+  await click("分镜构图");
+  const panel = studio.getByRole("dialog", { name: "场景与分镜图" });
+  await panel.getByText("补一张动作落幅", { exact: true }).click();
+  await panel.getByLabel("落幅要求").fill("窗扇已开至一半");
+  await click("生成落幅");
+  await expect(panel.getByText(/核对后再设为尾帧/)).toBeVisible();
+  await click("确认生成");
+  await expect(panel.getByRole("img", { name: "待确认的落幅" })).toBeVisible();
+  await click("放弃这张");
+  await expect(panel.getByText("已确认 2 / 2")).toBeVisible();
+  await click("生成落幅");
+  await click("确认生成");
+  await click("确认首尾帧");
+  await expect(panel.getByText("补一张动作落幅", { exact: true })).toHaveCount(0);
+  await click("关闭审图");
+  await click("生成初剪");
+  await expect(studio.getByRole("region", { name: "初剪验收" })).toBeVisible();
+  const result = await page.evaluate(() => {
+    const calls = (window as any).__calls;
+    return {
+      frames: calls.filter((r: any) => r.action === "short_drama.create" && r.payload.mode === "landing")
+        .map((r: any) => JSON.parse(r.payload.input).revision),
+      shot: JSON.parse(calls.find((r: any) => r.action === "comfyui.run").payload.overrides["pipeline.episode_json"]).shots[0],
+    };
+  });
+  expect(result.frames).toEqual(["窗扇已开至一半", "窗扇已开至一半"]);
+  expect(result.shot.start_keyframe).toMatch(/^input:/);
+  expect(result.shot.end_keyframe).toMatch(/^input:/);
+  expect(result.shot.end_keyframe).not.toBe(result.shot.start_keyframe);
+  expect(result.shot.scene_image).toBeUndefined();
+});
+
+test("Short Drama Studio sends only the reviewed picture after an explicit visual rehearsal request", async ({ page }) => {
+  const { studio } = await openShortDramaStudio(page, true, false, false, false, "generate");
+  await studio.getByRole("button", {name:"添加角色", exact:true}).click();
+  await studio.getByLabel("角色名", {exact:true}).fill("沈棠");
+  await addShortDramaPortrait(studio);
+  await studio.getByRole("button", {name:"保存并加入本剧",exact:true}).click();
+  await studio.getByRole("button", {name:"剧本对白",exact:true}).click();
+  await studio.getByLabel("整段剧情").fill("风吹开虚掩的窗，沈棠走近窗边。\n沈棠：风起了。");
+  await studio.getByRole("button", {name:"按原文分镜",exact:true}).click();
+  await approveShortDramaBoards(studio);
+  await studio.getByText(/白模预演与分拍审片/).click();
+  await studio.getByText("让 AI 为本镜写脚本", {exact:true}).click();
+  const requests = () => page.evaluate(() => (window as any).__calls
+    .filter((c:any)=>c.action==="short_drama.create" && c.payload.mode==="choreography_stills")
+    .map((c:any)=>c.payload));
+  expect(await requests()).toEqual([]);
+  await studio.getByRole("button", {name:"看图编排本镜",exact:true}).click();
+  await expect(studio.getByText(/两张图中的窗轴方向不同/).first()).toBeVisible();
+  const sent = await requests();
+  expect(sent).toHaveLength(1);
+  expect(Object.keys(sent[0].frames)).toEqual(["composition"]);
+  expect(sent[0].frames.composition).toMatch(/^data:image\//);
+  expect(sent[0].input).not.toContain("data:image");
+  expect(sent[0].images).toBeUndefined();
+});
+
+test("Short Drama Studio reviews a set and composition before H3 and reuses just the set next episode", async ({ page }) => {
+  const { studio } = await openShortDramaStudio(page, true, true, true, false, "generate");
+  const click = (name: string) => studio.getByRole("button", { name, exact: true }).click();
+  const panel = studio.getByRole("dialog", { name: "场景与分镜图" });
+  const calls = () => page.evaluate(() => (window as any).__calls
+    .filter((r: any) => r.action === "short_drama.create" && ["scene", "composition"].includes(r.payload.mode))
+    .map((r: any) => r.payload));
+  const script = "内景 · 茶室 · 日\n日光照在茶杯上。";
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill(script);
+  await click("按原文分镜");
+  await click("生成初剪");
+  await expect(panel).toBeVisible();
+  expect(await calls()).toEqual([]);
+  expect(await page.evaluate(() => (window as any).__calls
+    .some((r: any) => ["comfyui.input.upload", "comfyui.run"].includes(r.action)))).toBe(false);
+  const generate = async () => {
+    await panel.getByRole("button", { name: "批量补图 · 1 张" }).click();
+    await expect(panel.getByText(/服务可能计费/)).toBeVisible();
+    await click("确认生成");
+    await expect(panel.getByRole("button", { name: "确认这张" })).toBeEnabled();
+  };
+  await generate();
+  await expect(panel.getByRole("button", { name: "批量补图 · 0 张" })).toBeDisabled();
+  await click("确认这张");
+  await generate();
+  await click("确认这张");
+  await expect(panel.getByText("已确认 2 / 2")).toBeVisible();
+  const generated = await calls();
+  expect(generated.map((r: any) => r.mode)).toEqual(["scene", "composition"]);
+  expect(generated[0].images).toEqual([]);
+  expect(generated[1].image_roles[0]).toContain("空景");
+  expect(generated[1].images).toHaveLength(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(() => panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await click("放大当前图片");
+  await expect(panel.getByRole("button", { name: "收起大图" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 850 });
+  await click("关闭审图");
+  await studio.getByLabel("本镜画面").fill("茶杯静置，光线从桌面移过。");
+  await click("生成初剪");
+  await expect(panel).toBeVisible();
+  await click("沿用原图重新送审");
+  await click("确认这张");
+  await click("关闭审图");
+  await click("生成初剪");
+  await expect(studio.getByRole("region", { name: "初剪验收" })).toBeVisible();
+  const shot = await page.evaluate(() => JSON.parse((window as any).__calls
+    .find((r: any) => r.action === "comfyui.run").payload.overrides["pipeline.episode_json"]).shots[0]);
+  expect(shot.scene_image).toMatch(/^input:/);
+  expect(shot.start_keyframe).toBeFalsy();
+  expect(shot.cast_images).toEqual([]);
+  await studio.locator(".co-project").click();
+  await click("沿用本集开新一集");
+  await studio.getByLabel("整段剧情").fill(script);
+  await click("按原文分镜");
+  await click("补图与审图");
+  await expect(panel.getByText("已确认 1 / 2")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "批量补图 · 1 张" })).toBeEnabled();
+  expect(await calls()).toHaveLength(2);
+});
 
 test("Short Drama Studio adds narration without roles and keeps unsupported services from speaking it on screen", async ({ page }) => {
   const { studio } = await openShortDramaStudio(page);
@@ -15528,6 +15753,39 @@ test("Short Drama Studio adds narration without roles and keeps unsupported serv
       (window as any).__calls.some((c: any) => c.action === "comfyui.run"),
     ),
   ).toBe(false);
+});
+
+test("Short Drama Studio sends Mandarin readings per occurrence without changing the transcript", async ({ page }) => {
+  const { studio } = await openShortDramaStudio(page, true, false, false, true, "new", true);
+  const click = (name: string) => studio.getByRole("button", { name, exact: true }).click();
+  await click("剧本对白");
+  await studio.getByLabel("整段剧情").fill("雨落在空旷的巷子。");
+  await click("按原文分镜");
+  await click("加一句旁白");
+  const input = studio.getByLabel("输入台词");
+  const text = "银行门前有人横行。";
+  await input.fill(text);
+  const details = studio.locator(".co-readings");
+  await details.locator("summary").click();
+  await click("háng · 银行");
+  await chooseAntOption(page, antSelect(details, "选择多音字位置"), "第 8 字");
+  await click("xíng · 横行");
+  await expect(input).toHaveValue(text);
+  await input.fill("旧银行。");
+  await expect(details.locator("summary")).toContainText("1 处可选");
+  await input.fill(text);
+  await click("háng · 银行");
+  await chooseAntOption(page, antSelect(details, "选择多音字位置"), "第 8 字");
+  await click("xíng · 横行");
+  await approveShortDramaBoards(studio);
+  await click("生成初剪");
+  await expect(studio.getByRole("region", { name: "初剪验收" })).toBeVisible();
+  const shot = await page.evaluate(() => JSON.parse((window as any).__calls
+    .find((r: any) => r.action === "comfyui.run").payload.overrides["pipeline.episode_json"]).shots[0]);
+  expect(shot.dialogues).toMatchObject([{
+    text_primary: text, delivery: "narration",
+    readings: [{ index: 1, char: "行", pinyin: "hang2" }, { index: 7, char: "行", pinyin: "xing2" }],
+  }]);
 });
 
 test("Short Drama Studio switches line delivery without adding an offscreen actor", async ({ page }) => {
@@ -15555,6 +15813,7 @@ test("Short Drama Studio switches line delivery without adding an offscreen acto
   await studio.getByLabel("输入台词").last().fill("天亮了。");
   await expect(antSelect(lines.last(), "说话人")).toHaveCount(0);
   await expect(antSelect(lines.last(), "台词类型")).toContainText("旁白");
+  await approveShortDramaBoards(studio);
   await click("生成初剪");
   await expect(studio.getByRole("checkbox", { name: /我已审看这版初剪/ })).toBeVisible();
   const submitted = await page.evaluate(() => {
@@ -15612,6 +15871,7 @@ test("Short Drama Studio previews silent motion locally and submits just its ord
   expect(await uploads()).toEqual([]);
   await studio.getByLabel("本镜画面").fill("左侧伸手递出礼盒，右侧接稳后再松手。");
   await click("确认沿用");
+  await approveShortDramaBoards(studio);
   await click("生成初剪");
   await expect(antSelect(studio, "成品规格")).toBeVisible({timeout:30000});
   const raw = await page.evaluate(() =>
@@ -15622,7 +15882,8 @@ test("Short Drama Studio previews silent motion locally and submits just its ord
   const shot = JSON.parse(raw).shots[0];
   expect(shot.motion_sheets).toHaveLength(4);
   expect(shot.cast_images).toEqual([]);
-  expect(await uploads()).toHaveLength(4);
+  expect(shot.scene_image).toMatch(/^input:/);
+  expect(await uploads()).toHaveLength(5);
 });
 
 test("Short Drama Studio requires a capable runtime for 1080P and keeps legacy final payloads unchanged", async ({
@@ -15942,7 +16203,7 @@ test("Short Drama Studio executing director edits an existing shot, retakes once
   page,
 }) => {
   test.setTimeout(60_000);
-  const { studio } = await openShortDramaStudio(page, true, false, true);
+  const { studio } = await openShortDramaStudio(page, true, false, true, false, "legacy");
   const director = studio.getByRole("region", { name: "AI 执行导演" });
   const button = (name: string) =>
     director.getByRole("button", { name, exact: true });
@@ -16842,7 +17103,7 @@ test("Short Drama Studio confirms character library deletions, preserves project
 test("Short Drama Studio starts with a project, arranges a pasted story, adds a line in one click and submits only approved shots", async ({
   page,
 }) => {
-  const { studio, card } = await openShortDramaStudio(page, true, false, true);
+  const { studio, card } = await openShortDramaStudio(page, true, false, true, false, "legacy");
   for (const name of ["林安", "何夏", "周明"]) {
     await studio.getByRole("button", { name: "添加角色", exact: true }).click();
     await studio.getByLabel("角色名", { exact: true }).fill(name);
@@ -16997,6 +17258,7 @@ test("Short Drama Studio checks contact before accepting a handoff take", async 
   for (const name of ["何鸣", "周佳"]) {
     await click("添加角色");
     await studio.getByLabel("角色名", { exact: true }).fill(name);
+    await addShortDramaPortrait(studio);
     await click("保存并加入本剧");
   }
   await click("剧本对白");
@@ -17004,6 +17266,7 @@ test("Short Drama Studio checks contact before accepting a handoff take", async 
     .getByLabel("整段剧情")
     .fill("内景 · 车站 · 夜\n何鸣把票递给周佳，周佳接过车票。\n何鸣：拿好了。");
   await click("按原文分镜");
+  await approveShortDramaBoards(studio);
   await click("生成初剪");
   const panel = studio.getByRole("group", { name: "手部复核" });
   const hand = panel.getByRole("checkbox", { name: "已核对第 1 镜手部" });
@@ -17042,6 +17305,7 @@ test("Short Drama Studio preserves action blocking through the shot log, retake 
   for (const n of ["何鸣", "周佳"]) {
     await click("添加角色");
     await studio.getByLabel("角色名", { exact: true }).fill(n);
+    await addShortDramaPortrait(studio);
     await click("保存并加入本剧");
   }
   await click("剧本对白");
@@ -17065,6 +17329,7 @@ test("Short Drama Studio preserves action blocking through the shot log, retake 
   await studio.getByText(/补全 H3 指令/).click();
   await expect(studio.getByText("指令就绪", { exact: true })).toBeVisible();
   await click("编辑分镜");
+  await approveShortDramaBoards(studio);
   await click("生成初剪");
   await click("动作太慢");
   await click("走位不对");
@@ -17118,6 +17383,7 @@ test("Short Drama Studio loops the last shot when a seek clears the ended flag",
   await click("剧本对白");
   await studio.getByLabel("整段剧情").fill("候车室里空无一人。");
   await click("按原文分镜");
+  await approveShortDramaBoards(studio);
   await click("生成初剪");
   const video = studio.locator("video");
   await video.evaluate((v) => {
@@ -17215,6 +17481,7 @@ test("Short Drama Studio starts from frames alone and keeps both endpoints throu
   await studio.getByText(/场景衔接 · 首尾帧/).click();
   await studio.getByText("使用上镜指定的尾图").click();
   await expect(first).toHaveAttribute("src", end!);
+  await approveShortDramaBoards(studio);
   await studio.getByRole("button", { name: "生成初剪" }).click();
   await expect(studio.getByText(/确认初剪，制作正式版/)).toBeVisible();
   const episode = await page.evaluate(() =>
@@ -17236,7 +17503,7 @@ test("Short Drama Studio starts from frames alone and keeps both endpoints throu
 test("Short Drama Studio uses costumes for identity only and keeps the approved voices", async ({
   page,
 }, testInfo) => {
-  const { studio, card } = await openShortDramaStudio(page);
+  const { studio, card } = await openShortDramaStudio(page, true, false, false, false, "legacy");
   await page.evaluate(() =>
     (window as any).__state.runtime.capabilities.push(
       "comfyui_short_drama_audio_guide",
@@ -17299,7 +17566,7 @@ test("Short Drama Studio uses costumes for identity only and keeps the approved 
 test("Short Drama Studio previews a new costume for an existing actor and can undo the update", async ({
   page,
 }, testInfo) => {
-  const { studio, card } = await openShortDramaStudio(page);
+  const { studio, card } = await openShortDramaStudio(page, true, false, false, false, "legacy");
   const root = testInfo.outputPath("wardrobe");
   fs.mkdirSync(root, { recursive: true });
   const png = Buffer.from(
@@ -17406,7 +17673,7 @@ test("Short Drama Studio previews a new costume for an existing actor and can un
 test("Short Drama Studio links the casting gallery, scene script, H3 instructions, shot log and approved take", async ({
   page,
 }, testInfo) => {
-  const { studio } = await openShortDramaStudio(page);
+  const { studio } = await openShortDramaStudio(page, true, false, false, false, "legacy");
   await page.evaluate(() =>
     (window as any).__state.runtime.capabilities.push(
       "comfyui_short_drama_views",
@@ -17644,6 +17911,7 @@ test("Short Drama Studio applies camera choices to the render, suggests a whole 
     .poll(() => studio.evaluate((el) => el.scrollWidth - el.clientWidth))
     .toBeLessThanOrEqual(1);
   await bank.getByLabel("收起摄影设计").click();
+  await approveShortDramaBoards(studio);
   await studio.getByRole("button", { name: "生成初剪" }).click();
   await expect(studio.getByText(/确认初剪，制作正式版/)).toBeVisible();
   const episode = await page.evaluate(() =>

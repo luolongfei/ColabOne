@@ -100,3 +100,5 @@ This product is based on Vidu S3. Model weights are downloaded only on the remot
 - T5Gemma: `google/t5gemma-9b-9b-prefixlm-it`, revision `b72b180286acafe42287e8287684dd49e0a7b846`, Gemma terms; only original encoder-containing shards are downloaded.
 - Wan2.2 VAE: `Wan-AI/Wan2.2-TI2V-5B`, revision `921dbaf3f1674a56f47e83fb80a34bac8a8f203e`, Apache-2.0.
 - wav2vec2: `facebook/wav2vec2-base-960h`, revision `22aad52d435eb6dbaf354bdad9b0da84ce7d6156`, Apache-2.0.
+
+- MP4Box.js 2.6.0, BSD-3-Clause. The desktop reviews locally generated short drama MP4 files with the pinned npm package. See [upstream](https://github.com/gpac/mp4box.js), [license](mp4box.LICENSE) and the integrity digest in `frontend/package-lock.json`.

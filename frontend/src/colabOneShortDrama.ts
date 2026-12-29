@@ -5,6 +5,17 @@ import {
   type ColabOneDramaMotion,
   type ColabOneDramaBeatRange,
 } from "./colabOneDramaMotion";
+import {
+  colabOneDramaBoardImages,
+  colabOneDramaBoardIssue,
+  colabOneDramaBoardUsage,
+  type ColabOneDramaBoards,
+} from "./colabOneDramaBoards";
+import {
+  colabOneDramaLineLanguage,
+  colabOneDramaReadings,
+  type ColabOneDramaReading,
+} from "./colabOneDramaReadings";
 import { colabOneDramaSubtitleText } from "./colabOneDramaSubtitleText";
 import { colabOneDramaScore } from "./colabOneDramaScore";
 import {
@@ -20,10 +31,9 @@ import {
   type ColabOneDramaMusic,
   type ColabOneDramaMusicCue,
 } from "./colabOneDramaMusic";
-import {
-  colabOneDramaAutoViews,
-  colabOneDramaViewHint,
-} from "./colabOneDramaViews";
+import { colabOneDramaViewHint } from "./colabOneDramaViews";
+import { colabOneDramaRefSelection } from "./colabOneDramaRefCoverage";
+export type { ColabOneDramaRefCoverage } from "./colabOneDramaRefCoverage";
 import {
   colabOneDramaActionNotes,
   colabOneDramaLineCue,
@@ -80,6 +90,7 @@ export type ColabOneDramaLine = {
   id: string;
   who: string;
   delivery?: ColabOneDramaLineDelivery;
+  readings?: ColabOneDramaReading[];
   text: string;
   mood: string;
   keep: boolean;
@@ -128,6 +139,7 @@ export interface ColabOneDramaShot {
 export interface ColabOneDramaPlan {
   id: string;
   sourceProjectId?: string;
+  boards?: ColabOneDramaBoards;
   title: string;
   story: string;
   format: "16:9" | "9:16";
@@ -275,6 +287,7 @@ export function colabOneDramaSnapshot(p: ColabOneDramaPlan): ColabOneDramaPlan {
     JSON.stringify({
       id,
       sourceProjectId: p.sourceProjectId,
+      boards: p.boards,
       title,
       story,
       style,
@@ -292,17 +305,23 @@ export function colabOneDramaMatches(
   a: ColabOneDramaPlan,
   b: ColabOneDramaPlan,
 ) {
-  const edit = (p: ColabOneDramaPlan) =>
-    JSON.stringify(
+  const edit = (p: ColabOneDramaPlan) => {
+    // Review-only images must not detach an existing render from its project.
+    const images = colabOneDramaBoardImages(p);
+    return JSON.stringify(
       [
         p.style,
         p.format,
         p.roles,
         p.shots,
-        p.shots.map((s) => colabOneDramaRefs(s, p.roles)),
+        p.shots.map((s) => {
+          const refs = colabOneDramaRefs(s, p.roles, images.has(s.id) ? p : undefined);
+          return [images.get(s.id), refs, refHints(refs, p.roles)];
+        }),
       ],
       (k, v) => {
         if (k === "delivery" && v === "dialogue") return undefined;
+        if (k === "readings" && Array.isArray(v) && !v.length) return undefined;
         if (k === "motion") return v?.enabled ? v.key : undefined;
         if (
           [
@@ -320,6 +339,7 @@ export function colabOneDramaMatches(
         return v;
       },
     );
+  };
   return edit(a) === edit(b);
 }
 // H3 can speak non-English stage directions aloud. Bind the director's
@@ -406,8 +426,13 @@ export function colabOneDramaSpeechSeconds(
   }
   return Math.ceil(seconds + 0.35 * (spoken.length - 1));
 }
-export function colabOneDramaFrameCount(s: ColabOneDramaShot) {
-  return [s.firstFrame, s.lastFrame, s.image, s.continueFrom].filter(Boolean).length;
+function reservesComposition(s: ColabOneDramaShot, plan?: ColabOneDramaPlan) {
+  return !!plan?.boards && colabOneDramaBoardUsage(s) === "scene_image";
+}
+
+export function colabOneDramaFrameCount(s: ColabOneDramaShot, plan?: ColabOneDramaPlan) {
+  return [s.firstFrame, s.lastFrame, s.image, s.continueFrom, reservesComposition(s, plan)]
+    .filter(Boolean).length;
 }
 
 // Bind to the actual predecessor ID so that inserting, moving or deleting a
@@ -486,42 +511,50 @@ export function colabOneDramaFramePrompt(s: ColabOneDramaShot) {
   return "";
 }
 
+function selectRefs(
+  s: ColabOneDramaShot,
+  roles: ColabOneDramaRole[],
+  plan?: ColabOneDramaPlan,
+) {
+  const actors = (s.excludeCast || s.kind === "card" ? [] : colabOneDramaCast(s))
+    .map((id) => roles.find((r) => r.id === id))
+    .filter((r): r is ColabOneDramaRole => !!r);
+  const composition = reservesComposition(s, plan);
+  return colabOneDramaRefSelection(
+    s,
+    actors,
+    actors.map((role) => colabOneDramaChosenViews(s, role)),
+    9 - colabOneDramaFrameCount(s, plan),
+    composition,
+    composition ? plan?.boards?.shots[s.id]?.image : undefined,
+  );
+}
+
 export function colabOneDramaRefs(
   s: ColabOneDramaShot,
   roles: ColabOneDramaRole[],
+  plan?: ColabOneDramaPlan,
 ) {
-  const actors = (s.excludeCast ? [] : colabOneDramaCast(s))
-    .map((id) => roles.find((r) => r.id === id))
-    .filter((r): r is ColabOneDramaRole => !!r);
-  const used = new Set([s.firstFrame, s.lastFrame, s.image].filter(Boolean));
-  const manual = actors.map((role) => colabOneDramaChosenViews(s, role));
-  const groups = actors.map((r, index) => {
-    if (manual[index].length) return manual[index];
-    const ordered = colabOneDramaAutoViews(s, r);
-    return ordered.filter((key) => !used.has(key));
-  });
-  const refs: { name: string; photo: string }[] = [];
-  const limit = 9 - colabOneDramaFrameCount(s);
-  // Guarantee one identity view per actor before filling the remaining slots.
-  function take(j: number, i: number) {
-    const key = groups[j][i];
-    if (!key || refs.length >= limit || used.has(key)) return;
-    refs.push({ name: actors[j].name, photo: key });
-    used.add(key);
-  }
-  actors.forEach((_, j) => take(j, 0));
-  for (const pinned of [true, false]) {
-    const indices = groups
-      .map((_, j) => j)
-      .filter((j) => !!manual[j].length === pinned);
-    for (
-      let i = 1;
-      refs.length < limit && indices.some((j) => groups[j].length > i);
-      i++
-    )
-      for (const j of indices) take(j, i);
-  }
-  return refs;
+  return selectRefs(s, roles, plan).refs;
+}
+
+export function colabOneDramaRefCoverage(
+  s: ColabOneDramaShot,
+  roles: ColabOneDramaRole[],
+  plan?: ColabOneDramaPlan,
+) {
+  return selectRefs(s, roles, plan).coverage;
+}
+
+function refHints(
+  refs: { name: string; photo: string }[],
+  roles: ColabOneDramaRole[],
+) {
+  return refs.map(({ name, photo }) =>
+    colabOneDramaViewHint(
+      roles.find((r) => r.name === name)?.photoLabels?.[photo],
+    ),
+  );
 }
 export function colabOneDramaChosenViews(
   s: ColabOneDramaShot,
@@ -536,10 +569,11 @@ export function colabOneDramaChosenViews(
 export function colabOneDramaMinimumRefs(
   s: ColabOneDramaShot,
   roles: ColabOneDramaRole[],
+  plan?: ColabOneDramaPlan,
 ) {
   const cast = s.excludeCast ? [] : colabOneDramaCast(s);
   return (
-    colabOneDramaFrameCount(s) +
+    colabOneDramaFrameCount(s, plan) +
     roles.reduce((sum, role) => {
       if (
         !cast.includes(role.id) ||
@@ -727,6 +761,11 @@ export function colabOneDramaLines(
         text,
         mood: clean(l.mood, 100) || "自然",
         keep: false,
+        // Readings are the editor's choice. Only restore a matching original
+        // line and ignore any new hints invented by a writing provider.
+        ...(prior?.readings?.length && {
+          readings: prior.readings.map((hint) => ({ ...hint })),
+        }),
       };
     })
     .filter((l) => l.text);
@@ -1019,6 +1058,7 @@ export function colabOneDramaPayload(
   photo: (key: string) => string,
   card: (text: string) => string,
   options: {
+    originalPlan?: ColabOneDramaPlan;
     scoreSupported?: boolean;
     remix?: boolean;
     repackage?: ColabOneDramaVersion;
@@ -1026,6 +1066,25 @@ export function colabOneDramaPayload(
   } = {},
 ) {
   if (!plan.shots.length) throw new Error("请先编排分镜。");
+  let boardPlan = plan;
+  if (pass === "trial" && options.originalPlan?.boards) {
+    // A trial renders one shot without its actual predecessor. Validate
+    // its edited shot against the full set and preserve preview-only usage.
+    const original = options.originalPlan;
+    const shot = plan.shots[0];
+    if (plan.shots.length !== 1 || !original.shots.some((s) => s.id === shot.id))
+      throw new Error("试演镜头已变化，请重新选择。");
+    boardPlan = {
+      ...plan, boards: original.boards,
+      shots: original.shots.map((s) => s.id === shot.id
+        ? { ...shot, continueFrom: s.continueFrom } : s),
+    };
+  }
+  if (pass !== "audition" && !options.remix && !options.repackage) {
+    const issue = colabOneDramaBoardIssue(boardPlan, undefined, plan.shots.map((s) => s.id));
+    if (issue) throw new Error(issue);
+  }
+  const images = pass === "audition" ? new Map<string, string>() : colabOneDramaBoardImages(boardPlan);
   // Build the complete episode here so scripts and the studio send the
   // same soundtrack plan. Never put music instructions into shot prompts.
   const score = colabOneDramaScore(
@@ -1067,12 +1126,10 @@ export function colabOneDramaPayload(
       throw new Error(prefix + "请写画面描述，或加一张首帧、尾帧。");
     if (s.kind === "card" && [...direction].length > 80)
       throw new Error(prefix + "的时间字幕请控制在 80 字内。");
-    const refs = colabOneDramaRefs(s, roles);
-    const views = refs.map(({ name, photo }) =>
-      colabOneDramaViewHint(
-        roles.find((r) => r.name === name)?.photoLabels?.[photo],
-      ),
-    );
+    const boardImage = images.get(s.id);
+    const effective = boardImage ? boardPlan : undefined;
+    const { refs, conflict } = selectRefs(s, roles, effective);
+    const views = refHints(refs, roles);
     const assigned = colabOneDramaCast(s).map((id) =>
       roles.find((r) => r.id === id),
     );
@@ -1083,10 +1140,20 @@ export function colabOneDramaPayload(
       if (delivery !== "narration" && !roles.some((r) => r.id === line.who))
         throw new Error(prefix + "请重新选择台词的角色。");
     }
-    if (colabOneDramaMinimumRefs(s, roles) > 9)
+    if (colabOneDramaMinimumRefs(s, roles, effective) > 9)
       throw new Error(
         prefix + "出场角色过多或指定图片超出 9 张，请减少选图或拆镜。",
       );
+    if (conflict)
+      throw new Error(prefix + "指定图片与其他参考重复，请为每位演员分别选图。");
+    const readings = s.lines.map((line, j) => {
+      try {
+        return colabOneDramaReadings(line.text, line.readings);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        throw new Error(prefix + "第 " + (j + 1) + " 句，" + reason);
+      }
+    });
     const technical = directions[i];
     const lineCue = colabOneDramaLineCue(s, technical ?? null);
     const alias = (name: string) =>
@@ -1127,7 +1194,7 @@ export function colabOneDramaPayload(
             : "",
       ...(s.continueFrom && { continue_previous: true }),
       end_keyframe: s.lastFrame ? photo(s.lastFrame) : undefined,
-      scene_image: s.image ? photo(s.image) : undefined,
+      scene_image: s.image ? photo(s.image) : boardImage ? photo(boardImage) : undefined,
       ...(s.motion?.enabled && { motion_video: photo(s.motion.key) }),
       offscreen: s.excludeCast || undefined,
       cast_images: refs.map((r) => photo(r.photo)),
@@ -1145,11 +1212,8 @@ export function colabOneDramaPayload(
                 ...(!colabOneDramaIsDialogue(l) && { delivery: l.delivery }),
                 text_primary: l.text,
                 emotion_prompt: technical?.voices[j] ?? l.mood,
-                language: /[ぁ-ヿ]/.test(l.text)
-                  ? "ja"
-                  : /[a-z]/i.test(l.text) && !/[\u3400-\u9fff]/.test(l.text)
-                    ? "en"
-                    : "zh",
+                language: colabOneDramaLineLanguage(l.text),
+                ...(readings[j] && { readings: readings[j] }),
               },
             ],
       ),

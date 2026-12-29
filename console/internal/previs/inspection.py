@@ -1,5 +1,29 @@
 """Check the final posed meshes, independently of the animation solver."""
 
+from math import hypot
+
+
+def colabone_convex_contains(point, center, vertices, faces):
+    """Test a point against the supporting planes of a closed convex primitive."""
+    # The generated meshes have planar faces and an interior origin. At a rim
+    # the nearest triangle's normal alone can give the wrong sign. Every face
+    # must put the point on the same side as the origin, even after a reflection.
+    valid = False
+    for face in faces:
+        a, b, c = (vertices[i] for i in face[:3])
+        ux, uy, uz = b[0]-a[0], b[1]-a[1], b[2]-a[2]
+        vx, vy, vz = c[0]-a[0], c[1]-a[1], c[2]-a[2]
+        x, y, z = uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx
+        length = hypot(x, y, z)
+        if not length:
+            continue
+        valid = True
+        reference = x*(center[0]-a[0]) + y*(center[1]-a[1]) + z*(center[2]-a[2])
+        distance = x*(point[0]-a[0]) + y*(point[1]-a[1]) + z*(point[2]-a[2])
+        if reference*distance <= 0 or abs(distance) <= .00001*length:
+            return False
+    return valid
+
 
 def colabone_check_pair(hand, part, other_hand, other):
     # Overlapping knuckles join the links of a finger. Tips and middle
@@ -79,18 +103,21 @@ def colabone_mesh_conflict(scene, checks=(), items=None):
             for column, size in zip(matrix.col, o.dimensions):
                 if size > 0:
                     column *= 1 - min(.02, .0005 / size)
-            trees[o] = BVHTree.FromPolygons([matrix @ v for v in vertices], faces)
+            points = [matrix @ v for v in vertices]
+            solids[o] = (points, faces)
+            trees[o] = BVHTree.FromPolygons(points, faces)
         return trees[o]
 
-    def inside(point, tree):
-        # Closed, outward-wound convex primitives. Surface intersections alone
-        # miss a fingertip entirely enclosed by a palm, clothing or a box.
-        nearest, normal, _, _ = tree.find_nearest(point)
-        return nearest is not None and (point - nearest).dot(normal) < -.00001
+    def inside(point, target):
+        # Surface overlap misses complete enclosure. Use the same transformed,
+        # shrunken vertices as the BVH and reject distant centers cheaply.
+        if any(c < lo or c > hi for c, (lo, hi) in zip(point, bounds[target])):
+            return False
+        return colabone_convex_contains(point, target.matrix_world.translation, *solids[target])
 
     for frame in range(1, scene.frame_end + 1):
         scene.frame_set(frame)
-        trees, bounds = {}, {}
+        trees, solids, bounds = {}, {}, {}
         for obj in objects:
             # Zero-length rods are used to reveal a mark progressively. A
             # collapsed mesh has no volume and cannot enclose a finger.
@@ -105,8 +132,8 @@ def colabone_mesh_conflict(scene, checks=(), items=None):
             if any(a >= d or c >= b for (a, b), (c, d) in zip(bounds[x], bounds[y])):
                 continue
             first, second = solid(x), solid(y)
-            if (first.overlap(second) or inside(x.matrix_world.translation, second)
-                    or inside(y.matrix_world.translation, first)):
+            if (first.overlap(second) or inside(x.matrix_world.translation, y)
+                    or inside(y.matrix_world.translation, x)):
                 actor, side = map(int, groups[x].split(":"))
                 return {"frame": frame, "actor": actor, "side": side,
                         "part": names[x], "other": y.name[:40]}

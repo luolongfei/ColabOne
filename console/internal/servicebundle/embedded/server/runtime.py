@@ -1748,6 +1748,7 @@ class ColabOneRuntime:
                 "comfyui_short_drama_views",
                 "comfyui_short_drama_line_cue",
                 "comfyui_short_drama_narration",
+                "comfyui_short_drama_readings",
                 "comfyui_short_drama_1080p",
                 "comfyui_short_drama_score",
                 "comfyui_short_drama_motion",

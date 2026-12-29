@@ -15,7 +15,7 @@ import {
 export function colabOneDramaRepeatedStills(plan: ColabOneDramaPlan) {
   const uses = new Map<ColabOneDramaRole, Map<string, number[]>>();
   const refs = plan.shots.map((shot) =>
-    shot.kind === "card" ? [] : colabOneDramaRefs(shot, plan.roles),
+    shot.kind === "card" ? [] : colabOneDramaRefs(shot, plan.roles, plan),
   );
   for (const [index, group] of refs.entries()) {
     for (const { name, photo } of group) {

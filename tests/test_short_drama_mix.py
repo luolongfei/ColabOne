@@ -176,7 +176,9 @@ def test_final_uses_only_dry_dialogue_as_guide_and_scores_once(runner):
     render, calls = runner
     draft, _ = render()
     final, metadata = render(quality="final", reuse_draft_audio=True)
-    assert metadata["run_config"]["params"] == {"score_mode": "auto", "reuse_draft_audio": True}
+    assert metadata["run_config"]["params"] == {
+        "score_mode": "auto", "reuse_draft_audio": True, "artifact_role": "clean_master", "subtitle_burned_in": False,
+    }
     assert calls == ["camera"] * 3 + ["music"] + ["camera"] * 3
     for t in (1., 3.2):
         assert _probe(final, t, 1216) == pytest.approx(_probe(draft, t, 1216), rel=.05)

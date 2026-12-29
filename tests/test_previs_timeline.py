@@ -105,3 +105,49 @@ def test_contact_checks_are_fixed_samples_and_do_not_change_animation():
 def test_invalid_contact_checks_are_rejected_before_render(command):
     with pytest.raises(timeline.ColabOneTimelineError):
         _run(scene + command)
+
+
+def _layout(rule, camera="(0,-5,1),(0,0,1),48", tip="(.5,0,1)", portrait=True):
+    script = f'''ball("body",(0,0,1),(.2,.2,.2),(.8,.4,0))
+rod("spout",{tip}-(.02,0,0),{tip}+(.02,0,0),.02,(.8,.4,0))
+camera({camera})
+{rule}'''
+    return timeline.colabone_timeline(dict(script=script, seconds=2, count=0,
+                                           start=25, end=75, portrait=portrait))
+
+
+def test_previs_screen_order_uses_camera_space_and_validates_every_frame():
+    test = 'screen("spout","body","right",0,duration)'
+    assert _layout(test) == _layout("")
+    with pytest.raises(timeline.ColabOneTimelineError, match="第 1 帧.*右方"):
+        _layout(test, "(0,5,1),(0,0,1),48")
+    with pytest.raises(timeline.ColabOneTimelineError, match="第 25 帧.*右方") as info:
+        _layout(test, tip="(.5*abs(1-t),0,1)")
+    assert info.value.line == 4
+    _layout('screen("spout","body","right",start)', tip="(.9-.9*t,0,1)")
+    _layout('screen("spout","body","left",end,duration)', tip="(.9-.9*t,0,1)")
+    _layout('screen("spout","body","below",0,duration)', "(0,-5,1),(0,0,1),48,90")
+    _layout('screen("spout","body","above",0,duration)', "(0,0,6),(0,0,1),48", "(0,.5,1)")
+    _layout(test, "(0,0,-4),(0,0,1),48", "(-.5,0,1)")
+
+
+def test_previs_screen_checks_depth_and_projected_rod_midpoint_including_end():
+    # Spout is further right in world space but appears to the left.
+    _layout('screen("spout","body","left",0)', "(1,-5,1),(1,0,1),35", "(.25,-2,1)")
+    _layout('screen("spout","body","right",0)', tip="(.015,0,1)")
+    for tip in ["(.25,-6,1)", "(.5,0,4)", "(t/2,0,1)"]:
+        with pytest.raises(timeline.ColabOneTimelineError, match="中心不在画内"):
+            _layout('screen("spout","body","right",duration)', tip=tip)
+    _layout('screen("spout","body","right",duration)', tip="(t/2,0,1)", portrait=False)
+
+
+@pytest.mark.parametrize("rule", [
+    'screen("spout","body","right")', 'screen("spout","body","front",0)',
+    'screen("spout","spout","left",0)', 'screen("spout","absent","left",0)',
+    'screen("spout","body","right",t)', 'screen("spout","body","left",end,start)',
+    'screen("spout","body","right",0,duration+.01)', 'screen(1,"body","right",0)',
+    'screen("spout","body","right",0)\n' * 25,
+])
+def test_previs_rejects_invalid_screen_order_requests(rule):
+    with pytest.raises(timeline.ColabOneTimelineError):
+        _layout(rule)
