@@ -508,7 +508,7 @@ func TestColabOneControllerCancelGoogleLogin(t *testing.T) {
 }
 
 func TestColabOneControllerRunningGPUInfoAndReleaseManagedForClose(t *testing.T) {
-	h := newTestHarness(t, true)
+	h := newTestHarness(t, false)
 	ctx := context.Background()
 
 	// Seed a running managed session + billing telemetry + never release mode.
