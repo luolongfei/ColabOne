@@ -14681,6 +14681,8 @@ function handlePanelKeydown(e: KeyboardEvent) {
     driveModalOpen.value ||
     galleryModalOpen.value ||
     outputShareModalOpen.value ||
+    dramaReviewModalOpen.value ||
+    dramaIntermediateModalOpen.value ||
     hasVisibleAntModal()
   ) {
     return;
@@ -20505,7 +20507,7 @@ defineExpose({
                   :tabindex="outputMultiSelectMode ? -1 : undefined"
                   :autoplay="Boolean(inlineAutoplayIds[item.id])"
                   playsinline
-                  preload="auto"
+                  :preload="inlineAutoplayIds[item.id] ? 'auto' : 'metadata'"
                   class="co-sk-reveal"
                   @loadedmetadata="onOutputMediaReady(item)"
                   @loadeddata="onOutputMediaReady(item)"
@@ -20525,7 +20527,7 @@ defineExpose({
                     :inert="outputMultiSelectMode || undefined"
                     :tabindex="outputMultiSelectMode ? -1 : undefined"
                     :autoplay="Boolean(inlineAutoplayIds[item.id])"
-                    preload="auto"
+                    :preload="inlineAutoplayIds[item.id] ? 'auto' : 'metadata'"
                     @loadedmetadata="onOutputMediaReady(item)"
                     @loadeddata="onOutputMediaReady(item)"
                     @canplay="onOutputMediaReady(item)"
@@ -23023,8 +23025,12 @@ defineExpose({
       :entries="dramaReviewModalEntries"
       :active-entry-id="dramaReviewActiveEntryId"
       :initial-output-id="dramaReviewInitialOutputId"
+      :allow-download="!isShareMode || shareCanDownloadOutput"
+      :show-download="!isShareMode || shareCanDownloadOutput"
+      :downloading-output-ids="exportingOutputs"
       @close="closeDramaReviewModal"
       @select-entry="(id) => (dramaReviewActiveEntryId = id)"
+      @download-output="exportOutput"
     />
 
     <!-- Full Workflow Configuration Details Modal -->

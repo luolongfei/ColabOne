@@ -18,6 +18,7 @@ import {
   PhLinkBreak,
   PhMagnifyingGlassPlus,
   PhMoon,
+  PhPlay,
   PhSun,
   PhVideoCamera,
   PhWarningCircle,
@@ -355,7 +356,21 @@ async function loadManifest() {
   }
 }
 
+function pauseInlineGridMedia() {
+  if (typeof document === "undefined") return;
+  document
+    .querySelectorAll<HTMLMediaElement>(".co-gal-grid video, .co-gal-grid audio")
+    .forEach((el) => {
+      try {
+        el.pause();
+      } catch {
+        // Ignore media elements not yet initialized.
+      }
+    });
+}
+
 function openGalleryModal(group: PreparedGalleryGroup, initialItemId = "") {
+  pauseInlineGridMedia();
   galleryModalGroupId.value = group.id;
   galleryModalInitialItemId.value = initialItemId || group.items[0]?.id || "";
   galleryModalOpen.value = true;
@@ -1088,22 +1103,41 @@ onUnmounted(() => {
                     v-if="
                       group.items[0].available !== false &&
                       (group.items[0].kind === 'image' ||
+                        group.items[0].kind === 'video' ||
                         Boolean(manifest?.allow_download))
                     "
                     class="co-gal-card-actions"
                   >
                     <div class="co-gal-action-primary">
                       <ColabOneTooltip
-                        v-if="group.items[0].kind === 'image'"
-                        :title="t('outputGallery.viewFullImage')"
+                        v-if="
+                          group.items[0].kind === 'image' ||
+                          group.items[0].kind === 'video'
+                        "
+                        :title="
+                          group.items[0].kind === 'video'
+                            ? t('outputGallery.openAlbumShort')
+                            : t('outputGallery.viewFullImage')
+                        "
                       >
                         <AButton
                           size="small"
                           class="co-gal-primary-action-btn"
-                          :aria-label="t('outputGallery.viewFullImage')"
+                          :aria-label="
+                            group.items[0].kind === 'video'
+                              ? t('outputGallery.openAlbumShort')
+                              : t('outputGallery.viewFullImage')
+                          "
                           @click="openGalleryModal(group, group.items[0].id)"
                         >
-                          <template #icon><PhImage :size="14" /></template>
+                          <template #icon>
+                            <PhPlay
+                              v-if="group.items[0].kind === 'video'"
+                              :size="14"
+                              weight="fill"
+                            />
+                            <PhImage v-else :size="14" />
+                          </template>
                           <span class="co-gal-action-label">{{
                             t("outputGallery.openAlbumShort")
                           }}</span>

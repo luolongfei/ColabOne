@@ -272,6 +272,9 @@ func (c *ColabOneController) flushOutputCache() {
 	if c.outputCacheIndex != nil && c.outputCacheIndexDirty {
 		c.saveLocalOutputCacheIndexLocked(c.outputCacheIndex)
 	}
+	if c.outputRangeCacheIndex != nil && c.outputRangeCacheIndexDirty {
+		c.saveOutputRangeCacheIndexLocked(c.outputRangeCacheIndex)
+	}
 }
 
 func (c *ColabOneController) pruneLocalOutputCacheLocked(idx *colabOneOutputCacheIndex, keepID string) {
@@ -443,6 +446,8 @@ func (c *ColabOneController) evictLocalOutputCache(identity string) {
 		delete(idx.Entries, cleanID)
 		c.saveLocalOutputCacheIndexLocked(idx)
 	}
+
+	c.evictOutputRangeCacheLocked(cleanID)
 }
 
 func (c *ColabOneController) resetOutputCacheForAccountSwitch() {
@@ -498,6 +503,8 @@ func (c *ColabOneController) resetOutputCacheForAccountSwitch() {
 			}
 		}
 	}
+
+	c.resetOutputRangeCacheForAccountSwitchLocked(bumped)
 }
 
 func (c *ColabOneController) pruneOutputFromSnapshot(identity string) {
@@ -1308,7 +1315,12 @@ func (c *ColabOneController) serveOutputMediaFromFile(
 		start = 0
 		end = meta.Size - 1
 	} else if strings.TrimSpace(rawRange) != "" {
-		rs, re, rIsRange, rErr := parseColabOneByteRange(rawRange, meta.Size)
+		rs, re, rIsRange, rErr := parseColabOneByteRangeWithWindow(
+			rawRange,
+			meta.Size,
+			colabOneMediaLocalOpenRangeWindowBytes,
+			colabOneMediaLocalMaxRangeBytes,
+		)
 		if rErr != nil {
 			rw.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
 			rw.Header().Set("Accept-Ranges", "bytes")
@@ -1335,15 +1347,24 @@ func (c *ColabOneController) serveOutputMediaFromFile(
 
 	sr := io.NewSectionReader(f, start, end-start+1)
 	flusher, _ := rw.(http.Flusher)
-	buf := make([]byte, 32*1024)
+	flushedFirst := false
+	buf := make([]byte, colabOneMediaLocalCopyBufferBytes)
+	var reqCtx context.Context
+	if r != nil {
+		reqCtx = r.Context()
+	}
 	for {
+		if reqCtx != nil && reqCtx.Err() != nil {
+			return
+		}
 		n, rErr := sr.Read(buf)
 		if n > 0 {
 			if _, wErr := rw.Write(buf[:n]); wErr != nil {
 				return
 			}
-			if flusher != nil {
+			if !flushedFirst && flusher != nil {
 				flusher.Flush()
+				flushedFirst = true
 			}
 		}
 		if rErr != nil {

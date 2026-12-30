@@ -18787,3 +18787,308 @@ test("Outputs drawer and Short Drama Studio separate episode deliverables from n
       .getByTestId("drama-shelf-review-approved"),
   ).toHaveAttribute("aria-pressed", "true");
 });
+
+test("Option B review and gallery video player prevents portrait clipping, keeps controls non-occluding, and supports review shortcuts", async ({
+  page,
+}) => {
+  const dramaCatalog = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(new URL("../../catalog/comfyui.json", import.meta.url)),
+      "utf8",
+    ),
+  );
+  const dramaTemplate = dramaCatalog.templates.find(
+    (t: any) => t.id === "short-drama-h3",
+  );
+  await mock(page, true);
+  await page.evaluate(async (tpl: any) => {
+    const s = (window as any).__state;
+    s.workflows = tpl ? [tpl] : [];
+
+    // Synthesize a real 480x854 9:16 portrait WebM blob URL in-browser so Chromium
+    // decodes genuine vertical video dimensions and exercises layout constraints.
+    const canvas = document.createElement("canvas");
+    canvas.width = 480;
+    canvas.height = 854;
+    const ctx = canvas.getContext("2d")!;
+    ctx.fillStyle = "#111827";
+    ctx.fillRect(0, 0, 480, 854);
+    ctx.fillStyle = "#b91c1c";
+    ctx.fillRect(32, 160, 416, 120);
+    const stream = canvas.captureStream(10);
+    const chunks: BlobPart[] = [];
+    const recorder = new MediaRecorder(stream, {
+      mimeType: MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+        ? "video/webm;codecs=vp8"
+        : "video/webm",
+    });
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+    const recorded = new Promise<string>((resolve) => {
+      recorder.onstop = () => {
+        stream.getTracks().forEach((tr) => tr.stop());
+        const blob = new Blob(chunks, { type: "video/webm" });
+        resolve(URL.createObjectURL(blob));
+      };
+    });
+    recorder.start();
+    await new Promise((r) => setTimeout(r, 320));
+    recorder.stop();
+    const portraitBlobUrl = await recorded;
+
+    s.comfy_outputs = [
+      {
+        id: "vp-ep1-portrait",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "01-暴雨里的红玫瑰.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 38_000_000,
+        created_at: 1_798_400_500,
+        elapsed: 0,
+        storage: "local_api",
+        drama_series: "海棠藏锋",
+        drama_episode: 1,
+        drama_episode_title: "暴雨里的红玫瑰",
+        drama_artifact_role: "episode",
+        drama_cut_label: "480P 初剪",
+      },
+      {
+        id: "vp-ep2-portrait",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "02-顾少爷买下整条花巷.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 42_000_000,
+        created_at: 1_798_400_900,
+        elapsed: 0,
+        storage: "local_api",
+        drama_series: "海棠藏锋",
+        drama_episode: 2,
+        drama_episode_title: "顾少爷买下整条花巷",
+        drama_artifact_role: "episode",
+        drama_cut_label: "480P 初剪",
+      },
+      {
+        id: "vp-inter-clip",
+        workflow_id: "short-drama-h3",
+        workflow_name: "短剧片场 · MiniMax H3",
+        kind: "video",
+        filename: "海棠藏锋  第一章  补拍 8-9_480P_原声版.mp4",
+        extension: "mp4",
+        mime: "video/mp4",
+        size: 2_270_000,
+        created_at: 1_798_400_300,
+        elapsed: 120,
+        storage: "local_api",
+      },
+    ];
+
+    const origCall = (window as any).mygo.call;
+    (window as any).mygo.call = async (method: string, ...args: any[]) => {
+      if (method === "ColabOneDesktop.OutputPreviewURL") {
+        return portraitBlobUrl;
+      }
+      return origCall(method, ...args);
+    };
+  }, dramaTemplate);
+
+  await navItem(page, "ComfyUI").click();
+  await page.locator(".co-comfy-outputs-trigger").click();
+  const drawer = page.locator(
+    ".co-comfy-outputs-drawer-root .ant-drawer-content",
+  );
+  await expect(drawer).toBeVisible();
+
+  // Open Ep 1 in the dedicated review player modal
+  const deliverableCards = drawer.getByTestId("comfy-drama-deliverable-card");
+  await expect(deliverableCards).toHaveCount(2);
+  await deliverableCards
+    .nth(0)
+    .getByTestId("comfy-drama-review-play-btn")
+    .click();
+
+  const reviewModal = page.getByTestId("drama-review-player-modal");
+  await expect(reviewModal).toBeVisible();
+
+  const player = reviewModal.getByTestId("drama-review-video");
+  const videoEl = reviewModal.getByTestId("drama-review-video-video");
+  await expect(player).toBeVisible();
+  await expect(videoEl).toBeVisible();
+
+  // Wait for Chromium to decode genuine 480x854 portrait video metadata
+  await expect
+    .poll(async () =>
+      videoEl.evaluate((el: HTMLVideoElement) => ({
+        w: el.videoWidth,
+        h: el.videoHeight,
+        nativeControls: el.controls,
+      })),
+    )
+    .toEqual({ w: 480, h: 854, nativeControls: false });
+
+  // Portrait stage class is applied and resolution badge displays 480x854
+  const stage = reviewModal.locator(".co-drama-review-stage");
+  await expect(stage).toHaveClass(/is-portrait/);
+  await expect(reviewModal).toContainText("480×854");
+
+  // Crucial regression assertions:
+  // 1. Video element never overflows canvas (replaces the old 872x1551px grid overflow bug)
+  // 2. Non-occluding toolbar sits strictly below video canvas and stays inside stage bounds
+  const boxes = await reviewModal.evaluate((root) => {
+    const stageRect = root
+      .querySelector(".co-drama-review-stage")!
+      .getBoundingClientRect();
+    const canvasRect = root
+      .querySelector(".co-vp-canvas")!
+      .getBoundingClientRect();
+    const videoRect = root
+      .querySelector(".co-vp-video")!
+      .getBoundingClientRect();
+    const controlsRect = root
+      .querySelector(".co-vp-controls")!
+      .getBoundingClientRect();
+    return { stageRect, canvasRect, videoRect, controlsRect };
+  });
+  expect(boxes.videoRect.height).toBeLessThanOrEqual(
+    boxes.canvasRect.height + 1,
+  );
+  expect(boxes.videoRect.bottom).toBeLessThanOrEqual(
+    boxes.canvasRect.bottom + 1,
+  );
+  expect(boxes.controlsRect.top).toBeGreaterThanOrEqual(
+    boxes.canvasRect.bottom - 1,
+  );
+  expect(boxes.controlsRect.bottom).toBeLessThanOrEqual(
+    boxes.stageRect.bottom + 1,
+  );
+  expect(boxes.controlsRect.height).toBeGreaterThanOrEqual(40);
+
+  // Playback rate popover updates playbackRate and Escape closes only the popover
+  const rateBtn = reviewModal.getByTestId("drama-review-video-rate-btn");
+  await rateBtn.click();
+  const rateMenu = reviewModal.locator(".co-vp-rate-menu");
+  await expect(rateMenu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(rateMenu).toBeHidden();
+  await expect(reviewModal).toBeVisible();
+
+  await rateBtn.click();
+  await rateMenu.getByRole("menuitemradio", { name: "1.5x" }).click();
+  await expect(rateBtn).toHaveText("1.5x");
+  await expect
+    .poll(() =>
+      videoEl.evaluate((el: HTMLVideoElement) => el.playbackRate),
+    )
+    .toBe(1.5);
+
+  // Keyboard mute toggle and review shortcuts: ']' switches to Ep 2, '2' marks approved
+  await page.keyboard.press("m");
+  await expect
+    .poll(() => videoEl.evaluate((el: HTMLVideoElement) => el.muted))
+    .toBe(true);
+
+  await page.keyboard.press("]");
+  await expect(
+    page.locator(".co-drama-review-title"),
+  ).toContainText("顾少爷买下整条花巷");
+  await page.keyboard.press("2");
+  await expect(
+    reviewModal.locator('[data-review-state="approved"]'),
+  ).toHaveClass(/is-active/);
+
+  // Close review modal, open intermediate clip in Output Gallery Modal, and verify Option B player there too
+  await page.keyboard.press("Escape");
+  await expect(reviewModal).toBeHidden();
+
+  await drawer
+    .getByTestId("comfy-drama-intermediate-card")
+    .getByTestId("comfy-drama-intermediate-open-btn")
+    .click();
+  const interModal = page.getByTestId("drama-intermediate-modal");
+  await expect(interModal).toBeVisible();
+  await interModal.getByTestId("drama-intermediate-play-btn").first().click();
+
+  const galleryModal = page.getByTestId("output-gallery-modal");
+  await expect(galleryModal).toBeVisible();
+  const galleryPlayer = galleryModal.getByTestId("output-gallery-video");
+  const galleryVideo = galleryModal.getByTestId("output-gallery-video-video");
+  await expect(galleryPlayer).toBeVisible();
+  await expect
+    .poll(() =>
+      galleryVideo.evaluate((el: HTMLVideoElement) => el.videoHeight),
+    )
+    .toBe(854);
+
+  const galleryBoxes = await galleryModal.evaluate((root) => {
+    const wrapRect = root
+      .querySelector(".co-gal-stage-video-wrap")!
+      .getBoundingClientRect();
+    const canvasRect = root
+      .querySelector(".co-vp-canvas")!
+      .getBoundingClientRect();
+    const controlsRect = root
+      .querySelector(".co-vp-controls")!
+      .getBoundingClientRect();
+    return { wrapRect, canvasRect, controlsRect };
+  });
+  expect(galleryBoxes.controlsRect.top).toBeGreaterThanOrEqual(
+    galleryBoxes.canvasRect.bottom - 1,
+  );
+  expect(galleryBoxes.controlsRect.bottom).toBeLessThanOrEqual(
+    galleryBoxes.wrapRect.bottom + 1,
+  );
+
+  // Mobile 375x667 portrait check: controls never overlap and gallery header/filmstrip never cover video
+  await page.setViewportSize({ width: 375, height: 667 });
+  await expect(galleryPlayer).toBeVisible();
+  const mobileGalleryCheck = await galleryModal.evaluate((root) => {
+    const vpRect = root.querySelector(".co-vp-root")!.getBoundingClientRect();
+    const hdrRect = root
+      .querySelector(".co-gal-modal-header")!
+      .getBoundingClientRect();
+    const leftGrp = root.querySelector(".co-vp-group-left")!;
+    const rightGrp = root.querySelector(".co-vp-group-right")!;
+    return {
+      hdrBottom: hdrRect.bottom,
+      vpTop: vpRect.top,
+      leftScrollW: leftGrp.scrollWidth,
+      leftClientW: leftGrp.clientWidth,
+      leftRight: leftGrp.getBoundingClientRect().right,
+      rightLeft: rightGrp.getBoundingClientRect().left,
+    };
+  });
+  expect(mobileGalleryCheck.hdrBottom).toBeLessThanOrEqual(
+    mobileGalleryCheck.vpTop + 2,
+  );
+  expect(mobileGalleryCheck.leftScrollW).toBeLessThanOrEqual(
+    mobileGalleryCheck.leftClientW + 2,
+  );
+  expect(mobileGalleryCheck.leftRight).toBeLessThanOrEqual(
+    mobileGalleryCheck.rightLeft + 2,
+  );
+
+  // Landscape 844x390 check: rate menu switches to horizontal bar and never clips at top of player
+  await page.setViewportSize({ width: 844, height: 390 });
+  const galleryRateBtn = galleryModal.getByTestId(
+    "output-gallery-video-rate-btn",
+  );
+  await galleryRateBtn.click();
+  const galleryRateMenu = galleryModal.locator(".co-vp-rate-menu");
+  await expect(galleryRateMenu).toBeVisible();
+  const landscapeRateCheck = await galleryModal.evaluate((root) => {
+    const vpRect = root.querySelector(".co-vp-root")!.getBoundingClientRect();
+    const menuRect = root
+      .querySelector(".co-vp-rate-menu")!
+      .getBoundingClientRect();
+    return { vpTop: vpRect.top, menuTop: menuRect.top };
+  });
+  expect(landscapeRateCheck.menuTop).toBeGreaterThanOrEqual(
+    landscapeRateCheck.vpTop - 2,
+  );
+});

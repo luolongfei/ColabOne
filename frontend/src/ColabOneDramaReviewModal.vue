@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { Button as AButton, Modal as AModal, Tag as ATag } from "ant-design-vue";
 import {
   PhCaretLeft,
   PhCaretRight,
   PhCheckCircle,
   PhClock,
+  PhDownloadSimple,
   PhPencilSimple,
   PhWarningCircle,
 } from "@phosphor-icons/vue";
+import ColabOneVideoPlayer from "./ColabOneVideoPlayer.vue";
+import type { ColabOneVideoMetadata } from "./colabOneVideoPlayer";
 import { colabOneOutputPreviewURL } from "./api";
 import type { ColabOneDramaVersionCut } from "./colabOneDramaArtifacts";
 import {
@@ -34,60 +37,43 @@ defineOptions({
   name: "ColabOneDramaReviewModal",
 });
 
-const props = defineProps<{
-  open: boolean;
-  entries: ColabOneDramaReviewEntry[];
-  activeEntryId: string;
-  initialOutputId?: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    entries: ColabOneDramaReviewEntry[];
+    activeEntryId: string;
+    initialOutputId?: string;
+    allowDownload?: boolean;
+    showDownload?: boolean;
+    downloadingOutputIds?: Record<string, boolean>;
+  }>(),
+  {
+    initialOutputId: "",
+    allowDownload: true,
+    showDownload: false,
+    downloadingOutputIds: () => ({}),
+  },
+);
 
 const emit = defineEmits<{
   close: [];
   "select-entry": [entryId: string];
   "edit-project": [projectId: string];
+  "download-output": [item: WorkflowOutput];
 }>();
 
 const selectedCutByEntry = ref<Record<string, string>>({});
 const mediaUrl = ref("");
+const loadedOutputId = ref("");
 const mediaLoading = ref(false);
 const mediaError = ref("");
-const posterFrameTime = ref<number | null>(null);
-const videoRef = ref<HTMLVideoElement | null>(null);
+const videoMeta = ref<ColabOneVideoMetadata | null>(null);
+const playerRef = ref<{ reload?: () => void } | null>(null);
 let loadController: AbortController | null = null;
+let keyboardBound = false;
 
-function handleVideoLoadedMetadata(event: Event) {
-  const video = event.target as HTMLVideoElement | null;
-  if (!video) return;
-  // Many drama episodes fade in from black at t=0.0s; gently seek to an early
-  // frame so the paused player displays a real scene frame instead of black.
-  if (
-    video.paused &&
-    video.currentTime === 0 &&
-    Number.isFinite(video.duration) &&
-    video.duration > 1.5
-  ) {
-    const previewAt = Math.min(0.8, Math.max(0.3, video.duration * 0.02));
-    posterFrameTime.value = previewAt;
-    try {
-      video.currentTime = previewAt;
-    } catch {
-      posterFrameTime.value = null;
-    }
-  }
-}
-
-function handleVideoPlay(event: Event) {
-  const video = event.target as HTMLVideoElement | null;
-  if (!video || posterFrameTime.value === null) return;
-  const target = posterFrameTime.value;
-  posterFrameTime.value = null;
-  if (Math.abs(video.currentTime - target) < 0.2) {
-    try {
-      video.currentTime = 0;
-    } catch {
-      // Non-fatal
-    }
-  }
+function handleVideoMetadata(info: ColabOneVideoMetadata) {
+  videoMeta.value = info;
 }
 
 const activeIndex = computed(() => {
@@ -142,25 +128,105 @@ function stepEntry(delta: number) {
   emit("select-entry", props.entries[nextIdx].id);
 }
 
-async function resolveVideoUrl(output: WorkflowOutput | null) {
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (!props.open || event.repeat || event.defaultPrevented) return;
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (typeof document !== "undefined" && document.fullscreenElement) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    emit("close");
+    return;
+  }
+  if (isEditableTarget(event.target)) return;
+
+  if (event.key === "[") {
+    if (props.entries.length > 1) {
+      event.preventDefault();
+      stepEntry(-1);
+    }
+  } else if (event.key === "]") {
+    if (props.entries.length > 1) {
+      event.preventDefault();
+      stepEntry(1);
+    }
+  } else if (event.key === "1") {
+    if (activeEntry.value?.reviewKey) {
+      event.preventDefault();
+      setReview("pending");
+    }
+  } else if (event.key === "2") {
+    if (activeEntry.value?.reviewKey) {
+      event.preventDefault();
+      setReview("approved");
+    }
+  } else if (event.key === "3") {
+    if (activeEntry.value?.reviewKey) {
+      event.preventDefault();
+      setReview("needs_revision");
+    }
+  }
+}
+
+function bindKeyboard() {
+  if (keyboardBound || typeof window === "undefined") return;
+  keyboardBound = true;
+  window.addEventListener("keydown", onKeydown);
+}
+
+function unbindKeyboard() {
+  if (!keyboardBound || typeof window === "undefined") return;
+  keyboardBound = false;
+  window.removeEventListener("keydown", onKeydown);
+}
+
+async function resolveVideoUrl(
+  output: WorkflowOutput | null,
+  force = false,
+) {
+  if (
+    !force &&
+    props.open &&
+    output &&
+    output.id === loadedOutputId.value &&
+    (mediaUrl.value || mediaLoading.value) &&
+    !mediaError.value
+  ) {
+    return;
+  }
   loadController?.abort();
   loadController = null;
+  const prevUrl = mediaUrl.value;
   mediaError.value = "";
+  videoMeta.value = null;
   if (!props.open || !output) {
+    loadedOutputId.value = "";
     mediaUrl.value = "";
     mediaLoading.value = false;
     return;
   }
   const ac = new AbortController();
   loadController = ac;
+  loadedOutputId.value = output.id;
   mediaLoading.value = true;
   mediaUrl.value = "";
   try {
     const url = await colabOneOutputPreviewURL(output.id, ac.signal);
     if (ac.signal.aborted) return;
     mediaUrl.value = url;
+    if (url && url === prevUrl) {
+      await nextTick();
+      playerRef.value?.reload?.();
+    }
   } catch (err) {
     if (ac.signal.aborted) return;
+    loadedOutputId.value = "";
     mediaError.value =
       err instanceof Error && err.message
         ? err.message
@@ -173,7 +239,23 @@ async function resolveVideoUrl(output: WorkflowOutput | null) {
 }
 
 watch(
-  () => [props.open, props.activeEntryId, props.initialOutputId] as const,
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      bindKeyboard();
+    } else {
+      unbindKeyboard();
+    }
+  },
+  { immediate: true },
+);
+
+watch(
+  [
+    () => props.open,
+    () => props.activeEntryId,
+    () => props.initialOutputId,
+  ] as const,
   ([isOpen, entryId, outId]) => {
     if (isOpen && entryId && outId) {
       selectedCutByEntry.value = {
@@ -186,7 +268,7 @@ watch(
 );
 
 watch(
-  () => [props.open, activeOutput.value?.id] as const,
+  [() => props.open, () => activeOutput.value?.id] as const,
   () => {
     void resolveVideoUrl(activeOutput.value);
   },
@@ -194,6 +276,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  unbindKeyboard();
   loadController?.abort();
 });
 </script>
@@ -242,31 +325,25 @@ onBeforeUnmount(() => {
       class="co-drama-review-body"
       data-testid="drama-review-player-modal"
     >
-      <div class="co-drama-review-stage">
-        <div v-if="mediaLoading" class="co-drama-review-placeholder">
-          正在加载成片视频…
-        </div>
-        <div v-else-if="mediaError" class="co-drama-review-placeholder is-error">
-          <p>{{ mediaError }}</p>
-          <AButton size="small" @click="resolveVideoUrl(activeOutput)">
-            重试播放
-          </AButton>
-        </div>
-        <video
-          v-else-if="mediaUrl"
-          ref="videoRef"
-          :key="activeOutput?.id + ':' + mediaUrl"
+      <div
+        class="co-drama-review-stage"
+        :class="{ 'is-portrait': videoMeta?.aspect === 'portrait' }"
+      >
+        <ColabOneVideoPlayer
+          ref="playerRef"
           :src="mediaUrl"
-          class="co-drama-review-video"
-          controls
-          playsinline
-          preload="auto"
-          @loadedmetadata="handleVideoLoadedMetadata"
-          @play="handleVideoPlay"
+          :loading="mediaLoading"
+          loading-text="正在加载成片视频…"
+          :error="mediaError"
+          empty-text="暂无可播放视频"
+          :allow-download="allowDownload"
+          :avoid-black-first-frame="true"
+          :keyboard-active="open"
+          :arrow-keys-seek="true"
+          test-id-prefix="drama-review-video"
+          @retry="resolveVideoUrl(activeOutput, true)"
+          @metadata="handleVideoMetadata"
         />
-        <div v-else class="co-drama-review-placeholder">
-          暂无可播放视频
-        </div>
       </div>
 
       <div class="co-drama-review-controls">
@@ -303,8 +380,21 @@ onBeforeUnmount(() => {
 
         <div class="co-drama-review-nav-actions">
           <span v-if="activeOutput" class="co-drama-review-meta">
-            {{ formatOutputSize(activeOutput.size) }}
+            <span>{{ formatOutputSize(activeOutput.size) }}</span>
+            <span v-if="videoMeta && videoMeta.width > 0 && videoMeta.height > 0">
+              · {{ videoMeta.width }}×{{ videoMeta.height }}
+            </span>
           </span>
+          <AButton
+            v-if="allowDownload && showDownload && activeOutput"
+            size="small"
+            :loading="Boolean(downloadingOutputIds[activeOutput.id])"
+            data-testid="drama-review-download-btn"
+            @click="emit('download-output', activeOutput)"
+          >
+            <template #icon><PhDownloadSimple :size="14" /></template>
+            下载成片
+          </AButton>
           <AButton
             v-if="activeEntry?.projectId"
             size="small"
@@ -313,25 +403,27 @@ onBeforeUnmount(() => {
             <template #icon><PhPencilSimple :size="14" /></template>
             进入工程修改
           </AButton>
-          <AButton
-            v-if="entries.length > 1"
-            size="small"
-            :disabled="activeIndex <= 0"
-            @click="stepEntry(-1)"
-          >
-            <template #icon><PhCaretLeft :size="14" /></template>
-            上一集
-          </AButton>
-          <AButton
-            v-if="entries.length > 1"
-            size="small"
-            type="primary"
-            :disabled="activeIndex >= entries.length - 1"
-            @click="stepEntry(1)"
-          >
-            下一集
-            <template #icon><PhCaretRight :size="14" /></template>
-          </AButton>
+          <div v-if="entries.length > 1" class="co-drama-review-step-group">
+            <AButton
+              size="small"
+              :disabled="activeIndex <= 0"
+              @click="stepEntry(-1)"
+            >
+              <template #icon><PhCaretLeft :size="14" /></template>
+              上一集
+            </AButton>
+            <AButton
+              size="small"
+              type="primary"
+              :disabled="activeIndex >= entries.length - 1"
+              @click="stepEntry(1)"
+            >
+              <span class="co-drama-review-btn-content">
+                <span>下一集</span>
+                <PhCaretRight :size="14" class="co-drama-review-btn-trail-icon" />
+              </span>
+            </AButton>
+          </div>
         </div>
       </div>
 
@@ -357,6 +449,10 @@ onBeforeUnmount(() => {
           <span class="co-drama-review-dot" aria-hidden="true" />
           <span>{{ entry.shortLabel }}</span>
         </button>
+      </div>
+
+      <div class="co-drama-review-shortcuts" aria-hidden="true">
+        空格 播放/暂停 · 左右键 ±5s · ,/. 单帧 · [/] 切集 · 1/2/3 审片
       </div>
     </div>
   </AModal>
@@ -409,31 +505,24 @@ onBeforeUnmount(() => {
 }
 .co-drama-review-stage {
   position: relative;
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
   flex: 0 0 auto;
+  min-height: 0;
   width: 100%;
   height: min(58vh, 520px);
   border-radius: 12px;
   background: #07090e;
   overflow: hidden;
 }
-.co-drama-review-video {
+.co-drama-review-stage.is-portrait {
+  height: min(68vh, 640px);
+}
+.co-drama-review-stage > * {
+  flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
   height: 100%;
-  object-fit: contain;
-  background: #000;
-}
-.co-drama-review-placeholder {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  color: rgba(203, 213, 225, 0.85);
-  font-size: 13.5px;
-}
-.co-drama-review-placeholder.is-error {
-  color: #f87171;
 }
 .co-drama-review-controls {
   display: flex;
@@ -488,7 +577,24 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
 }
+.co-drama-review-step-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.co-drama-review-btn-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.co-drama-review-btn-trail-icon {
+  flex-shrink: 0;
+}
 .co-drama-review-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 12px;
   color: var(--co-secondary-text, rgba(148, 163, 184, 0.9));
   font-variant-numeric: tabular-nums;
@@ -530,9 +636,19 @@ onBeforeUnmount(() => {
 .co-drama-review-chip.is-state-needs_revision .co-drama-review-dot {
   background: var(--co-warning-text, #d97706);
 }
+.co-drama-review-shortcuts {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--co-secondary-text, rgba(148, 163, 184, 0.78));
+  text-align: center;
+  user-select: none;
+}
 @media (max-width: 640px) {
   .co-drama-review-stage {
     height: min(44vh, 340px);
+  }
+  .co-drama-review-stage.is-portrait {
+    height: min(54vh, 440px);
   }
   .co-drama-review-controls {
     gap: 8px;
@@ -543,6 +659,26 @@ onBeforeUnmount(() => {
   }
   .co-drama-review-meta {
     margin-right: auto;
+  }
+  .co-drama-review-shortcuts {
+    display: none;
+  }
+}
+@media (max-width: 640px) and (max-height: 700px) {
+  .co-drama-review-body {
+    gap: 8px;
+  }
+  .co-drama-review-stage.is-portrait {
+    height: min(46vh, 310px);
+  }
+}
+@media (pointer: coarse) and (max-height: 540px) {
+  .co-drama-review-stage,
+  .co-drama-review-stage.is-portrait {
+    height: min(64dvh, 250px);
+  }
+  .co-drama-review-shortcuts {
+    display: none;
   }
 }
 </style>

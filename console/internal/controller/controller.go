@@ -205,16 +205,24 @@ type ColabOneController struct {
 	pendingTtsPrefetchCtx map[string]colabOnePendingTtsEntry
 	pendingTtsSeq         uint64
 
-	outputCacheMu           sync.Mutex
-	outputCacheIndex        *colabOneOutputCacheIndex
-	outputCacheIndexDirty   bool
-	outputCacheLastFlushed  time.Time
-	outputCacheInflight     map[string]*colabOneOutputCacheFlight
-	outputCacheEvictGen     map[string]uint64
-	outputCacheResetGen     uint64
-	outputCacheMaxBytes     int64
-	outputCacheMaxEntries   int
-	outputCacheMaxFileBytes int64
+	outputCacheMu                sync.Mutex
+	outputCacheIndex             *colabOneOutputCacheIndex
+	outputCacheIndexDirty        bool
+	outputCacheLastFlushed       time.Time
+	outputCacheInflight          map[string]*colabOneOutputCacheFlight
+	outputCacheEvictGen          map[string]uint64
+	outputCacheResetGen          uint64
+	outputCacheMaxBytes          int64
+	outputCacheMaxEntries        int
+	outputCacheMaxFileBytes      int64
+	outputRangeCacheIndex        *colabOneOutputRangeCacheIndex
+	outputRangeCacheIndexDirty   bool
+	outputRangeCacheLastFlushed  time.Time
+	outputRangeCacheInflight     map[string]*colabOneOutputRangeBlockFlight
+	outputRangeCachePrefetchSem  chan struct{}
+	outputRangeCacheMaxBytes     int64
+	outputRangeCacheMaxEntries   int
+	outputRangeCacheMinFileBytes int64
 
 	background                              bool
 	driveOutputs                            map[string]map[string]*ColabOneDriveOutputRecord
@@ -454,6 +462,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		driveOutputs:                            make(map[string]map[string]*ColabOneDriveOutputRecord),
 		driveOutputsDeleted:                     make(map[string]map[string]*ColabOneDriveOutputTombstone),
 		driveOutputsSyncSem:                     make(chan struct{}, 1),
+		outputRangeCachePrefetchSem:             make(chan struct{}, colabOneRangeCachePrefetchConcurrency),
 		driveOutputsSyncDeleted:                 make(map[string]map[string]bool),
 		driveOutputsSyncDeletedFileIDs:          make(map[string]map[string]bool),
 		driveOutputsSyncClearedWorkspaceIDs:     make(map[string]map[string]bool),

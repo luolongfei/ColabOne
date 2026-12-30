@@ -137,7 +137,7 @@ const allExpanded = computed(
 );
 
 watch(
-  () => [props.open, props.seriesName] as const,
+  [() => props.open, () => props.seriesName] as const,
   ([isOpen]) => {
     if (!isOpen) return;
     search.value = "";
@@ -193,7 +193,7 @@ function formatDuration(seconds: number): string {
     :width="820"
     :centered="true"
     :footer="null"
-    :z-index="1140"
+    :z-index="1050"
     :destroy-on-close="true"
     wrap-class-name="co-drama-inter-modal-wrap"
     @cancel="emit('close')"

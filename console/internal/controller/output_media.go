@@ -23,6 +23,13 @@ const (
 	colabOneMediaOpenRangeWindowBytes int64 = 2 << 20
 	// colabOneMediaMaxRangeBytes caps any single explicit HTTP Range response slice.
 	colabOneMediaMaxRangeBytes int64 = 8 << 20
+	// colabOneMediaLocalOpenRangeWindowBytes uses a wider 16 MiB slice for local SSD
+	// files (local_api and full local SSD cache hits) to reduce Range round trips by 8x.
+	colabOneMediaLocalOpenRangeWindowBytes int64 = 16 << 20
+	// colabOneMediaLocalMaxRangeBytes caps explicit Range requests served from local SSD files.
+	colabOneMediaLocalMaxRangeBytes int64 = 32 << 20
+	// colabOneMediaLocalCopyBufferBytes is the read/write buffer size for local SSD streaming.
+	colabOneMediaLocalCopyBufferBytes = 256 << 10
 	// colabOneMediaRuntimeChunkBytes matches server/comfyui.py's max chunk read size.
 	colabOneMediaRuntimeChunkBytes int64 = 512 << 10
 	// colabOneMediaOnDemandSyncCooldownSec avoids repeated Drive directory scans
@@ -140,6 +147,26 @@ type ColabOneOutputMediaMeta struct {
 }
 
 func parseColabOneByteRange(hdr string, totalSize int64) (start, end int64, isRange bool, err error) {
+	return parseColabOneByteRangeWithWindow(
+		hdr,
+		totalSize,
+		colabOneMediaOpenRangeWindowBytes,
+		colabOneMediaMaxRangeBytes,
+	)
+}
+
+func parseColabOneByteRangeWithWindow(
+	hdr string,
+	totalSize int64,
+	openWindowBytes int64,
+	maxRangeBytes int64,
+) (start, end int64, isRange bool, err error) {
+	if openWindowBytes <= 0 {
+		openWindowBytes = colabOneMediaOpenRangeWindowBytes
+	}
+	if maxRangeBytes <= 0 {
+		maxRangeBytes = colabOneMediaMaxRangeBytes
+	}
 	trimmed := strings.TrimSpace(hdr)
 	if trimmed == "" {
 		if totalSize <= 0 {
@@ -178,8 +205,8 @@ func parseColabOneByteRange(hdr string, totalSize int64) (start, end int64, isRa
 		if suffixLen > totalSize {
 			suffixLen = totalSize
 		}
-		if suffixLen > colabOneMediaMaxRangeBytes {
-			suffixLen = colabOneMediaMaxRangeBytes
+		if suffixLen > maxRangeBytes {
+			suffixLen = maxRangeBytes
 		}
 		start = totalSize - suffixLen
 		end = totalSize - 1
@@ -197,7 +224,7 @@ func parseColabOneByteRange(hdr string, totalSize int64) (start, end int64, isRa
 	var e int64
 	if endStr == "" {
 		// Open-ended range (bytes=X-): cap to streaming window so playback begins immediately.
-		e = s + colabOneMediaOpenRangeWindowBytes - 1
+		e = s + openWindowBytes - 1
 		if e >= totalSize {
 			e = totalSize - 1
 		}
@@ -210,8 +237,8 @@ func parseColabOneByteRange(hdr string, totalSize int64) (start, end int64, isRa
 		if e >= totalSize {
 			e = totalSize - 1
 		}
-		if e-s+1 > colabOneMediaMaxRangeBytes {
-			e = s + colabOneMediaMaxRangeBytes - 1
+		if e-s+1 > maxRangeBytes {
+			e = s + maxRangeBytes - 1
 		}
 	}
 	return s, e, true, nil
@@ -693,7 +720,8 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 		return
 	}
 
-	start, end, isRange, rangeErr := parseColabOneByteRange(r.Header.Get("Range"), meta.Size)
+	rawRange := r.Header.Get("Range")
+	start, end, isRange, rangeErr := parseColabOneByteRange(rawRange, meta.Size)
 	if rangeErr != nil {
 		rw.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", meta.Size))
 		rw.Header().Set("Accept-Ranges", "bytes")
@@ -702,6 +730,25 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 	}
 
 	if r.Method == http.MethodHead {
+		if isRange {
+			useLocalWindow := meta.Source == "local_api" && !opts.RuntimeOnly
+			if !useLocalWindow {
+				if f, _, hit := c.openLocalOutputCacheFileChecked(meta.ID, meta.Size, meta.SHA256); hit {
+					_ = f.Close()
+					useLocalWindow = true
+				}
+			}
+			if useLocalWindow {
+				if ls, le, lIsRange, lErr := parseColabOneByteRangeWithWindow(
+					rawRange,
+					meta.Size,
+					colabOneMediaLocalOpenRangeWindowBytes,
+					colabOneMediaLocalMaxRangeBytes,
+				); lErr == nil {
+					start, end, isRange = ls, le, lIsRange
+				}
+			}
+		}
 		writeOutputMediaHeaders(rw, meta, start, end, isRange)
 		if isRange {
 			rw.WriteHeader(http.StatusPartialContent)
@@ -739,7 +786,6 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 		writeOutputMediaError(rw, r, status, msg)
 	}
 
-	rawRange := r.Header.Get("Range")
 	// Fast path 0: serve directly from local official-API output file on disk (<1ms).
 	if meta.Source == "local_api" && !opts.RuntimeOnly {
 		if f, actualSize, ok := c.openLocalAPIOutputFile(meta.ID); ok {
@@ -796,6 +842,19 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 			}
 		}
 
+		// Large remote Drive Range requests (> 4 MiB): serve via bounded 2 MiB block cache
+		// with single-flight coalescing, Drive-to-Runtime fallback, and 1-block prefetch.
+		if c.canUseOutputRangeCache(meta, opts, isRange) {
+			wroteHeaders, rangeCacheErr := c.serveOutputMediaFromRangeCache(ctx, rw, r, meta, rawRange, start, end)
+			if rangeCacheErr == nil || wroteHeaders {
+				return
+			}
+			if !errors.Is(rangeCacheErr, errOutputCacheSkipped) {
+				writeStreamError(rangeCacheErr)
+				return
+			}
+		}
+
 		wroteHeaders, streamErr := c.streamDriveOutputMedia(ctx, rw, meta, start, end, isRange)
 		if streamErr == nil {
 			return
@@ -804,7 +863,7 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 			// Seamless fallback to active remote runtime if Drive file is unavailable.
 			rtMeta := *meta
 			rtMeta.Source = "runtime"
-			const smallSyncRangeCacheThreshold = 4 * 1024 * 1024
+			smallSyncRangeCacheThreshold := c.outputRangeCacheMinFileSize()
 			if c.canCacheOutputSize(rtMeta.Size) && (!isRange || rtMeta.Size <= smallSyncRangeCacheThreshold) {
 				if rtF, _, rtHit, rtCacheErr := c.ensureOutputCached(ctx, &rtMeta, "runtime"); rtHit {
 					defer rtF.Close()
@@ -832,8 +891,12 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 
 	// Runtime output cache miss (<= 64 MiB): for full-file requests or small files (<= 4 MiB),
 	// coalesce via single-flight parallel chunk fetcher; for larger Range requests (e.g. video
-	// bytes=0-1 probes / progressive seeks), stream the requested range immediately without blocking headers.
-	const smallSyncRangeCacheThreshold = 4 * 1024 * 1024
+	// bytes=0-1 probes / progressive seeks), serve via bounded 2 MiB block range cache (host mode)
+	// or stream the requested range immediately without blocking headers.
+	smallSyncRangeCacheThreshold := int64(colabOneMediaRangeCacheMinFileBytes)
+	if !opts.RuntimeOnly {
+		smallSyncRangeCacheThreshold = c.outputRangeCacheMinFileSize()
+	}
 	if c.canCacheOutputSize(meta.Size) && (!isRange || meta.Size <= smallSyncRangeCacheThreshold) {
 		f, _, hit, cacheErr := c.ensureOutputCached(ctx, meta, "runtime")
 		if hit {
@@ -843,6 +906,17 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 		}
 		if cacheErr != nil {
 			writeStreamError(cacheErr)
+			return
+		}
+	}
+
+	if c.canUseOutputRangeCache(meta, opts, isRange) {
+		wroteHeaders, rangeCacheErr := c.serveOutputMediaFromRangeCache(ctx, rw, r, meta, rawRange, start, end)
+		if rangeCacheErr == nil || wroteHeaders {
+			return
+		}
+		if !errors.Is(rangeCacheErr, errOutputCacheSkipped) {
+			writeStreamError(rangeCacheErr)
 			return
 		}
 	}

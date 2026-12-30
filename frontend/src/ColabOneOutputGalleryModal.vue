@@ -59,6 +59,7 @@ import {
 import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneSkeleton from "./ColabOneSkeleton.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
+import ColabOneVideoPlayer from "./ColabOneVideoPlayer.vue";
 import {
   COLABONE_IMAGE_MAX_ZOOM,
   COLABONE_IMAGE_MIN_ZOOM,
@@ -222,6 +223,7 @@ const gesture = createColabOneStageGestureController({
   onSingleTap: () => {
     if (
       viewMode.value === "stage" &&
+      activeItem.value?.kind !== "video" &&
       !deleteConfirmOpen.value &&
       isMobileGalleryViewport()
     ) {
@@ -1131,9 +1133,13 @@ onBeforeUnmount(() => {
       ref="modalRootRef"
       class="co-gal-modal"
       :class="{
-        'is-mobile-immersive': immersiveChromeHidden && viewMode === 'stage',
+        'is-mobile-immersive':
+          immersiveChromeHidden &&
+          viewMode === 'stage' &&
+          activeItem?.kind !== 'video',
         'is-pull-dismissing': isPullDismissing,
         'is-stage-mode': viewMode === 'stage',
+        'is-video-stage': viewMode === 'stage' && activeItem?.kind === 'video',
         'is-grid-mode': viewMode === 'grid',
         'has-filmstrip': viewMode === 'stage' && safeItems.length > 1,
         'is-download-protected': !allowDownload,
@@ -1616,16 +1622,29 @@ onBeforeUnmount(() => {
             </div>
 
             <!-- Video Player -->
-            <video
+            <div
               v-else-if="activeItem.kind === 'video'"
-              :key="activeItem.id"
-              :src="activeItemSrc"
-              controls
-              :controlslist="!allowDownload ? 'nodownload' : undefined"
-              playsinline
-              class="co-gal-stage-video"
-              @error="emit('media-error', activeItem)"
-            />
+              class="co-gal-stage-video-wrap"
+              :class="{ 'is-single': safeItems.length <= 1 }"
+              @pointerdown.stop
+              @dblclick.stop
+            >
+              <ColabOneVideoPlayer
+                :key="activeItem.id"
+                :src="activeItemSrc"
+                :allow-download="allowDownload"
+                :keyboard-active="
+                  open &&
+                  viewMode === 'stage' &&
+                  !deleteConfirmOpen &&
+                  !refineHandsPopoverOpen
+                "
+                :arrow-keys-seek="false"
+                test-id-prefix="output-gallery-video"
+                @error="emit('media-error', activeItem)"
+                @retry="emit('retry-load', activeItem)"
+              />
+            </div>
 
             <!-- Audio Player -->
             <div v-else class="co-gal-stage-audio">
@@ -2173,13 +2192,32 @@ onBeforeUnmount(() => {
     linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.06) 75%);
 }
 
-.co-gal-stage-video {
+.co-gal-stage-video-wrap {
+  width: min(100%, 1080px);
+  height: 100%;
   max-width: 100%;
   max-height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   border-radius: 10px;
+  overflow: hidden;
   background: #000000;
   box-shadow: 0 10px 32px rgba(0, 0, 0, 0.28);
   touch-action: auto;
+}
+
+.co-gal-stage-video-wrap.is-single {
+  width: min(100%, 1160px);
+  height: 100%;
+}
+
+.co-gal-stage-video-wrap > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
 }
 
 .co-gal-stage-audio {
@@ -2717,9 +2755,34 @@ onBeforeUnmount(() => {
     box-shadow: none;
   }
 
-  .co-gal-stage-video {
-    border-radius: 0;
-    max-height: calc(100dvh - 156px);
+  .co-gal-modal.is-stage-mode.is-video-stage .co-gal-modal-header {
+    position: relative;
+    top: auto;
+    left: auto;
+    right: auto;
+    flex: 0 0 auto;
+    background: var(--co-surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .co-gal-modal.is-stage-mode.is-video-stage .co-gal-filmstrip {
+    position: relative;
+    bottom: auto;
+    left: auto;
+    right: auto;
+    flex: 0 0 auto;
+    background: var(--co-surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .co-gal-stage-video-wrap,
+  .co-gal-stage-video-wrap.is-single {
+    width: calc(100% - 16px);
+    height: calc(100% - 16px);
+    max-height: 100%;
+    border-radius: 8px;
   }
 
   .co-gal-stage-audio {

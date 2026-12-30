@@ -698,6 +698,7 @@ const shelfReviewOpen = ref(false);
 const shelfReviewEntries = ref<ColabOneDramaReviewEntry[]>([]);
 const shelfReviewActiveId = ref("");
 const shelfReviewInitialOutputId = ref("");
+const shelfReviewDownloadingIds = ref<Record<string, boolean>>({});
 
 const activeShelfIntermediateItem = computed<ColabOneDramaShelfItem | null>(() => {
   const series = shelfIntermediateSeries.value;
@@ -781,6 +782,23 @@ function closeShelfReview() {
   shelfReviewOpen.value = false;
   shelfReviewActiveId.value = "";
   shelfReviewInitialOutputId.value = "";
+}
+
+async function downloadReviewOutput(item: WorkflowOutput) {
+  if (!item?.id || shelfReviewDownloadingIds.value[item.id]) return;
+  shelfReviewDownloadingIds.value = {
+    ...shelfReviewDownloadingIds.value,
+    [item.id]: true,
+  };
+  try {
+    await colabOneExportWorkflowOutput(item.id);
+  } catch (e) {
+    fail(e);
+  } finally {
+    const next = { ...shelfReviewDownloadingIds.value };
+    delete next[item.id];
+    shelfReviewDownloadingIds.value = next;
+  }
 }
 
 function openProjectFromModal(projectId: string) {
@@ -8186,9 +8204,13 @@ const currentShotReviewTime = computed(() => {
       :entries="shelfReviewEntries"
       :active-entry-id="shelfReviewActiveId"
       :initial-output-id="shelfReviewInitialOutputId"
+      :allow-download="true"
+      :show-download="true"
+      :downloading-output-ids="shelfReviewDownloadingIds"
       @close="closeShelfReview"
       @select-entry="(id) => (shelfReviewActiveId = id)"
       @edit-project="openProjectFromModal"
+      @download-output="downloadReviewOutput"
     />
   </ADrawer>
 </template>
