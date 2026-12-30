@@ -344,6 +344,12 @@ var colabOneModelSpecFields = []string{
 	"cpu_moe_layers",
 	"source",
 	"kind",
+	"format",
+	"engine",
+	"speculative_mode",
+	"kv_cache_mode",
+	"parallel_slots",
+	"drafter_id",
 	"files",
 }
 

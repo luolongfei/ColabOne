@@ -47,7 +47,8 @@ func TestAIProvidersMigrationRoundTripSummaryAndRedaction(t *testing.T) {
 	found := false
 	for _, summary := range summaries {
 		if summary.ID == ModuleCredentials {
-			found = summary.Included && summary.HasData && summary.Credentials.ConfiguredCount == 2
+			found = summary.Included && summary.HasData && summary.Credentials != nil &&
+				summary.Credentials.HasAIProviders && summary.Credentials.ConfiguredCount == 2
 		}
 	}
 	if !found {
@@ -83,5 +84,38 @@ func TestAIProvidersMigrationRejectsMalformedProfiles(t *testing.T) {
 	legacy := samplePayload()
 	if err := ValidatePayload(legacy); err != nil {
 		t.Fatalf("legacy migration without AI providers must remain compatible: %v", err)
+	}
+}
+
+func TestAIProvidersSummaryIgnoresProviderIDOnlyProfiles(t *testing.T) {
+	creds := &ColabOneMigrationCredentialsData{
+		AIProviders: map[string]any{
+			"openai": map[string]any{
+				"provider_id": "openai",
+				"base_url":    "   ",
+				"api_key":     "",
+				"text_model":  "",
+				"image_model": "\t",
+			},
+			"volcengine": map[string]any{
+				"provider_id": "volcengine",
+			},
+		},
+	}
+	if strings.Contains(creds.String(), "HasAIProviders:true") {
+		t.Fatalf("expected HasAIProviders:false for provider_id-only profiles, got %s", creds.String())
+	}
+	payload := &ColabOneMigrationPayload{
+		SchemaVersion:   COLABONE_MIGRATION_SCHEMA_VERSION,
+		IncludedModules: []string{ModuleCredentials},
+		Credentials:     creds,
+	}
+	summaries := BuildModuleSummaries(payload)
+	for _, s := range summaries {
+		if s.ID == ModuleCredentials {
+			if s.HasData || s.Credentials == nil || s.Credentials.HasAIProviders || s.Credentials.ConfiguredCount != 0 {
+				t.Fatalf("provider_id-only AIProviders must not count as configured: %+v (creds=%+v)", s, s.Credentials)
+			}
+		}
 	}
 }

@@ -3302,6 +3302,55 @@ def test_hf_shared_xet_blobs_cache_detection_and_lru_reclamation(tmp_path, monke
     assert shared_target.exists()
 
 
+def test_reclaim_unused_model_cache_releases_evicted_warm_worker(tmp_path: Path, monkeypatch):
+    """A09-3: reclaim_unused_model_cache uses self._warm_lock to evict warm workers holding unused engines."""
+    import shutil
+
+    rt = _make_mock_runtime(tmp_path)
+    engines = sample_eight_tts_engines_by_id()
+    runner = ColabOneRemoteTtsRunner(rt, engines)
+    hf_cache = runner.engines_dir / "_hf_cache"
+    vox_repo = engines["voxcpm2"]["repo"]
+    vox_dir = hf_cache / ("models--" + vox_repo.replace("/", "--"))
+    vox_dir.mkdir(parents=True, exist_ok=True)
+
+    released_reasons: list[str] = []
+    monkeypatch.setattr(
+        runner,
+        "release_warm_worker",
+        lambda reason="": released_reasons.append(reason),
+    )
+
+    disk_calls = {"n": 0}
+
+    def _low_then_ok(_path):
+        disk_calls["n"] += 1
+        free = 1 * 1024**3 if disk_calls["n"] == 1 else 100 * 1024**3
+        return types.SimpleNamespace(total=200 * 1024**3, used=200 * 1024**3 - free, free=free)
+
+    monkeypatch.setattr(shutil, "disk_usage", _low_then_ok)
+
+    # Active warm worker holds voxcpm2 (not in keep_engine_ids) so it MUST be released.
+    runner._warm_worker = types.SimpleNamespace(engine_id="voxcpm2")
+    runner.reclaim_unused_model_cache(
+        required_free_bytes=50 * 1024**3,
+        keep_engine_ids=("fish_drama3",),
+    )
+    assert released_reasons == ["disk_cache_eviction"]
+
+    # Active warm worker holds a kept engine so it MUST NOT be released.
+    released_reasons.clear()
+    disk_calls["n"] = 0
+    vox_dir.mkdir(parents=True, exist_ok=True)
+    runner._warm_worker = types.SimpleNamespace(engine_id="fish_drama3")
+    runner.reclaim_unused_model_cache(
+        required_free_bytes=50 * 1024**3,
+        keep_engine_ids=("fish_drama3",),
+    )
+    assert released_reasons == []
+
+
+
 
 
 

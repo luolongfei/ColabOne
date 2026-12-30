@@ -12,10 +12,12 @@ impact_heavy, heartbeat, suspense_boom).
 from __future__ import annotations
 
 import array
+import codecs
 import json
 import math
 import os
 import random
+import select
 import shutil
 import signal
 import subprocess
@@ -458,17 +460,64 @@ class ColabOneAnimeSfxRunner:
                 [str(py_bin), str(worker_py), str(cfg_json)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
+                text=False,
+                bufsize=0,
                 stdin=subprocess.DEVNULL,
                 env=env,
                 start_new_session=True,
             )
+
+            def _kill_proc_group() -> None:
+                if proc.poll() is not None:
+                    return
+                try:
+                    if os.name != "nt":
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    else:
+                        proc.terminate()
+                except OSError:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        if os.name != "nt":
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+            def _is_cancelled() -> bool:
+                return bool(
+                    task is not None
+                    and getattr(task, "cancel", None) is not None
+                    and task.cancel.is_set()
+                )
+
+            def _raise_cancelled() -> None:
+                _kill_proc_group()
+                check_fn = getattr(task, "check", None)
+                if callable(check_fn):
+                    check_fn()
+                raise RuntimeError("操作已取消")
+
             tail: list[str] = []
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                cleaned = line.rstrip()
+
+            def _handle_line(raw_line: str) -> None:
+                cleaned = raw_line.rstrip("\r\n")
                 if not cleaned:
-                    continue
+                    return
                 parsed = parse_colabone_progress_line(cleaned)
                 if parsed is not None and task is not None:
                     note = str(parsed.get("note") or "").strip()
@@ -478,24 +527,50 @@ class ColabOneAnimeSfxRunner:
                     tail.append(cleaned)
                     if len(tail) > 40:
                         tail.pop(0)
-                if task is not None and getattr(task, "cancel", None) is not None and task.cancel.is_set():
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except OSError:
-                        proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except OSError:
-                            proc.kill()
-                        proc.wait(timeout=3)
-                    check_fn = getattr(task, "check", None)
-                    if callable(check_fn):
-                        check_fn()
-                    raise RuntimeError("操作已取消")
-            rc = proc.wait()
+
+            try:
+                assert proc.stdout is not None
+                use_selector = os.name != "nt" and hasattr(proc.stdout, "fileno")
+                if use_selector:
+                    fd = proc.stdout.fileno()
+                    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                    pending_text = ""
+                    eof = False
+                    while not eof:
+                        if _is_cancelled():
+                            _raise_cancelled()
+                        ready, _, _ = select.select([fd], [], [], 0.25)
+                        if ready:
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                eof = True
+                            else:
+                                pending_text += decoder.decode(chunk, final=False)
+                                while "\n" in pending_text:
+                                    ln, pending_text = pending_text.split("\n", 1)
+                                    _handle_line(ln)
+                        elif proc.poll() is not None:
+                            while select.select([fd], [], [], 0.0)[0]:
+                                chunk = os.read(fd, 4096)
+                                if not chunk:
+                                    break
+                                pending_text += decoder.decode(chunk, final=False)
+                                while "\n" in pending_text:
+                                    ln, pending_text = pending_text.split("\n", 1)
+                                    _handle_line(ln)
+                            eof = True
+                    pending_text += decoder.decode(b"", final=True)
+                    if pending_text:
+                        _handle_line(pending_text)
+                else:
+                    for raw_b in proc.stdout:
+                        text_line = raw_b.decode("utf-8", errors="replace") if isinstance(raw_b, (bytes, bytearray)) else str(raw_b)
+                        _handle_line(text_line)
+                        if _is_cancelled():
+                            _raise_cancelled()
+                rc = proc.wait()
+            finally:
+                _kill_proc_group()
             if rc != 0 or not result_json.is_file():
                 err_msg = "\n".join(tail[-8:]) or f"拟音子进程退出码 {rc}"
                 raise RuntimeError(f"远端拟音引擎（{engine_id}）执行失败：{err_msg}")

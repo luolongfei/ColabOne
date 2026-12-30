@@ -7219,3 +7219,79 @@ func TestHeartbeatSelfHealsOnceOnTransientWSAnd401TokenRotation(t *testing.T) {
 		}
 	})
 }
+
+func TestAllocatePrefersReturnedMachineShape(t *testing.T) {
+	vault := newMemoryVault()
+	client := &fakeColabClient{
+		getAssignFn: func(ctx context.Context, nbh, variant, accel, shape string) (*Assignment, string, error) {
+			return nil, "xsrf-tok", nil
+		},
+		postAssign: func(ctx context.Context, nbh, token, variant, accel, shape string) (*Assignment, error) {
+			return &Assignment{
+				Endpoint:     "m-s-shape-1",
+				RuntimeName:  "runtimes/r-shape-1",
+				Variant:      "GPU",
+				Accelerator:  "T4",
+				MachineShape: "STANDARD",
+				RuntimeProxyInfo: &RuntimeProxyInfo{
+					URL:                   "https://8080-m-s-shape-1.prod.colab.dev",
+					Token:                 "tok-shape",
+					TokenExpiresInSeconds: 3600,
+				},
+			}, nil
+		},
+	}
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:         vault,
+		ClientFactory: func(string) (ColabClient, error) { return client, nil },
+	})
+	sess, err := p.Allocate(context.Background(), "T4", AllocateOptions{})
+	if err != nil {
+		t.Fatalf("Allocate failed: %v", err)
+	}
+	if sess.MachineShape != "STANDARD" {
+		t.Fatalf("expected Allocate to prefer returned MachineShape=STANDARD over requested HIGH_RAM, got %q", sess.MachineShape)
+	}
+	if sess.RuntimeName != "runtimes/r-shape-1" {
+		t.Fatalf("expected RuntimeName preserved, got %q", sess.RuntimeName)
+	}
+}
+
+func TestAccountAttachesDefaultDeadlineWhenCallerOmitsOne(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", map[string]any{"token": "tok"})
+
+	var ccuHasDeadline, listHasDeadline bool
+	var ccuTTL, listTTL time.Duration
+	client := &fakeColabClient{
+		consumption: func(ctx context.Context) (*ConsumptionInfo, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				ccuHasDeadline = true
+				ccuTTL = time.Until(dl)
+			}
+			return &ConsumptionInfo{PaidComputeUnitsBalance: 10}, nil
+		},
+		listFn: func(ctx context.Context) ([]ListedAssignment, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				listHasDeadline = true
+				listTTL = time.Until(dl)
+			}
+			return nil, nil
+		},
+	}
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Auth:          &fakeAuth{profile: map[string]string{"email": "u@example.com"}},
+		Vault:         vault,
+		ClientFactory: func(string) (ColabClient, error) { return client, nil },
+	})
+
+	if _, err := p.Account(context.Background()); err != nil {
+		t.Fatalf("Account failed: %v", err)
+	}
+	if !ccuHasDeadline || !listHasDeadline {
+		t.Fatalf("expected Account to attach a default deadline when caller passes context.Background(), ccu=%v list=%v", ccuHasDeadline, listHasDeadline)
+	}
+	if ccuTTL <= 0 || ccuTTL > colabOneDefaultAccountTimeout+time.Second || listTTL <= 0 || listTTL > colabOneDefaultAccountTimeout+time.Second {
+		t.Fatalf("unexpected default Account deadline TTL: ccu=%v list=%v", ccuTTL, listTTL)
+	}
+}

@@ -53,11 +53,18 @@ var colabOneNotifierNonGlobalPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("::/128"),
 	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
 	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:10::/28"),
+	netip.MustParsePrefix("2001:20::/28"),
 	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
 	netip.MustParsePrefix("fc00::/7"),
 	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fec0::/10"),
 	netip.MustParsePrefix("ff00::/8"),
 }
 
@@ -72,7 +79,8 @@ func colabOneIsPublicNotificationIP(addr netip.Addr) bool {
 		addr.IsLinkLocalMulticast() ||
 		addr.IsInterfaceLocalMulticast() ||
 		addr.IsMulticast() ||
-		addr.IsUnspecified() {
+		addr.IsUnspecified() ||
+		!addr.IsGlobalUnicast() {
 		return false
 	}
 	for _, pfx := range colabOneNotifierNonGlobalPrefixes {

@@ -407,17 +407,59 @@ describe("fashion model generation lifecycle", () => {
     });
   }
 
-  it("invalidates old angles when selecting a different identity anchor", async () => {
+  it("preserves per-hero turnaround views when switching anchors and saves hero provenance metadata", async () => {
     const { state } = studio();
     await nextTick();
-    state.heroCandidates = [heroA, heroB];
+    const heroAWithMeta = {
+      ...heroA,
+      engineId: "colab_qwen21",
+      audience: "adult_female",
+      promptZh: "初版中文描述",
+      promptEn: "initial english prompt",
+    };
+    const heroBWithMeta = {
+      ...heroB,
+      engineId: "api_volcengine",
+      audience: "kids_young",
+      promptZh: "第二版中文描述",
+      promptEn: "second english prompt",
+    };
+    state.heroCandidates = [heroAWithMeta, heroBWithMeta];
     state.selectedHeroId = "a";
     state.generatedViews = [sideA];
+
+    // Switching to hero B shows hero B's empty views (not hero A's views).
     state.selectHero("b");
     expect(state.generatedViews).toEqual([]);
     expect(state.allCurrentViewsForApply.map((v: any) => v.data_url)).toEqual([
       heroB.data_url,
     ]);
+
+    // Switching back to hero A restores hero A's cached turnaround views intact.
+    state.selectHero("a");
+    expect(state.generatedViews).toEqual([sideA]);
+
+    // Even if form prompt/engine changed for a newer batch, saving hero A persists hero A's provenance.
+    state.selectedEngine = "api_openai";
+    state.promptZh = "改动后的草稿描述";
+    state.promptEn = "changed draft prompt";
+    mocks.command.mockClear();
+    mocks.command.mockResolvedValueOnce({ model: { id: "saved-a" } });
+    mocks.command.mockResolvedValueOnce({ models: [] });
+    await state.handleSaveToLibrary();
+    expect(mocks.command).toHaveBeenCalledWith(
+      "fashion.models.save",
+      expect.objectContaining({
+        audience: "adult_female",
+        engine: "colab_qwen21",
+        prompt_zh: "初版中文描述",
+        prompt_en: "initial english prompt",
+      }),
+    );
+
+    // Removing hero A cleans up its cached views.
+    state.removeHeroCandidate("a");
+    expect(state.generatedViews).toEqual([]);
   });
 
   it("retains the previous model after an empty generation response or failure", async () => {

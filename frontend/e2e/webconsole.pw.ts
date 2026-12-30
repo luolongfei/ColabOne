@@ -307,8 +307,12 @@ test("desktop Settings Remote Web Console card toggles on default port 3232, gen
     )
     .toContain("http://127.0.0.1:3232/_colabone_web/redeem?ticket=once999");
 
-  // Revoke sessions
+  // Revoke sessions (requires popconfirm confirmation)
   await page.getByTestId("settings-web-console-revoke-btn").click();
+  await page
+    .locator(".ant-popconfirm .ant-btn-primary, .ant-popover .ant-btn-primary")
+    .last()
+    .click();
   await expect(card).not.toContainText("2 个在线会话");
 
   // Toggle web console OFF

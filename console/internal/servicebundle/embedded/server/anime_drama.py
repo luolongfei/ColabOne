@@ -36,6 +36,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -48,6 +49,7 @@ from common.comfyui import (
     ColabOneAnimeEpisodeSpec,
     WorkflowRunRequest,
     format_colabone_duration_zh,
+    validate_colabone_hf_token,
 )
 from common.files import atomic_json, colabone_sanitized_subprocess_env
 from server.anime_sfx_engines import (
@@ -73,6 +75,10 @@ from server.fashion_tryon import (
     build_minimax_h3_tryon_workflow,
     build_qwen_image_edit_tryon_workflow,
     build_rmbg3_garment_matte_prompt,
+)
+from server.short_drama_subtitles import (
+    build_colabone_ass_burn_vf,
+    colabone_ensure_builtin_font,
 )
 
 # ---------------------------------------------------------------------------
@@ -1471,19 +1477,24 @@ def build_colabone_25d_parallax_ffmpeg_cmd(
         fg_x = "iw/2-(iw/zoom/2)"
 
     if fg_rgba_image is not None and fg_rgba_image.is_file():
+        # Feed a single still frame per input (no -loop 1) so zoompan emits d=total_frames
+        # exactly once, and preserve RGBA alpha via split + alphaextract + alphamerge.
         filt = (
             f"[0:v]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
             f"zoompan=z='{bg_z}':x='{bg_x}':y='ih/2-(ih/zoom/2)':d={total_frames}:s={w}x{h}:fps={fps}[bg];"
-            f"[1:v]format=rgba,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},"
-            f"zoompan=z='{fg_z}':x='{fg_x}':y='ih/2-(ih/zoom/2)+sin(on*0.18)*2':d={total_frames}:s={w}x{h}:fps={fps}[fg];"
+            f"[1:v]format=rgba,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},split=2[fg_src_rgb][fg_src_a];"
+            f"[fg_src_rgb]format=rgb24,zoompan=z='{fg_z}':x='{fg_x}':y='ih/2-(ih/zoom/2)+sin(on*0.18)*2':d={total_frames}:s={w}x{h}:fps={fps},format=rgba[fg_rgb];"
+            f"[fg_src_a]alphaextract,zoompan=z='{fg_z}':x='{fg_x}':y='ih/2-(ih/zoom/2)+sin(on*0.18)*2':d={total_frames}:s={w}x{h}:fps={fps},format=gray[fg_a];"
+            f"[fg_rgb][fg_a]alphamerge[fg];"
             f"[bg][fg]overlay=0:0:shortest=1,format=yuv420p[vout]"
         )
         return [
             ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-t", f"{dur:.3f}", "-i", str(bg_image),
-            "-loop", "1", "-t", f"{dur:.3f}", "-i", str(fg_rgba_image),
+            "-i", str(bg_image),
+            "-i", str(fg_rgba_image),
             "-filter_complex", filt,
             "-map", "[vout]",
+            "-t", f"{dur:.3f}",
             *cfr_args, "-r", str(fps), "-pix_fmt", "yuv420p",
             *enc_args, "-movflags", "+faststart", str(out_mp4),
         ]
@@ -1495,9 +1506,10 @@ def build_colabone_25d_parallax_ffmpeg_cmd(
     )
     return [
         ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-        "-loop", "1", "-t", f"{dur:.3f}", "-i", str(bg_image),
+        "-i", str(bg_image),
         "-filter_complex", filt,
         "-map", "[vout]",
+        "-t", f"{dur:.3f}",
         *cfr_args, "-r", str(fps), "-pix_fmt", "yuv420p",
         *enc_args, "-movflags", "+faststart", str(out_mp4),
     ]
@@ -1513,6 +1525,89 @@ def _format_ass_ts(seconds: float) -> str:
     mins = total_m % 60
     hrs = total_m // 60
     return f"{hrs}:{mins:02d}:{sec:02d}.{cs:02d}"
+
+
+_ASS_SPEAKER_UNSAFE_RE = re.compile(r"[,\r\n{}\\\x00-\x1f\x7f]+")
+
+
+def _sanitize_ass_speaker(raw: Any) -> str:
+    cleaned = _ASS_SPEAKER_UNSAFE_RE.sub(" ", str(raw or "")).strip()
+    return re.sub(r"\s+", " ", cleaned)[:80]
+
+
+def build_colabone_anime_dialogue_concat_cmd(
+    *,
+    ffmpeg_bin: str,
+    wav_paths: list[Path],
+    out_wav: Path,
+    pause_seconds: float = 0.25,
+) -> list[str]:
+    """Build FFmpeg command concatenating multiple dialogue WAVs with normalized 48 kHz stereo and turn gaps."""
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+    filters: list[str] = []
+    labels: list[str] = []
+    input_idx = 0
+    for i, wp in enumerate(wav_paths):
+        cmd.extend(["-i", str(wp)])
+        speech_idx = input_idx
+        input_idx += 1
+        filters.append(f"[{speech_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo[l{i}]")
+        labels.append(f"[l{i}]")
+        if i < len(wav_paths) - 1:
+            cmd.extend(["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={pause_seconds:.3f}"])
+            sil_idx = input_idx
+            input_idx += 1
+            filters.append(f"[{sil_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo[p{i}]")
+            labels.append(f"[p{i}]")
+    filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[out]")
+    cmd.extend([
+        "-filter_complex", ";".join(filters),
+        "-map", "[out]",
+        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+        str(out_wav),
+    ])
+    return cmd
+
+
+def build_colabone_anime_video_concat_cmd(
+    *,
+    ffmpeg_bin: str,
+    shot_clips: list[tuple[Path, float]],
+    out_mp4: Path,
+    width: int,
+    height: int,
+    target_fps: int,
+    deflicker_enabled: bool = False,
+    use_nvenc: bool = False,
+) -> list[str]:
+    """Normalize every shot clip to its exact timeline duration before concatenating so A/V never drifts."""
+    cfr_args = _resolve_ffmpeg_cfr_args(ffmpeg_bin)
+    enc_args = _build_h264_encode_args(16, use_nvenc=use_nvenc)
+    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
+    filters: list[str] = []
+    labels: list[str] = []
+    for idx, (clip_path, dur) in enumerate(shot_clips):
+        safe_dur = max(0.1, float(dur))
+        cmd.extend(["-i", str(clip_path)])
+        filters.append(
+            f"[{idx}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={int(target_fps)},"
+            f"tpad=stop_mode=clone:stop_duration={safe_dur:.3f},"
+            f"trim=duration={safe_dur:.3f},setpts=PTS-STARTPTS[v{idx}]"
+        )
+        labels.append(f"[v{idx}]")
+    tail = f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0"
+    if deflicker_enabled:
+        tail += ",deflicker=mode=pm:size=5"
+    tail += ",format=yuv420p[vout]"
+    filters.append(tail)
+    cmd.extend([
+        "-filter_complex", ";".join(filters),
+        "-map", "[vout]",
+        *cfr_args, "-r", str(int(target_fps)), "-pix_fmt", "yuv420p",
+        *enc_args, "-an", str(out_mp4),
+    ])
+    return cmd
 
 
 def _escape_ass_text(text: str) -> str:
@@ -1573,7 +1668,7 @@ def build_colabone_bilingual_ass(
         end = _format_ass_ts(float(item.get("end", 0.0)))
         if start == end:
             continue
-        speaker = str(item.get("speaker") or "").strip()
+        speaker = _sanitize_ass_speaker(item.get("speaker"))
         if speaker and speaker not in speaker_map:
             speaker_map[speaker] = speaker_outlines[len(speaker_map) % len(speaker_outlines)]
         outline_tag = f"{{\\3c{speaker_map[speaker]}}}" if speaker in speaker_map else ""
@@ -1905,7 +2000,7 @@ class ColabOneAnimeDramaRunner:
 
     def generate_cast_views(self, task: Any, payload: dict[str, Any]) -> dict[str, Any]:
         """Generate 2D anime hero candidates or multi-view turnaround / expression sheets."""
-        hf_token = str(payload.get("hf_token") or "")
+        hf_token = validate_colabone_hf_token(str(payload.get("hf_token") or ""))
         raw_engine = str(payload.get("engine") or "qwen21").strip().lower()
         engine = (
             "minimax_h3"
@@ -2033,7 +2128,7 @@ class ColabOneAnimeDramaRunner:
 
     def generate_shot_keyframe(self, task: Any, payload: dict[str, Any]) -> dict[str, Any]:
         """Generate a single storyboard shot's 2D start (and optional end) keyframe for pre-render review."""
-        hf_token = str(payload.get("hf_token") or "")
+        hf_token = validate_colabone_hf_token(str(payload.get("hf_token") or ""))
         raw_engine = str(payload.get("engine") or "qwen21").strip().lower()
         engine = (
             "minimax_h3"
@@ -2106,7 +2201,7 @@ class ColabOneAnimeDramaRunner:
 
     def edit_shot_keyframe(self, task: Any, payload: dict[str, Any]) -> dict[str, Any]:
         """Surgically refine a shot's 2D keyframe (expression/pose/end-frame) via Qwen-Image-Edit 2511."""
-        hf_token = str(payload.get("hf_token") or "")
+        hf_token = validate_colabone_hf_token(str(payload.get("hf_token") or ""))
         anime_style = str(payload.get("anime_style") or "jp_cel").strip().lower()
         aspect_ratio = str(payload.get("aspect_ratio") or "16:9").strip()
         instruction = str(payload.get("instruction") or "").strip()
@@ -2464,7 +2559,7 @@ class ColabOneAnimeDramaRunner:
                     shutil.copy2(wav0, cached_wav)
                     dur = d0
                     line_timings = [{
-                        "offset": 0.12,
+                        "offset": 0.0,
                         "duration": d0,
                         "speaker": line0.speaker_name or line0.speaker_id,
                         "text_primary": line0.text_primary,
@@ -2474,14 +2569,8 @@ class ColabOneAnimeDramaRunner:
                 else:
                     # Sequential alternating dialogue with 0.25s natural turn gap + aligned dual speaker tracks.
                     pause = 0.25
-                    offset = 0.10
-                    cmd = [ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error"]
-                    filters: list[str] = []
-                    labels: list[str] = []
-                    for i, (ln, wp, ld) in enumerate(line_wavs):
-                        cmd.extend(["-i", str(wp)])
-                        filters.append(f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo[l{i}]")
-                        labels.append(f"[l{i}]")
+                    offset = 0.0
+                    for i, (ln, _wp, ld) in enumerate(line_wavs):
                         line_timings.append({
                             "offset": offset,
                             "duration": ld,
@@ -2492,12 +2581,13 @@ class ColabOneAnimeDramaRunner:
                         })
                         offset += ld
                         if i < len(line_wavs) - 1:
-                            sil_idx = len(line_wavs) + i
-                            cmd.extend(["-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={pause:.3f}"])
-                            labels.append(f"[{sil_idx}:a]")
                             offset += pause
-                    filters.append(f"{''.join(labels)}concat=n={len(labels)}:v=0:a=1[out]")
-                    cmd.extend(["-filter_complex", ";".join(filters), "-map", "[out]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(cached_wav)])
+                    cmd = build_colabone_anime_dialogue_concat_cmd(
+                        ffmpeg_bin=ffmpeg_bin,
+                        wav_paths=[wp for _, wp, _ in line_wavs],
+                        out_wav=cached_wav,
+                        pause_seconds=pause,
+                    )
                     subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, env=env)
                     dur = _read_wav_duration_seconds(cached_wav)
 
@@ -3052,30 +3142,23 @@ class ColabOneAnimeDramaRunner:
         task.note("Stage 6/6 正在执行四轨自动闪避混音、双语 ASS 字幕烧录与成片封装")
         out_dir = proj_dir / "output"
         out_dir.mkdir(parents=True, exist_ok=True)
-        concat_list = out_dir / "concat.txt"
-        concat_lines = [
-            "file '" + shot_videos[s.shot_id].as_posix().replace("'", "'\\''") + "'"
-            for s in episode.shots
-        ]
-        concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
         raw_video_concat = out_dir / "episode_video_only.mp4"
         w_out, h_out = anime_final_dimensions(episode.aspect_ratio)
-        cfr_args = _resolve_ffmpeg_cfr_args(ffmpeg_bin)
         enc_args = _build_h264_encode_args(16, use_nvenc=use_nvenc)
 
-        vf_chain = f"scale={w_out}:{h_out}:force_original_aspect_ratio=decrease,pad={w_out}:{h_out}:(ow-iw)/2:(oh-ih)/2"
-        if episode.deflicker_enabled:
-            vf_chain += ",deflicker=mode=pm:size=5"
-
+        video_concat_cmd = build_colabone_anime_video_concat_cmd(
+            ffmpeg_bin=ffmpeg_bin,
+            shot_clips=[(shot_videos[s.shot_id], shot_durations[s.shot_id]) for s in episode.shots],
+            out_mp4=raw_video_concat,
+            width=w_out,
+            height=h_out,
+            target_fps=episode.target_fps,
+            deflicker_enabled=episode.deflicker_enabled,
+            use_nvenc=use_nvenc,
+        )
         subprocess.run(
-            [
-                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "concat", "-safe", "0", "-i", str(concat_list),
-                "-vf", vf_chain,
-                *cfr_args, "-r", str(episode.target_fps), "-pix_fmt", "yuv420p",
-                *enc_args, "-an", str(raw_video_concat),
-            ],
+            video_concat_cmd,
             check=True,
             stdin=subprocess.DEVNULL,
             env=env,
@@ -3083,7 +3166,16 @@ class ColabOneAnimeDramaRunner:
 
         # Assemble master stems.
         dlg_stem = self._concat_shot_audio_stem(ffmpeg_bin, env, episode, shot_durations, lambda s: shot_audio_paths.get(s.shot_id), out_dir / "stem_dialogue.wav")
-        sfx_stem = self._assemble_sfx_stem(ffmpeg_bin, env, episode, shot_durations, proj_dir, out_dir / "stem_sfx.wav", input_files=input_files)
+        sfx_stem = self._assemble_sfx_stem(
+            ffmpeg_bin,
+            env,
+            episode,
+            shot_durations,
+            proj_dir,
+            out_dir / "stem_sfx.wav",
+            input_files=input_files,
+            include_foley=(sfx_eff != "off"),
+        )
         master_wav = out_dir / "master_audio.wav"
         mix_cmd = build_colabone_anime_mix_cmd(
             ffmpeg_bin=ffmpeg_bin,
@@ -3110,15 +3202,9 @@ class ColabOneAnimeDramaRunner:
             "-i", str(master_wav),
         ]
         if episode.subtitle_burn_in and episode.subtitle_mode != "none" and subtitle_entries:
-            escaped_ass = (
-                str(ass_path)
-                .replace("\\", "/")
-                .replace(":", "\\:")
-                .replace("'", "\\'")
-                .replace("[", "\\[")
-                .replace("]", "\\]")
-            )
-            mux_cmd.extend(["-vf", f"ass='{escaped_ass}'", *enc_args, "-pix_fmt", "yuv420p"])
+            fonts_dir = self._resolve_subtitle_fonts_dir(task, out_dir)
+            vf_ass = build_colabone_ass_burn_vf(ass_path, fonts_dir)
+            mux_cmd.extend(["-vf", vf_ass, *enc_args, "-pix_fmt", "yuv420p"])
         else:
             mux_cmd.extend(["-c:v", "copy"])
         mux_cmd.extend([
@@ -3333,6 +3419,23 @@ class ColabOneAnimeDramaRunner:
         subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, env=env)
         return out_wav
 
+    def _resolve_subtitle_fonts_dir(self, task: Any, out_dir: Path) -> Path | None:
+        """Stage Noto Sans CJK SC into a dedicated fontsdir for libass burn-in, falling back safely."""
+        try:
+            fonts_cache = Path(self.comfy.runtime.root) / "short-drama-fonts"
+            _, font_file = colabone_ensure_builtin_font(task, "noto_sans_cjk", fonts_cache)
+            staged_dir = out_dir / "sub_fonts"
+            if not staged_dir.is_symlink():
+                staged_dir.mkdir(parents=True, exist_ok=True)
+                staged_font = staged_dir / font_file.name
+                if not staged_font.exists():
+                    shutil.copyfile(font_file, staged_font)
+                return staged_dir
+        except Exception:
+            pass
+        sys_fonts = Path("/usr/share/fonts")
+        return sys_fonts if sys_fonts.is_dir() else None
+
     def _assemble_sfx_stem(
         self,
         ffmpeg_bin: str,
@@ -3343,14 +3446,20 @@ class ColabOneAnimeDramaRunner:
         out_wav: Path,
         *,
         input_files: dict[str, Path] | None = None,
+        include_foley: bool | None = None,
     ) -> Path | None:
         per_shot_sfx: dict[str, Path] = {}
         in_map = input_files or {}
+        use_foley = (
+            bool(include_foley)
+            if include_foley is not None
+            else str(episode.sfx_engine or "auto").strip().lower() not in ("off", "none", "disabled")
+        )
         for shot in episode.shots:
             s_dir = proj_dir / "shots" / shot.shot_id
             layers: list[Path] = []
             foley = s_dir / "foley.wav"
-            if foley.is_file():
+            if use_foley and foley.is_file():
                 layers.append(foley)
             for tag in normalize_anime_sfx_tags(shot.anime_sfx_tags):
                 tag_wav = s_dir / f"cue_{tag}.wav"
@@ -3373,7 +3482,10 @@ class ColabOneAnimeDramaRunner:
                     cmd.extend(["-i", str(lp)])
                     fparts.append(f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={dur:.3f},atrim=0:{dur:.3f}[l{i}]")
                     lbls.append(f"[l{i}]")
-                fparts.append(f"{''.join(lbls)}amix=inputs={len(lbls)}:duration=first:normalize=0[m]")
+                fparts.append(
+                    f"{''.join(lbls)}amix=inputs={len(lbls)}:duration=first:normalize=0,"
+                    f"alimiter=limit=0.95:attack=3:release=40[m]"
+                )
                 cmd.extend(["-filter_complex", ";".join(fparts), "-map", "[m]", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(merged)])
                 subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, env=env)
                 per_shot_sfx[shot.shot_id] = merged

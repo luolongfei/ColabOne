@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import { Popover as APopover } from "ant-design-vue";
 import type { TooltipPlacement } from "ant-design-vue/es/tooltip";
 import { PhQuestion } from "@phosphor-icons/vue";
+import { colabOneLocaleCode, t } from "./i18n";
 
 export interface ColabOneHelpBadgeItem {
   label: string;
@@ -29,7 +30,7 @@ const props = withDefaults(
     items: () => [],
     tip: "",
     placement: "top",
-    ariaLabel: "查看名词解释",
+    ariaLabel: "",
     size: 13,
   },
 );
@@ -37,7 +38,15 @@ const props = withDefaults(
 const open = ref(false);
 
 const resolvedAria = computed(
-  () => props.ariaLabel || (props.title ? `了解「${props.title}」` : "查看说明"),
+  () =>
+    props.ariaLabel ||
+    (props.title ? t("common.helpAbout", { title: props.title }) : t("common.helpInfo")),
+);
+
+const itemSeparator = computed(() =>
+  colabOneLocaleCode.value === "en-US" || colabOneLocaleCode.value === "ko-KR"
+    ? ": "
+    : "：",
 );
 </script>
 
@@ -58,7 +67,7 @@ const resolvedAria = computed(
         <p v-if="content" class="co-help-badge-desc">{{ content }}</p>
         <ul v-if="items && items.length > 0" class="co-help-badge-list">
           <li v-for="(item, idx) in items" :key="idx" class="co-help-badge-item">
-            <strong>{{ item.label }}：</strong>
+            <strong>{{ item.label }}{{ itemSeparator }}</strong>
             <span>{{ item.desc }}</span>
           </li>
         </ul>
@@ -69,6 +78,8 @@ const resolvedAria = computed(
       type="button"
       class="co-help-badge-btn"
       :aria-label="resolvedAria"
+      :aria-expanded="open"
+      aria-haspopup="dialog"
       @click.prevent.stop
     >
       <PhQuestion :size="size" weight="bold" aria-hidden="true" />
@@ -78,6 +89,7 @@ const resolvedAria = computed(
 
 <style scoped>
 .co-help-badge-btn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -96,6 +108,14 @@ const resolvedAria = computed(
     border-color 0.16s ease,
     color 0.16s ease,
     background-color 0.16s ease;
+}
+
+@media (pointer: coarse) {
+  .co-help-badge-btn::before {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
 }
 
 .co-help-badge-btn:hover,

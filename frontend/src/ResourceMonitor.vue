@@ -140,7 +140,6 @@ function openMetricDetail(metric: MetricKey): void {
 }
 
 const tracker = new ColabOneTelemetryTracker();
-const nowTick = ref<number>(Date.now());
 const telemetry = shallowRef<ColabOneTelemetry>(
   tracker.pushSnapshot(props.runtime, Date.now() / 1000),
 );
@@ -150,7 +149,6 @@ let tickTimer: ReturnType<typeof setInterval> | undefined;
 function tickTelemetry() {
   if (props.ipcDisconnected || isPaused.value || document.hidden) return;
   const nowMs = Date.now();
-  nowTick.value = nowMs;
   if (props.runtime.state === "ready" || telemetry.value.online) {
     telemetry.value = tracker.pushSnapshot(props.runtime, nowMs / 1000);
   }
@@ -166,13 +164,11 @@ watch(
   () => props.runtime,
   (nextRuntime) => {
     const nowMs = Date.now();
-    nowTick.value = nowMs;
     if (isPaused.value && nextRuntime.id && nextRuntime.id === tracker.activeId) {
       return;
     }
     telemetry.value = tracker.pushSnapshot(nextRuntime, nowMs / 1000);
   },
-  { deep: true },
 );
 
 onMounted(() => {
@@ -210,11 +206,22 @@ function seriesPeak(values: number[]): number {
   return max;
 }
 
-function seriesAverage(values: number[]): number {
-  const active = values.filter((v) => Number.isFinite(v) && v > 0);
-  if (!active.length) return 0;
-  const sum = active.reduce((acc, v) => acc + v, 0);
-  return sum / active.length;
+function seriesAverage(values: number[], sampleCount?: number): number {
+  const count =
+    typeof sampleCount === "number"
+      ? Math.max(0, Math.min(values.length, Math.floor(sampleCount)))
+      : values.length;
+  if (count === 0) return 0;
+  const recent = values.slice(values.length - count);
+  let sum = 0;
+  let valid = 0;
+  for (const v of recent) {
+    if (Number.isFinite(v)) {
+      sum += v;
+      valid += 1;
+    }
+  }
+  return valid > 0 ? sum / valid : 0;
 }
 
 const effectiveDriveConnected = computed<boolean>(() =>
@@ -775,7 +782,7 @@ const stackedRows = computed<StackedRowItem[]>(() => {
           },
           {
             label: t("monitor.statAvg60s"),
-            value: `${seriesAverage(tel.ramSeries).toFixed(1)}%`,
+            value: `${seriesAverage(tel.ramSeries, tel.sampleCount).toFixed(1)}%`,
           },
           {
             label: t("monitor.statPeak60s"),
@@ -812,7 +819,7 @@ const stackedRows = computed<StackedRowItem[]>(() => {
       : [
           {
             label: t("monitor.statAvg60s"),
-            value: `${seriesAverage(tel.cpuSeries).toFixed(1)}%`,
+            value: `${seriesAverage(tel.cpuSeries, tel.sampleCount).toFixed(1)}%`,
           },
           {
             label: t("monitor.statPeak60s"),

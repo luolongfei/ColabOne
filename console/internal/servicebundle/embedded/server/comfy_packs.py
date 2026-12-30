@@ -2920,18 +2920,18 @@ class ColabOneComfyPackManager:
         evicted_any = False
         for _mtime, subdir, target, filename in candidates:
             try:
-                if target.is_symlink() or not target.is_file():
-                    continue
-                target.unlink(missing_ok=True)
-                evicted_any = True
-                for suffix in (".part",):
-                    part_p = target.with_name(target.name + suffix)
-                    if part_p.exists() and not part_p.is_symlink():
-                        part_p.unlink(missing_ok=True)
-                    meta_p = metadata_path(part_p)
-                    if meta_p.exists() and not meta_p.is_symlink():
-                        meta_p.unlink(missing_ok=True)
                 with self.lock:
+                    if target.is_symlink() or not target.is_file():
+                        continue
+                    target.unlink(missing_ok=True)
+                    evicted_any = True
+                    for suffix in (".part",):
+                        part_p = target.with_name(target.name + suffix)
+                        if part_p.exists() and not part_p.is_symlink():
+                            part_p.unlink(missing_ok=True)
+                        meta_p = metadata_path(part_p)
+                        if meta_p.exists() and not meta_p.is_symlink():
+                            meta_p.unlink(missing_ok=True)
                     receipt_path = subdir / "verified.json"
                     if not receipt_path.is_symlink():
                         receipt = self._read_verified_receipt(subdir)

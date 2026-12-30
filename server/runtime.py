@@ -1231,10 +1231,13 @@ class ColabOneRuntime:
         self._workflow_worker_active = False
         self._comfy_stopping = False
         self._active_workflow_task_id = ""
+        self._active_workflow_req = None
         self._active_workflow_input_ids: set[str] = set()
+        self._disk_reclaim_lock = threading.RLock()
         self._unassign_lock = threading.Lock()
         self._unassigned = False
         self._live_starting = False
+        self._engine_starting = False
         self.http = http or _create_http_session()
         self.http.trust_env = False
         if isinstance(self.http, requests.Session):
@@ -1251,7 +1254,10 @@ class ColabOneRuntime:
         self._seq_counter = 0
         self._reconciled_tombstones: set[tuple[str, str, int]] = set()
         self._local_api_id_overrides: set[str] = set()
-        self._comfy_output_export_lock = threading.Lock()
+        self._comfy_output_export_lock = threading.RLock()
+        self._manual_export_active = 0
+        self._manual_export_idle = threading.Event()
+        self._manual_export_idle.set()
         self._auto_export_queue: deque[str] = deque()
         self._auto_export_queued_ids: set[str] = set()
         self._auto_export_active = False
@@ -1621,8 +1627,14 @@ class ColabOneRuntime:
         _live_avatars: list[dict] | None = None,
         _live_driving_motions: list[dict] | None = None,
     ):
+        dead_proc = None
         with self.lock:
-            if self.proc and self.proc.poll() is not None:
+            if (
+                self.proc
+                and not self._engine_starting
+                and self.proc.poll() is not None
+            ):
+                dead_proc = self.proc
                 self.proc, self.loaded = None, None
                 self.active_options = {}
                 self.active_llm_engine = {}
@@ -1639,6 +1651,8 @@ class ColabOneRuntime:
             deadline = self.deadline
             release_reason = self.release_reason
             release_triggered_at = self.release_triggered_at
+        if dead_proc is not None:
+            self._terminate_engine_proc(dead_proc)
         try:
             comfy_status = dict(self.comfy.status(fast=fast) if fast else self.comfy.status())
         except TypeError:
@@ -1849,10 +1863,12 @@ class ColabOneRuntime:
                 pass
         return total
 
-    @synchronized
     def list_models(self):
+        with self.lock:
+            models_snapshot = list(self.models.values())
+            loaded_id = self.loaded
         out = []
-        for m in self.models.values():
+        for m in models_snapshot:
             size = sum(f.size for f in m.files)
             downloaded = self.installed(m)
             out.append(
@@ -1860,7 +1876,7 @@ class ColabOneRuntime:
                 | {
                     "api_id": resolve_colabone_api_model_id(m),
                     "downloaded": downloaded,
-                    "loaded": self.loaded == m.id,
+                    "loaded": loaded_id == m.id,
                     "size": size,
                     "cached_bytes": size if downloaded else self._partial_cached_bytes(m),
                 }
@@ -1870,6 +1886,10 @@ class ColabOneRuntime:
     def add_model(self, spec):
         m = ModelSpec.model_validate(spec)
         with self.lock:
+            if self.quiescing or self.stopping.is_set():
+                raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             existing = self.models.get(m.id)
             if existing and existing != m:
                 if (
@@ -1893,6 +1913,10 @@ class ColabOneRuntime:
     def update_model_api_id(self, model_id: str, api_id: str):
         clean_api_id = validate_colabone_api_model_id(api_id, allow_empty=True)
         with self.lock:
+            if self.quiescing or self.stopping.is_set():
+                raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
             existing = self.models.get(model_id)
             if existing is None:
                 raise KeyError(model_id)
@@ -3947,9 +3971,9 @@ class ColabOneRuntime:
                         attempt_detail = "启动超时"
                         last_error = "模型加载超过超时上限"
                 except BaseException:
-                    self._stop_engine()
+                    self._stop_engine(proc)
                     raise
-                self._stop_engine()
+                self._stop_engine(proc)
                 if (
                     engine_id == "strata"
                     and plan.extra.get("ple_io") == "direct"
@@ -5195,6 +5219,7 @@ class ColabOneRuntime:
                 if os.name != "nt" and "start_new_session" not in popen_kwargs:
                     popen_kwargs["start_new_session"] = True
                 self.proc = subprocess.Popen(args, **popen_kwargs)
+                self._engine_starting = True
                 return self.proc
 
     @synchronized
@@ -5204,6 +5229,7 @@ class ColabOneRuntime:
             raise ColabOneCancelledError("实例正在停止，已取消模型加载")
         if self.proc is not proc or proc.poll() is not None:
             raise RuntimeError("推理进程已退出，模型未加载成功，请查看运行日志")
+        self._engine_starting = False
         self.loaded, self.active_options = model_id, options or {}
         self.active_llm_engine = dict(llm_engine) if isinstance(llm_engine, dict) else {}
 
@@ -5213,21 +5239,33 @@ class ColabOneRuntime:
             return
         pid = getattr(proc, "pid", None)
         own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
-        can_killpg = False
-        if (
-            isinstance(pid, int)
+        can_killpg = (
+            os.name == "posix"
+            and isinstance(pid, int)
             and not isinstance(pid, bool)
             and pid > 0
             and hasattr(os, "killpg")
-            and hasattr(os, "getpgid")
             and pid != own_pgrp
-        ):
+        )
+        leader_alive = proc.poll() is None
+        if can_killpg and leader_alive and hasattr(os, "getpgid"):
             try:
                 can_killpg = os.getpgid(pid) == pid
             except OSError:
                 can_killpg = False
-        leader_alive = proc.poll() is None
-        if can_killpg:
+        skip_pg = False
+        if not leader_alive and can_killpg:
+            # If the reaped leader PID is live in the PID table, it was recycled
+            # by another process; never signal a recycled PID's process group.
+            try:
+                os.kill(pid, 0)
+                skip_pg = True
+            except ProcessLookupError:
+                skip_pg = False
+            except OSError:
+                skip_pg = True
+        effective_killpg = can_killpg and not skip_pg
+        if effective_killpg:
             try:
                 os.killpg(pid, signal.SIGTERM)
             except OSError:
@@ -5245,7 +5283,7 @@ class ColabOneRuntime:
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                if can_killpg:
+                if effective_killpg:
                     try:
                         os.killpg(pid, signal.SIGKILL)
                     except OSError:
@@ -5258,7 +5296,7 @@ class ColabOneRuntime:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
-        if can_killpg:
+        if effective_killpg:
             # Ensure any child CUDA workers in the engine's process group also exit.
             pg_deadline = time.monotonic() + 3.0
             while time.monotonic() < pg_deadline:
@@ -5275,25 +5313,31 @@ class ColabOneRuntime:
                 except OSError:
                     pass
 
-    def _stop_engine(self):
+    def _stop_engine(self, proc=None):
         with self._engine_lifecycle_lock:
             with self.lock:
-                proc = self.proc
+                cur_proc = self.proc
                 self.proc, self.loaded = None, None
+                self._engine_starting = False
                 self.active_options = {}
                 self.active_llm_engine = {}
-            self._terminate_engine_proc(proc)
+            self._terminate_engine_proc(cur_proc)
+            if proc is not None and proc is not cur_proc:
+                self._terminate_engine_proc(proc)
 
     def unload(self):
         self._refresh_comfy_queue_if_needed()
         with self._engine_lifecycle_lock:
             with self.lock:
+                if self.quiescing or self.stopping.is_set():
+                    raise ColabOneConflictError("实例正在准备释放")
                 if self.resetting:
                     raise ColabOneConflictError("实例正在重置，请稍候")
                 if self.busy():
                     raise ColabOneConflictError("请先停止当前任务")
                 proc = self.proc
                 self.proc, self.loaded = None, None
+                self._engine_starting = False
                 self.active_options = {}
                 self.active_llm_engine = {}
                 comfy_running = self.comfy.is_running()
@@ -6007,6 +6051,66 @@ class ColabOneRuntime:
             self._workflow_auto_release["task_id"] = next_task.id
         return next_item
 
+    def snapshot_active_workflow_keep_set(self):
+        """Infer model weights needed by the currently executing workflow (if any)."""
+        from server.disk_reclaim import (
+            ColabOneDiskKeepSet,
+            colabone_infer_workflow_keep_set,
+        )
+
+        keep = ColabOneDiskKeepSet()
+        with self.lock:
+            req = self._active_workflow_req
+        if req is None:
+            return keep
+        wf_id = str(getattr(req, "workflow_id", "") or "").strip()
+        if not wf_id:
+            return keep
+        try:
+            wf = self.comfy.store.get_workflow(wf_id)
+        except Exception:
+            return keep
+        try:
+            keep.update(colabone_infer_workflow_keep_set(self.comfy, wf, req))
+        except Exception:
+            pass
+        return keep
+
+    def _free_vram_for_audio_extract(self) -> None:
+        """Stop any loaded LLM and release ComfyUI GPU memory before audio_extract GPU workers."""
+        self._stop_engine()
+        if callable(
+            getattr(self.comfy.tts, "cancel_prefetch_and_release_warm_worker", None)
+        ):
+            try:
+                self.comfy.tts.cancel_prefetch_and_release_warm_worker(
+                    "comfyui_audio_extract"
+                )
+            except Exception:
+                pass
+        if self.comfy.is_running():
+            try:
+                self.comfy.free_memory(unload_models=True, release_tts_warm=True)
+            except Exception:
+                pass
+            from server.comfyui import _terminate_process_group
+
+            with self.comfy.lock:
+                proc = self.comfy.proc
+            try:
+                if proc is not None:
+                    _terminate_process_group(proc, timeout=5.0)
+            finally:
+                with self.comfy.lock:
+                    if self.comfy.proc is proc:
+                        self.comfy.proc = None
+                        self.comfy.state = "stopped"
+                        self.comfy.error = ""
+                        self.comfy._queue_cache = (0, 0)
+                        self.comfy._queue_checked_at = -10.0
+                        self.comfy._loaded_pack_signature = ""
+                        self.comfy._native_active_pack_id = ""
+
     def snapshot_pending_workflow_keep_set(self):
         """Infer the union of model weights needed by workflows currently waiting in the queue."""
         from server.disk_reclaim import (
@@ -6233,6 +6337,7 @@ class ColabOneRuntime:
             nonlocal worker_released
             self._workflow_worker_active = False
             self._active_workflow_task_id = ""
+            self._active_workflow_req = None
             self._active_workflow_input_ids = set()
             worker_released = True
 
@@ -6268,6 +6373,7 @@ class ColabOneRuntime:
                 try:
                     task.check()
                     with self.lock:
+                        self._active_workflow_req = req
                         stopping_now = bool(
                             self.quiescing
                             or self.resetting
@@ -6279,6 +6385,15 @@ class ColabOneRuntime:
                     if not skip_auto_release:
                         self._wait_for_pending_auto_drive_exports_before_workflow(task)
                     self._stop_live_for_exclusive_gpu("comfyui_run", task=task)
+                    try:
+                        cur_wf = self.comfy.store.get_workflow(req.workflow_id)
+                    except Exception:
+                        cur_wf = None
+                    if (
+                        isinstance(cur_wf, dict)
+                        and (cur_wf.get("pipeline") or {}).get("kind") == "audio_extract"
+                    ):
+                        self._free_vram_for_audio_extract()
                     self.comfy.run_workflow(task, req)
                     task.check()
                     final_state = "completed"
@@ -6295,6 +6410,10 @@ class ColabOneRuntime:
                         final_error = f"{scrubbed[:140]} ... {scrubbed[-355:]}"
                     else:
                         final_error = scrubbed
+                finally:
+                    with self.lock:
+                        if self._active_workflow_req is req:
+                            self._active_workflow_req = None
 
                 # Unconditionally harvest outputs for non-guest tasks, even if run_workflow()
                 # raised an Exception or ColabOneCancelledError after saving partial outputs.
@@ -6978,6 +7097,9 @@ class ColabOneRuntime:
                 self.last_active = time.time()
 
         final_state, final_error = "failed", ""
+        bind_fn = getattr(cancel_event, "bind_task", None)
+        if callable(bind_fn):
+            bind_fn(task)
         try:
             self.comfy.tts.cancel_prefetch_and_release_warm_worker("comfyui_fashion_model_gen")
             result = self.comfy.fashion_model_gen.generate(payload, task=task)
@@ -7055,6 +7177,9 @@ class ColabOneRuntime:
                 self.last_active = time.time()
 
         final_state, final_error = "failed", ""
+        bind_fn = getattr(cancel_event, "bind_task", None)
+        if callable(bind_fn):
+            bind_fn(task)
         try:
             self.comfy.tts.cancel_prefetch_and_release_warm_worker("comfyui_anime_gen")
             if action_key == "cast_generate":
@@ -7182,11 +7307,17 @@ class ColabOneRuntime:
 
         final_state, final_error = "failed", ""
         if action_key == "sam3_preview":
-            task.cancel_hook = lambda: self.comfy.audio_extract.env_mgr.cancel_task_workers(task.id)
+            with task.lock:
+                task.cancel_hook = lambda: self.comfy.audio_extract.env_mgr.cancel_task_workers(task.id)
+        bind_fn = getattr(cancel_event, "bind_task", None)
+        if callable(bind_fn):
+            bind_fn(task)
         try:
             if action_key == "sam3_preview":
-                self.comfy.tts.cancel_prefetch_and_release_warm_worker("comfyui_audio_extract")
+                self._free_vram_for_audio_extract()
                 req_sam = ColabOneAudioExtractSam3PreviewRequest.model_validate(body)
+                if not req_sam.task_id:
+                    req_sam = req_sam.model_copy(update={"task_id": task.id})
                 result = self.comfy.audio_extract.preview_sam3_mask(
                     req_sam,
                     is_cancelled=lambda: task.cancel.is_set(),
@@ -7207,7 +7338,8 @@ class ColabOneRuntime:
                 raise ValueError(final_error) from None
             raise RuntimeError(final_error) from None
         finally:
-            task.cancel_hook = None
+            with task.lock:
+                task.cancel_hook = None
             with self.lock:
                 self._finalize_task_locked(
                     task,
@@ -7611,6 +7743,12 @@ class ColabOneRuntime:
     def prefetch_comfyui_tts_previews(
         self, request_data: dict | ComfyTtsPreviewPrefetchRequest
     ) -> dict:
+        comfy_queue_busy = False
+        if self.comfy.is_running():
+            try:
+                comfy_queue_busy = sum(self.comfy.queue_counts()) > 0
+            except Exception:
+                comfy_queue_busy = False
         with self.lock:
             if self.quiescing or self.stopping.is_set():
                 raise ColabOneConflictError("实例正在准备释放")
@@ -7620,7 +7758,17 @@ class ColabOneRuntime:
                 t.state in ("running", "queued") and t.kind != "comfyui_tts_preview"
                 for t in self.tasks.values()
             )
-            if non_preview_busy:
+            llm_active = bool(
+                self.loaded
+                or self._engine_starting
+                or (self.proc is not None and self.proc.poll() is None)
+            )
+            if (
+                non_preview_busy
+                or llm_active
+                or comfy_queue_busy
+                or bool(self._workflow_queue)
+            ):
                 return {
                     "active": False,
                     "job_id": "",
@@ -8782,6 +8930,8 @@ class ColabOneRuntime:
         strata_trash_dir: Path | None = None
         strata_cfg_files: list[Path] = []
         with self.lock:
+            if self.quiescing or self.stopping.is_set():
+                raise ColabOneConflictError("实例正在准备释放")
             if self.resetting:
                 raise ColabOneConflictError("实例正在重置，请稍候")
             if self.busy() or self.loaded == model_id:
@@ -9147,12 +9297,22 @@ class ColabOneRuntime:
     ) -> dict | None:
         with self._comfy_output_export_lock:
             if auto_mode:
-                if self._auto_export_cancel.is_set() or self.stopping.is_set():
+                if (
+                    self._auto_export_cancel.is_set()
+                    or self.stopping.is_set()
+                    or self.resetting
+                ):
                     return None
                 if not self._drive_ready_for_auto_export():
                     return None
-            elif not self.drive.available():
-                raise ValueError("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
+            else:
+                with self.lock:
+                    if self.quiescing or self.stopping.is_set():
+                        raise ColabOneConflictError("实例正在准备释放")
+                    if self.resetting:
+                        raise ColabOneConflictError("实例正在重置，请稍候")
+                if not self.drive.available():
+                    raise ValueError("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
             current_mode = str(getattr(self.drive, "mode", "disabled") or "disabled")
 
             with self.comfy.store.lock:
@@ -9221,22 +9381,36 @@ class ColabOneRuntime:
                     return None
                 raise KeyError(output_id) from None
 
-            updated_rec = self.comfy.store.mark_output_drive_exported(
-                output_id,
-                drive_path=str(result.get("drive_path") or ""),
-                drive_folder=str(result.get("remote_folder") or ""),
-                drive_file_id=str(result.get("drive_file_id") or ""),
-                drive_web_view_link=str(result.get("drive_web_view_link") or ""),
-                drive_mode=str(result.get("mode") or current_mode),
-            )
-            if updated_rec is not None:
-                with self.lock:
-                    self._auto_export_backend_by_id[output_id] = backend_id
-                    if len(self._auto_export_backend_by_id) > 2000:
-                        oldest_key = next(iter(self._auto_export_backend_by_id))
-                        if oldest_key != output_id:
-                            self._auto_export_backend_by_id.pop(oldest_key, None)
-                self._mark_dirty("comfy_output:" + output_id)
+            with self.lock:
+                skip_meta_mutation = bool(
+                    self.resetting
+                    or self.stopping.is_set()
+                    or self.release_prepared
+                    or (not auto_mode and self.quiescing)
+                )
+            if not skip_meta_mutation:
+                updated_rec = self.comfy.store.mark_output_drive_exported(
+                    output_id,
+                    drive_path=str(result.get("drive_path") or ""),
+                    drive_folder=str(result.get("remote_folder") or ""),
+                    drive_file_id=str(result.get("drive_file_id") or ""),
+                    drive_web_view_link=str(result.get("drive_web_view_link") or ""),
+                    drive_mode=str(result.get("mode") or current_mode),
+                )
+                if updated_rec is not None:
+                    with self.lock:
+                        if not (
+                            self.resetting
+                            or self.stopping.is_set()
+                            or self.release_prepared
+                            or (not auto_mode and self.quiescing)
+                        ):
+                            self._auto_export_backend_by_id[output_id] = backend_id
+                            if len(self._auto_export_backend_by_id) > 2000:
+                                oldest_key = next(iter(self._auto_export_backend_by_id))
+                                if oldest_key != output_id:
+                                    self._auto_export_backend_by_id.pop(oldest_key, None)
+                            self._mark_dirty("comfy_output:" + output_id)
 
             payload = {"id": output_id, **result}
             if task_id:
@@ -9248,27 +9422,40 @@ class ColabOneRuntime:
     ) -> dict:
         if not isinstance(output_id, str) or not re.fullmatch(r"[a-f0-9]{32}", output_id):
             raise ValueError("产物编号不合法")
-        self.touch(hold_seconds=210)
-        with self.comfy.store.lock:
-            item = self.comfy.store.outputs[output_id]
-            ext = item["extension"]
-            src_path = self.comfy.store.outputs_dir / f"{output_id}.{ext}"
-            if src_path.is_symlink():
-                raise ValueError("作品不能是符号链接")
-            if not src_path.is_file():
-                raise KeyError(output_id)
+        with self.lock:
+            if self.quiescing or self.stopping.is_set():
+                raise ColabOneConflictError("实例正在准备释放")
+            if self.resetting:
+                raise ColabOneConflictError("实例正在重置，请稍候")
+            self._manual_export_active += 1
+            self._manual_export_idle.clear()
+        try:
+            self.touch(hold_seconds=210)
+            with self.comfy.store.lock:
+                item = self.comfy.store.outputs[output_id]
+                ext = item["extension"]
+                src_path = self.comfy.store.outputs_dir / f"{output_id}.{ext}"
+                if src_path.is_symlink():
+                    raise ValueError("作品不能是符号链接")
+                if not src_path.is_file():
+                    raise KeyError(output_id)
 
-        if not self.drive.available():
-            if self.drive.configured():
-                self.connect_drive()
-        if not self.drive.available():
-            raise ValueError("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
+            if not self.drive.available():
+                if self.drive.configured():
+                    self.connect_drive()
+            if not self.drive.available():
+                raise ValueError("当前实例尚未连接 Google 云盘，请先完成云盘授权与挂载")
 
-        payload = self._export_comfy_output_to_drive_core(
-            output_id, reuse_exported=reuse_exported, auto_mode=False
-        )
-        self.touch()
-        return payload or {"id": output_id, "ok": False}
+            payload = self._export_comfy_output_to_drive_core(
+                output_id, reuse_exported=reuse_exported, auto_mode=False
+            )
+            self.touch()
+            return payload or {"id": output_id, "ok": False}
+        finally:
+            with self.lock:
+                self._manual_export_active = max(0, self._manual_export_active - 1)
+                if self._manual_export_active == 0:
+                    self._manual_export_idle.set()
 
     def _restore_from_drive(self) -> bool:
         stage_dir = Path(tempfile.mkdtemp(prefix=".drive-pull-", dir=self.root))
@@ -10163,37 +10350,39 @@ class ColabOneRuntime:
             self._auto_export_queue.clear()
             self._auto_export_queued_ids.clear()
         idle_now = self._auto_export_idle.wait(timeout=5.0)
+        self._manual_export_idle.wait(timeout=5.0)
         if idle_now:
             self._auto_export_cancel.clear()
 
         cleared = 0
         out_dir = self.comfy.store.outputs_dir
-        with self.comfy.store.lock:
-            before_count = len(self.comfy.store.outputs)
-            if out_dir.is_dir() and not out_dir.is_symlink():
-                try:
-                    entries = list(out_dir.iterdir())
-                except OSError:
-                    entries = []
-                for entry in entries:
-                    if entry.name == ".trash":
-                        continue
-                    if entry.is_symlink() or entry.is_file():
-                        try:
-                            if not entry.is_symlink() and not os.access(entry, os.W_OK):
-                                os.chmod(entry, os.stat(entry).st_mode | 0o600)
-                            entry.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                    elif entry.is_dir():
-                        self._rmtree_safe(entry)
-            self.comfy.store.reload_from_disk()
-            cleared = max(0, before_count - len(self.comfy.store.outputs))
+        with self._comfy_output_export_lock:
+            with self.comfy.store.lock:
+                before_count = len(self.comfy.store.outputs)
+                if out_dir.is_dir() and not out_dir.is_symlink():
+                    try:
+                        entries = list(out_dir.iterdir())
+                    except OSError:
+                        entries = []
+                    for entry in entries:
+                        if entry.name == ".trash":
+                            continue
+                        if entry.is_symlink() or entry.is_file():
+                            try:
+                                if not entry.is_symlink() and not os.access(entry, os.W_OK):
+                                    os.chmod(entry, os.stat(entry).st_mode | 0o600)
+                                entry.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                        elif entry.is_dir():
+                            self._rmtree_safe(entry)
+                self.comfy.store.reload_from_disk()
+                cleared = max(0, before_count - len(self.comfy.store.outputs))
 
-        with self.lock:
-            for key in [k for k in self._dirty_seq if k.startswith("comfy_output:")]:
-                self._dirty_seq.pop(key, None)
-            self._auto_export_backend_by_id.clear()
+            with self.lock:
+                for key in [k for k in self._dirty_seq if k.startswith("comfy_output:")]:
+                    self._dirty_seq.pop(key, None)
+                self._auto_export_backend_by_id.clear()
         return cleared
 
     def _release_in_process_ml_handles(self) -> None:
@@ -10399,13 +10588,15 @@ class ColabOneRuntime:
         try:
             ae = getattr(self.comfy, "audio_extract", None)
             if ae is not None:
-                ae_lock = getattr(ae, "_lock", None)
+                ae_lock = getattr(ae, "_upload_lock", None) or getattr(ae, "_lock", None)
                 ctx = ae_lock if ae_lock is not None else nullcontext()
                 with ctx:
                     if isinstance(getattr(ae, "_active_uploads", None), dict):
                         ae._active_uploads.clear()
                     if isinstance(getattr(ae, "_completed_uploads", None), dict):
                         ae._completed_uploads.clear()
+                    if isinstance(getattr(ae, "_probe_cache", None), dict):
+                        ae._probe_cache.clear()
         except Exception:
             pass
         try:
@@ -10430,6 +10621,10 @@ class ColabOneRuntime:
                             {"total": 0, "cache_hits": 0, "saved_tokens_total": 0}
                         )
                     pub.completed = 0
+                    pub.failed = 0
+                    pub.total = 0
+                    pub.last_request = 0
+                    pub.error = ""
                 sched_cond = getattr(pub, "_sched_cond", None)
                 if sched_cond is not None:
                     with sched_cond:
@@ -10442,10 +10637,6 @@ class ColabOneRuntime:
                         if hasattr(pub, "_sched_gen"):
                             pub._sched_gen = int(getattr(pub, "_sched_gen", 0) or 0) + 1
                         sched_cond.notify_all()
-                    pub.failed = 0
-                    pub.total = 0
-                    pub.last_request = 0
-                    pub.error = ""
         except Exception:
             pass
         try:
@@ -10695,10 +10886,11 @@ class ColabOneRuntime:
             self._release_in_process_ml_handles()
             swept_gpu_pids = self._sweep_orphan_gpu_processes()
 
-            # 5 & 6. Serialize disk cleanup against Drive sync_lock so no concurrent
-            # background push/pull can read files while they are being removed.
+            # 5 & 6. Serialize disk cleanup against Drive output export & sync_lock so no
+            # concurrent background push/pull or manual Drive upload can read files while removed.
+            self._manual_export_idle.wait(timeout=10.0)
             cleaned_bytes = 0
-            with self.sync_lock:
+            with self._comfy_output_export_lock, self.sync_lock:
                 for category, target_path, recreate_dir in self._collect_reset_disk_targets():
                     target_bytes = self._safe_reset_path_bytes(target_path)
                     if self._safe_remove_reset_path(target_path, recreate_dir=recreate_dir):
@@ -10724,10 +10916,12 @@ class ColabOneRuntime:
                 self._reset_subsystems_in_memory()
             with self.lock:
                 self.loaded = None
+                self._engine_starting = False
                 self.active_options = {}
                 self.active_llm_engine = {}
                 self.tasks.clear()
                 self._active_workflow_task_id = ""
+                self._active_workflow_req = None
                 self._active_workflow_input_ids.clear()
                 self.last_active = time.time()
 
@@ -10819,7 +11013,10 @@ class ColabOneRuntime:
                     self._drain_auto_drive_exports_for_release(auto=True)
                 except Exception:
                     pass
-                with self.sync_lock:
+                self._manual_export_idle.wait(
+                    timeout=max(0.0, float(self._auto_export_release_wait_seconds))
+                )
+                with self._comfy_output_export_lock, self.sync_lock:
                     try:
                         if self.drive.available():
                             if not self.drive_restored:
@@ -10870,7 +11067,15 @@ class ColabOneRuntime:
                 _stop_comfy_serialized()
                 self._stop_engine()
                 self._drain_auto_drive_exports_for_release(auto=False)
-                with self.sync_lock:
+                manual_wait = (
+                    max(0.1, prepare_budget - (time.monotonic() - prepare_started))
+                    if prepare_budget > 0
+                    else 15.0
+                )
+                if not self._manual_export_idle.wait(timeout=manual_wait):
+                    raise RuntimeError("作品正在导出到 Google 云盘，请稍候再释放")
+                _check_prepare_budget()
+                with self._comfy_output_export_lock, self.sync_lock:
                     if self.drive.available():
                         if not self.drive_restored and not self._restore_from_drive():
                             raise RuntimeError(

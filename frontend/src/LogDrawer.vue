@@ -100,8 +100,70 @@ const logTime = (time: number) => {
   });
 };
 
+let programmaticScroll = false;
+let programmaticScrollRaf: number | null = null;
+let suppressingLevelScroll = false;
+let suppressingLevelScrollRaf: number | null = null;
+let lastScrollTop = 0;
+
+function cancelScrollRafs() {
+  if (programmaticScrollRaf !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(programmaticScrollRaf);
+    programmaticScrollRaf = null;
+  }
+  if (suppressingLevelScrollRaf !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(suppressingLevelScrollRaf);
+    suppressingLevelScrollRaf = null;
+  }
+  programmaticScroll = false;
+  suppressingLevelScroll = false;
+}
+
+function scrollToBottomNow() {
+  const el = logBody.value;
+  if (!el) return;
+  programmaticScroll = true;
+  if (programmaticScrollRaf !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(programmaticScrollRaf);
+    programmaticScrollRaf = null;
+  }
+  el.scrollTo({ top: el.scrollHeight });
+  lastScrollTop = el.scrollTop;
+  if (typeof window !== "undefined") {
+    programmaticScrollRaf = window.requestAnimationFrame(() => {
+      programmaticScrollRaf = null;
+      programmaticScroll = false;
+      if (logBody.value) {
+        lastScrollTop = logBody.value.scrollTop;
+      }
+    });
+  } else {
+    programmaticScroll = false;
+  }
+}
+
 function onLogLevelChange(raw: unknown) {
-  logLevel.value = raw === "error" ? "error" : "all";
+  const next = raw === "error" ? "error" : "all";
+  if (next === logLevel.value) return;
+  suppressingLevelScroll = true;
+  if (suppressingLevelScrollRaf !== null && typeof window !== "undefined") {
+    window.cancelAnimationFrame(suppressingLevelScrollRaf);
+    suppressingLevelScrollRaf = null;
+  }
+  logLevel.value = next;
+  void nextTick(() => {
+    if (typeof window !== "undefined") {
+      suppressingLevelScrollRaf = window.requestAnimationFrame(() => {
+        suppressingLevelScrollRaf = null;
+        suppressingLevelScroll = false;
+        if (logBody.value) {
+          lastScrollTop = logBody.value.scrollTop;
+        }
+      });
+    } else {
+      suppressingLevelScroll = false;
+    }
+  });
 }
 
 watch(
@@ -109,21 +171,34 @@ watch(
   async () => {
     if (!props.open || !logFollow.value) return;
     await nextTick();
-    logBody.value?.scrollTo({ top: logBody.value.scrollHeight });
+    if (!props.open || !logFollow.value) return;
+    scrollToBottomNow();
   },
+  { immediate: true, flush: "post" },
 );
 
 function logScroll() {
   const el = logBody.value;
-  if (el) {
-    logFollow.value = el.scrollHeight - el.scrollTop - el.clientHeight < 45;
+  if (!el) return;
+  const curTop = el.scrollTop;
+  const delta = curTop - lastScrollTop;
+  lastScrollTop = curTop;
+  if (programmaticScroll || suppressingLevelScroll) return;
+  if (delta < 0) {
+    logFollow.value = false;
+    return;
+  }
+  const distanceFromBottom = el.scrollHeight - curTop - el.clientHeight;
+  if (distanceFromBottom <= 8) {
+    logFollow.value = true;
   }
 }
 
 async function followLogs() {
   logFollow.value = true;
   await nextTick();
-  logBody.value?.scrollTo({ top: logBody.value.scrollHeight });
+  if (!props.open || !logFollow.value) return;
+  scrollToBottomNow();
 }
 
 function copyLogs() {
@@ -211,6 +286,7 @@ function resetWidth() {
 }
 
 onUnmounted(() => {
+  cancelScrollRafs();
   releaseMobileLogBack?.();
   releaseMobileLogBack = null;
   detachMobileLogSwipe?.();

@@ -403,3 +403,143 @@ func TestFetchOutputAudioBytesMultiChunkNoTruncation(t *testing.T) {
 		t.Fatalf("multi-chunk SHA mismatch: got %s, want %s", gotSHA, hex.EncodeToString(wantSHA[:]))
 	}
 }
+
+func TestAudioLibraryImportOfflineDriveGuestIsolationAndMagicGuard(t *testing.T) {
+	ctx := context.Background()
+	_, wavBytes := makeTestWavDataURL()
+	sum := sha256.Sum256(wavBytes)
+	wavSHA := hex.EncodeToString(sum[:])
+
+	// 1) Spoofed non-audio bytes uploaded directly to audio.library.save must be rejected.
+	c0, _, _ := newLiveStudioTestController(t, nil)
+	spoofed := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString([]byte("<html>not audio</html>"))
+	if _, err := c0.handleAudioLibrarySave(ctx, map[string]any{
+		"name":     "伪装音频",
+		"filename": "fake.wav",
+		"data":     spoofed,
+	}); err == nil {
+		t.Fatal("expected spoofed non-audio upload to be rejected by magic header validation")
+	}
+
+	// 2) Host offline Drive-only audio output import succeeds even when GPU is stopped (A03-11),
+	//    while guest (_share_id != "") MUST be rejected from importing host Drive-only output (A05-7).
+	driveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Get("alt") == "media" {
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wavBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer driveSrv.Close()
+
+	h := newTestHarness(t, false)
+	h.ctrl.driveAPIBaseURL = driveSrv.URL
+	h.ctrl.driveHTTPClient = driveSrv.Client()
+	h.auth.driveScope = true
+	_ = h.vault.Set("colab", map[string]any{"token": "tok-audio-drive"})
+	_ = h.vault.Set("google_profile", map[string]any{"sub": "sub-audio-drive"})
+
+	const driveOutID = "aaaa1111bbbb2222cccc3333dddd4444"
+	h.ctrl.mu.Lock()
+	h.ctrl.driveOutputs["sub:sub-audio-drive"] = map[string]*ColabOneDriveOutputRecord{
+		driveOutID: {
+			ID:          driveOutID,
+			Kind:        "audio",
+			Filename:    "offline_drive_stem.wav",
+			Extension:   "wav",
+			Mime:        "audio/wav",
+			Size:        int64(len(wavBytes)),
+			SHA256:      wavSHA,
+			DriveSynced: true,
+			DriveMode:   "drive_api",
+			DriveFileID: "fid-audio-offline",
+		},
+	}
+	h.ctrl.mu.Unlock()
+	h.ctrl.Update(map[string]any{"runtime": map[string]any{"state": "stopped"}, "comfy_outputs": []any{}})
+
+	// Guest share MUST NOT import host Drive-only output!
+	if _, err := h.ctrl.handleAudioLibraryImportOutput(ctx, map[string]any{
+		"_share_id": "23456789abcd",
+		"output_id": driveOutID,
+		"name":      "访客越权导入云盘音频",
+	}); err == nil {
+		t.Fatal("expected guest import_output to reject host Drive-only output")
+	}
+
+	// Host offline import succeeds from Google Drive API!
+	hostImportRes, err := h.ctrl.handleAudioLibraryImportOutput(ctx, map[string]any{
+		"output_id": driveOutID,
+		"name":      "离线云盘音频入库",
+		"category":  "voice_clone",
+	})
+	if err != nil {
+		t.Fatalf("host offline Drive import_output failed: %v", err)
+	}
+	if asString(asMap(asMap(hostImportRes)["item"])["sha256"]) != wavSHA {
+		t.Fatalf("unexpected imported audio SHA: %#v", hostImportRes)
+	}
+
+	// 3) Guest with _share_endpoint pinned to dedicated GPU only accesses that endpoint (A05-7).
+	const epHostOutID = "11112222333344445555666677778888"
+	const epDedOutID = "88887777666655554444333322221111"
+	h.provider.addManagedSession("ep-host-main", "L4", "STANDARD", true)
+	h.provider.addManagedSession("ep-share-ded", "T4", "STANDARD", false)
+	h.ctrl.mu.Lock()
+	h.ctrl.instanceStates["ep-share-ded"] = &instanceCache{
+		Runtime: map[string]any{"state": "ready", "id": "ep-share-ded"},
+		ComfyOutputs: []any{
+			map[string]any{"id": epDedOutID, "filename": "ded_stem.wav", "extension": "wav", "mime": "audio/wav", "size": len(wavBytes), "storage": "runtime"},
+		},
+	}
+	h.ctrl.mu.Unlock()
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{"state": "ready", "id": "ep-host-main"},
+		"comfy_outputs": []any{
+			map[string]any{"id": epHostOutID, "filename": "host_stem.wav", "extension": "wav", "mime": "audio/wav", "size": len(wavBytes), "storage": "runtime"},
+		},
+	})
+	var seenEndpoints []string
+	h.provider.rpcFn = func(_ context.Context, method, path string, _ any, opts ColabOneRPCOptions) (any, error) {
+		seenEndpoints = append(seenEndpoints, opts.Endpoint)
+		if opts.Endpoint == "ep-share-ded" && strings.Contains(path, epDedOutID+"/asset") {
+			return map[string]any{
+				"data":      base64.StdEncoding.EncodeToString(wavBytes),
+				"offset":    0,
+				"size":      len(wavBytes),
+				"filename":  "ded_stem.wav",
+				"extension": "wav",
+			}, nil
+		}
+		return nil, ErrNotFound
+	}
+
+	// Pinned to ep-share-ded: trying to import host's epHostOutID fails (stays on ep-share-ded).
+	if _, err := h.ctrl.handleAudioLibraryImportOutput(ctx, map[string]any{
+		"_share_id":       "23456789abcd",
+		"_share_endpoint": "ep-share-ded",
+		"output_id":       epHostOutID,
+		"name":            "越权跨实例导入",
+	}); err == nil {
+		t.Fatal("expected dedicated-endpoint guest import to reject output on host endpoint")
+	}
+	// Importing epDedOutID pinned to ep-share-ded succeeds!
+	dedRes, err := h.ctrl.handleAudioLibraryImportOutput(ctx, map[string]any{
+		"_share_id":       "23456789abcd",
+		"_share_endpoint": "ep-share-ded",
+		"output_id":       epDedOutID,
+		"name":            "专属实例干声",
+	})
+	if err != nil {
+		t.Fatalf("dedicated-endpoint guest import failed: %v", err)
+	}
+	if asString(asMap(asMap(dedRes)["item"])["sha256"]) != wavSHA {
+		t.Fatalf("unexpected dedicated import SHA: %#v", dedRes)
+	}
+	for _, ep := range seenEndpoints {
+		if ep != "ep-share-ded" {
+			t.Fatalf("expected all RPCs pinned to ep-share-ded, saw %q", ep)
+		}
+	}
+}

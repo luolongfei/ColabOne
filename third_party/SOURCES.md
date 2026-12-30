@@ -89,6 +89,15 @@ Unsafe runtime source-string runners, local MCP forwarding, implicit model delet
   - `FlowSep` (Audio-AGI), Apache-2.0, Git commit `d8164db58bd461ef5bb6df8ffd372b536ee6afb4` (https://github.com/Audio-AGI/FlowSep).
   - `SenseVoiceSmall` (FunAudioLLM), MIT, Hugging Face `FunAudioLLM/SenseVoiceSmall` rev `3847d57b6bdf2dd8875cb1508d2af43d80a16bf7`.
 
+## Remote Live Studio engines
+
+Declared in `catalog/live_studio.json` and fetched on demand exclusively onto the remote Colab GPU runtime (not bundled with the desktop client):
+
+- `SoulX-FlashHead` (Soul-AILab), Apache-2.0, Git commit `8ca0f753181ec972eb6eff8455638f0878a74317` (https://github.com/Soul-AILab/SoulX-FlashHead), Hugging Face `Soul-AILab/SoulX-FlashHead-1_3B` rev `74d81686a7bd750b276ec1ade295bc4077c5868a`.
+- `MuseTalk 1.5` (TMElyralab), MIT, Git commit `69963839c0cdb66f63a6530c98a329dc3015138b` (https://github.com/TMElyralab/MuseTalk), Hugging Face `TMElyralab/MuseTalk` rev `b32b9e5e6dcb70f4c9206ca35d094a6e9eec5975`.
+- `PersonaLive` (GVCLab), Non-Commercial Research License (Non-Commercial / Research Only), Git commit `e82e4eeb11601abab2751479f22cee4facdea762` (https://github.com/GVCLab/PersonaLive), Hugging Face `huaichang/PersonaLive` rev `b247581c0361b8bee0aa7232eea6e3fdd6e38e60`.
+- `Silero VAD` (snakers4), MIT, https://github.com/snakers4/silero-vad.
+
 ## Avatar-Mini experimental Live Studio
 
 This product is based on Vidu S3. Model weights are downloaded only on the remote runtime and are not bundled with the desktop.

@@ -21,7 +21,9 @@ import {
   nextColabOneBillingTickerSlide,
   parseColabOneReleaseSelectValue,
   resolveColabOneBillingTickerSlides,
+  stripColabOneErrorPrefixes,
 } from "./billing";
+import { parseColabOneJson } from "./api";
 import { createColabOneSnapshot, type ColabOneSnapshot } from "./types";
 
 describe("COLABONE_DEFAULT_IDLE_MINUTES & COLABONE_IDLE_RELEASE_OPTIONS", () => {
@@ -789,5 +791,27 @@ describe("COLABONE_BILLING_TICKER_INTERVAL_MS, formatColabOneCompactRunDuration 
     expect(formatIdlePolicyLabel(30, "never", 10)).toBe("长期不释放");
     expect(formatIdlePolicyLabel(30, "cu_limit", 12.5)).toBe("消耗达 12.5 CU 释放");
     expect(formatIdlePolicyLabel(60, "idle", 10)).toBe("1 小时");
+  });
+
+  it("strips SyntaxError prefixes and normalizes HTML or empty JSON responses cleanly", () => {
+    expect(
+      stripColabOneErrorPrefixes("SyntaxError: Unexpected token '<'"),
+    ).toBe("Unexpected token '<'");
+    expect(
+      stripColabOneErrorPrefixes("Error: SyntaxError: Bad payload"),
+    ).toBe("Bad payload");
+
+    expect(parseColabOneJson<{ ok: boolean }>('{"ok":true}', "snapshot")).toEqual({
+      ok: true,
+    });
+    expect(() => parseColabOneJson("   ", "snapshot")).toThrow(
+      "Empty response from snapshot",
+    );
+    expect(() =>
+      parseColabOneJson("<!DOCTYPE html><html><body>Login</body></html>", 'command "ping"'),
+    ).toThrow("Unexpected HTML response");
+    expect(() => parseColabOneJson("{broken", "snapshot")).toThrow(
+      "Invalid JSON response from snapshot",
+    );
   });
 });

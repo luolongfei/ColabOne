@@ -2633,3 +2633,112 @@ func TestNormalizeLocaleHandlesBCP47ExtensionsAndPOSIX(t *testing.T) {
 		}
 	}
 }
+
+func TestImage16BitMemoryCapFanoutPreScaleAndWorkerPanicRecovery(t *testing.T) {
+	// 1. 16-bit RGBA64 PNG header (4000x4000 = 16M pixels < 25M pixel cap, but 128 MiB > 96 MiB decoded budget)
+	// must be rejected before image.Decode.
+	forged16 := makeForgedDimensionPNG(t, 4000, 4000)
+	forged16[24] = 16 // bit depth = 16
+	forged16[25] = 6  // color type = RGBA (RGBA64 -> 8 bytes/pixel)
+	crc := crc32.ChecksumIEEE(forged16[12:29])
+	binary.BigEndian.PutUint32(forged16[29:33], crc)
+	if _, _, _, _, _, err := PreparePreviewImage(forged16, 1280, 4<<20, true); err == nil {
+		t.Fatalf("expected 16-bit 4000x4000 RGBA64 PNG to be rejected by decoded byte cap")
+	}
+
+	// 2. DispatchSync pre-scales oversized image ONCE before fan-out and gracefully degrades on invalid image bytes.
+	var receivedSysDims [2]int
+	var receivedSysCount atomic.Int32
+	cfg := DefaultConfig()
+	cfg.System.Enabled = true
+	cfg.SystemOnlyWhenUnfocused = false
+	n := NewColabOneNotifier(ColabOneNotifierConfig{
+		ConfigProvider:  func() ColabOneNotificationConfig { return cfg },
+		IsWindowFocused: func() bool { return false },
+		SystemSupported: func() bool { return true },
+		SystemSender: func(_ context.Context, req ColabOneSystemNotificationRequest) error {
+			receivedSysCount.Add(1)
+			if len(req.ImageBytes) > 0 {
+				imgCfg, _, err := image.DecodeConfig(bytes.NewReader(req.ImageBytes))
+				if err != nil {
+					return err
+				}
+				receivedSysDims = [2]int{imgCfg.Width, imgCfg.Height}
+			}
+			return nil
+		},
+	})
+	defer n.Close()
+
+	res := n.DispatchSync(context.Background(), ColabOneNotificationEvent{
+		Kind:       EventOutputReady,
+		Category:   CategoryTask,
+		Title:      "PreScale Test",
+		ImageBytes: makeTestPNG(t, 2400, 1200),
+		IsTest:     true,
+	})
+	if res[ChannelSystem] != nil {
+		t.Fatalf("DispatchSync with large PNG failed: %v", res[ChannelSystem])
+	}
+	if receivedSysDims[0] != 512 || receivedSysDims[1] != 256 {
+		t.Fatalf("expected system preview 512x256 after single-pass pre-scale, got %v", receivedSysDims)
+	}
+	resCorrupt := n.DispatchSync(context.Background(), ColabOneNotificationEvent{
+		Kind:       EventOutputReady,
+		Category:   CategoryTask,
+		Title:      "Corrupt Image Fallback",
+		ImageBytes: []byte("not-a-valid-image"),
+		IsTest:     true,
+	})
+	if resCorrupt[ChannelSystem] != nil {
+		t.Fatalf("DispatchSync with corrupt image should degrade to text-only, got %v", resCorrupt[ChannelSystem])
+	}
+
+	// 3. Worker goroutine survives a panic in ConfigProvider and keeps processing subsequent events.
+	var panicOnce atomic.Bool
+	panicOnce.Store(true)
+	panicLogged := make(chan struct{}, 1)
+	delivered := make(chan string, 1)
+	wNotifier := NewColabOneNotifier(ColabOneNotifierConfig{
+		ConfigProvider: func() ColabOneNotificationConfig {
+			if panicOnce.Swap(false) {
+				panic("simulated config provider panic")
+			}
+			return cfg
+		},
+		IsWindowFocused: func() bool { return false },
+		SystemSupported: func() bool { return true },
+		OnLog: func(msg, _, level string) {
+			if level == "error" && strings.Contains(msg, "内部异常") {
+				select {
+				case panicLogged <- struct{}{}:
+				default:
+				}
+			}
+		},
+		SystemSender: func(_ context.Context, req ColabOneSystemNotificationRequest) error {
+			select {
+			case delivered <- req.Title:
+			default:
+			}
+			return nil
+		},
+	})
+	defer wNotifier.Close()
+
+	wNotifier.Notify(ColabOneNotificationEvent{Kind: EventGPUAllocated, Title: "Trigger Panic"})
+	select {
+	case <-panicLogged:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected worker panic to be recovered and logged")
+	}
+	wNotifier.Notify(ColabOneNotificationEvent{Kind: EventGPUAllocated, Title: "After Panic"})
+	select {
+	case title := <-delivered:
+		if title != "After Panic" {
+			t.Fatalf("expected 'After Panic' delivery, got %q", title)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not survive ConfigProvider panic to process subsequent event")
+	}
+}

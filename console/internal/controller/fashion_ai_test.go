@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -15,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -534,10 +536,69 @@ func TestFashionModelStudioAndDirectTryOnAPIZeroGPU(t *testing.T) {
 		t.Fatalf("StreamOutputMediaToWriter on local_api failed: meta=%#v len=%d err=%v", streamMeta, streamed.Len(), err)
 	}
 
-	// Guest RuntimeOnly shares must NEVER serve host local_api outputs.
+	// Guest RuntimeOnly shares must NEVER serve host local_api outputs without AllowLocalAPI.
 	if _, err := ctrl.ResolveOutputMediaMetaWithOptions(ctx, outID, ColabOneOutputMediaOptions{RuntimeOnly: true}); err == nil {
 		t.Fatal("expected RuntimeOnly=true to reject local_api output")
 	}
+
+	// Guest RuntimeOnly shares WITH AllowLocalAPI=true (after share ownership check) MUST serve
+	// HEAD, GET 200, Range 206, and StreamOutputMediaToWriter both when GPU is stopped AND ready,
+	// without issuing any remote RPC fallback!
+	guestLocalOpts := ColabOneOutputMediaOptions{RuntimeOnly: true, AllowLocalAPI: true}
+	for _, tc := range []struct {
+		name    string
+		rtState string
+	}{
+		{name: "gpu_stopped", rtState: "stopped"},
+		{name: "gpu_ready", rtState: "ready"},
+	} {
+		t.Run("AllowLocalAPI_"+tc.name, func(t *testing.T) {
+			ctrl.Update(map[string]any{"runtime": map[string]any{"state": tc.rtState}})
+			if tc.rtState == "ready" {
+				ctrl.provider.(*mockProvider).rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+					return nil, errors.New("unexpected remote RPC on local_api output")
+				}
+				defer func() { ctrl.provider.(*mockProvider).rpcFn = nil }()
+			}
+
+			recHead := httptest.NewRecorder()
+			reqHead := httptest.NewRequest(http.MethodHead, "/_colabone_media/"+outID, nil)
+			ctrl.ServeOutputMediaHTTPWithOptions(ctx, recHead, reqHead, outID, guestLocalOpts)
+			if recHead.Code != http.StatusOK || recHead.Header().Get("Content-Length") != strconv.Itoa(rec200.Body.Len()) {
+				t.Fatalf("HEAD 200 failed: code=%d cl=%q", recHead.Code, recHead.Header().Get("Content-Length"))
+			}
+
+			recHeadRange := httptest.NewRecorder()
+			reqHeadRange := httptest.NewRequest(http.MethodHead, "/_colabone_media/"+outID, nil)
+			reqHeadRange.Header.Set("Range", "bytes=0-15")
+			ctrl.ServeOutputMediaHTTPWithOptions(ctx, recHeadRange, reqHeadRange, outID, guestLocalOpts)
+			if recHeadRange.Code != http.StatusPartialContent || recHeadRange.Header().Get("Content-Length") != "16" {
+				t.Fatalf("HEAD 206 failed: code=%d cl=%q", recHeadRange.Code, recHeadRange.Header().Get("Content-Length"))
+			}
+
+			recG200 := httptest.NewRecorder()
+			reqG200 := httptest.NewRequest(http.MethodGet, "/_colabone_media/"+outID, nil)
+			ctrl.ServeOutputMediaHTTPWithOptions(ctx, recG200, reqG200, outID, guestLocalOpts)
+			if recG200.Code != http.StatusOK || !bytes.Equal(recG200.Body.Bytes(), rec200.Body.Bytes()) {
+				t.Fatalf("GET 200 failed: code=%d len=%d", recG200.Code, recG200.Body.Len())
+			}
+
+			recG206 := httptest.NewRecorder()
+			reqG206 := httptest.NewRequest(http.MethodGet, "/_colabone_media/"+outID, nil)
+			reqG206.Header.Set("Range", "bytes=0-15")
+			ctrl.ServeOutputMediaHTTPWithOptions(ctx, recG206, reqG206, outID, guestLocalOpts)
+			if recG206.Code != http.StatusPartialContent || !bytes.Equal(recG206.Body.Bytes(), rec200.Body.Bytes()[:16]) {
+				t.Fatalf("GET 206 failed: code=%d len=%d", recG206.Code, recG206.Body.Len())
+			}
+
+			var gBuf bytes.Buffer
+			gMeta, gErr := ctrl.StreamOutputMediaToWriter(ctx, outID, &gBuf, guestLocalOpts)
+			if gErr != nil || gMeta == nil || gMeta.Source != "local_api" || !bytes.Equal(gBuf.Bytes(), rec200.Body.Bytes()) {
+				t.Fatalf("StreamOutputMediaToWriter failed: meta=%#v len=%d err=%v", gMeta, gBuf.Len(), gErr)
+			}
+		})
+	}
+	ctrl.Update(map[string]any{"runtime": map[string]any{"state": "stopped"}})
 
 	// Verify comfyui.output.asset & comfyui.output.delete work seamlessly on local_api outputs!
 	chunkRes, err := ctrl.Command(ctx, "comfyui.output.asset", map[string]any{

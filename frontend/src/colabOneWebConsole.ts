@@ -520,16 +520,17 @@ export async function colabOneWebSnapshotRaw(): Promise<string> {
   }
 
   const raw = await res.text();
+  if (reqAuthEpoch !== webAuthEpoch) {
+    throw new Error("Unauthorized");
+  }
   const etag = (res.headers.get("ETag") || "").trim();
   if (epoch === webSnapshotEpoch && reqSeq > webSnapshotAppliedSeq) {
     webSnapshotAppliedSeq = reqSeq;
     cachedWebSnapshotRaw = raw;
     cachedWebSnapshotETag = etag;
   }
-  if (reqAuthEpoch === webAuthEpoch) {
-    colabOneWebSessionExpired.value = false;
-    colabOneWebBackendReady.value = true;
-  }
+  colabOneWebSessionExpired.value = false;
+  colabOneWebBackendReady.value = true;
   return raw;
 }
 

@@ -120,6 +120,24 @@ const alternatives = computed(() => {
     Math.max(slots, chosen.value.length),
   );
 });
+let backdropPressed = false;
+function onDialogPointerdown(event: PointerEvent) {
+  backdropPressed = event.target === event.currentTarget;
+}
+function onDialogClick(event: MouseEvent) {
+  const shouldClose = backdropPressed && event.target === event.currentTarget;
+  backdropPressed = false;
+  if (shouldClose) dialog.value?.close();
+}
+watch(
+  () => [props.initial, props.initialPhoto] as const,
+  ([nextInitial, nextPhoto]) => {
+    if (nextInitial !== undefined) selected.value = nextInitial;
+    group.value = "";
+    query.value = "";
+    active.value = nextPhoto || "";
+  },
+);
 watch(
   () => role.value?.id,
   () => {
@@ -127,7 +145,9 @@ watch(
   },
 );
 watch([() => role.value?.id, group, query], () => {
-  active.value = "";
+  if (active.value && !shown.value.some((item) => item.key === active.value)) {
+    active.value = "";
+  }
   if (wall.value) wall.value.scrollTop = 0;
 });
 function step(delta: number) {
@@ -443,7 +463,8 @@ function switchViews() {
       @keydown.left.prevent="step(-1)"
       @keydown.right.prevent="step(1)"
       @cancel.stop
-      @click.self="dialog?.close()"
+      @pointerdown="onDialogPointerdown"
+      @click="onDialogClick"
     >
       <template v-if="image && dialog">
         <img :src="photos[image.key]" :alt="image.title" />

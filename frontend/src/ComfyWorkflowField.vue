@@ -259,6 +259,9 @@ const formattedVoicePreviewError = computed(() => {
 
 const voicePreviewHint = computed(() => {
   if (!props.voicePreviewRemoteReady) {
+    if (props.voicePreviewCanOfflinePlay) {
+      return `${t("comfy.voicePreviewLocalCachedTag")} · ${t("comfy.voicePreviewReady")}`;
+    }
     return t(
       props.shareMode
         ? "comfy.voicePreviewHintOfflineShare"

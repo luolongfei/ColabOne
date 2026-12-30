@@ -173,7 +173,7 @@ const selectedHeroId = ref<string>("");
 const targetViews = ref<string[]>(["side", "back", "closeup"]);
 const viewsGenerating = ref(false);
 const regenRoleBusy = ref<string>("");
-const generatedViews = ref<ColabOneFashionModelImageItem[]>([]);
+const generatedViewsByHeroId = ref<Record<string, ColabOneFashionModelImageItem[]>>({});
 
 // Model Library state
 const libraryLoading = ref(false);
@@ -605,13 +605,49 @@ const selectedHero = computed<ModelHeroCandidate | null>(() => {
   );
 });
 
-watch(
-  selectedHero,
-  (hero, previous) => {
-    if (hero !== previous) generatedViews.value = [];
+const generatedViews = computed<ColabOneFashionModelImageItem[]>({
+  get() {
+    const heroId = selectedHero.value?.id;
+    if (!heroId) return [];
+    return generatedViewsByHeroId.value[heroId] || [];
   },
-  { flush: "sync" },
-);
+  set(next) {
+    const heroId = selectedHero.value?.id;
+    if (!heroId) {
+      if (!next.length) generatedViewsByHeroId.value = {};
+      return;
+    }
+    if (!next.length) {
+      if (heroId in generatedViewsByHeroId.value) {
+        const copy = { ...generatedViewsByHeroId.value };
+        delete copy[heroId];
+        generatedViewsByHeroId.value = copy;
+      }
+      return;
+    }
+    generatedViewsByHeroId.value = {
+      ...generatedViewsByHeroId.value,
+      [heroId]: next,
+    };
+  },
+});
+
+function pruneGeneratedViewsCache(validCandidates: ModelHeroCandidate[]) {
+  const validIds = new Set(validCandidates.map((c) => c.id).filter(Boolean));
+  const current = generatedViewsByHeroId.value;
+  let changed = false;
+  const next: Record<string, ColabOneFashionModelImageItem[]> = {};
+  for (const [k, v] of Object.entries(current)) {
+    if (validIds.has(k)) {
+      next[k] = v;
+    } else {
+      changed = true;
+    }
+  }
+  if (changed) {
+    generatedViewsByHeroId.value = next;
+  }
+}
 
 function selectHero(id: string) {
   if (creationBusy.value) return;
@@ -675,6 +711,11 @@ function removeHeroCandidate(id: string) {
   const idx = heroCandidates.value.findIndex((c) => c.id === id);
   if (idx < 0) return;
   const wasSelected = selectedHeroId.value === id;
+  if (id in generatedViewsByHeroId.value) {
+    const nextCache = { ...generatedViewsByHeroId.value };
+    delete nextCache[id];
+    generatedViewsByHeroId.value = nextCache;
+  }
   const nextPool = [
     ...heroCandidates.value.slice(0, idx),
     ...heroCandidates.value.slice(idx + 1),
@@ -690,7 +731,7 @@ function removeHeroCandidate(id: string) {
     } else {
       selectedHeroId.value = "";
       generatedHeroAudience.value = null;
-      generatedViews.value = [];
+      generatedViewsByHeroId.value = {};
     }
   }
 }
@@ -701,7 +742,7 @@ function clearHeroCandidatePool() {
   selectedHeroId.value = "";
   heroBatchSeq.value = 0;
   generatedHeroAudience.value = null;
-  generatedViews.value = [];
+  generatedViewsByHeroId.value = {};
 }
 
 function ensureGenerationReady(): boolean {
@@ -919,7 +960,7 @@ function resetDraft() {
   heroCandidates.value = [];
   selectedHeroId.value = "";
   heroBatchSeq.value = 0;
-  generatedViews.value = [];
+  generatedViewsByHeroId.value = {};
   generatedHeroAudience.value = null;
   inspirationModalOpen.value = false;
   inspFeedback.value = null;
@@ -1165,10 +1206,10 @@ async function handleGenerateHero() {
     );
     const merged = mergeHeroCandidatePool(list, heroCandidates.value, prevLockedId);
     heroCandidates.value = merged;
+    pruneGeneratedViewsCache(merged);
     if (!hadLocked) {
       selectedHeroId.value = list[0]?.id || "";
       generatedHeroAudience.value = requestedAudience;
-      generatedViews.value = [];
     }
     feedback.value =
       list.length < heroCount.value
@@ -1283,18 +1324,22 @@ async function handleSaveToLibrary() {
   savingToLibrary.value = true;
   feedback.value = null;
   try {
+    const hero = selectedHero.value;
+    const effectiveEngine = hero?.engineId || selectedEngine.value;
+    const effectivePromptZh = (hero?.promptZh ?? promptZh.value).trim();
+    const effectivePromptEn = (hero?.promptEn ?? promptEn.value).trim();
     const name =
       modelName.value.trim() ||
-      promptZh.value.trim().slice(0, 20) ||
+      effectivePromptZh.slice(0, 20) ||
       t("comfy.fashionModelDefaultName");
     const saveRes = await colabOneCommand<{ model?: { id?: string } }>(
       "fashion.models.save",
       {
         name,
-        audience: generatedHeroAudience.value ?? selectedAudience.value,
-        engine: selectedEngine.value,
-        prompt_zh: promptZh.value.trim(),
-        prompt_en: promptEn.value.trim(),
+        audience: hero?.audience ?? generatedHeroAudience.value ?? selectedAudience.value,
+        engine: effectiveEngine,
+        prompt_zh: effectivePromptZh,
+        prompt_en: effectivePromptEn,
         views,
       },
     );
@@ -1664,11 +1709,11 @@ watch(
     releaseStudioBack = registerColabOneOverlayBack(() => {
       if (inspirationModalOpen.value) {
         inspirationModalOpen.value = false;
-        return;
+        return false;
       }
       if (libraryDrawerOpen.value) {
         closeLibraryDrawer();
-        return;
+        return false;
       }
       emit("update:open", false);
     });
@@ -1692,6 +1737,10 @@ watch(
   },
   { immediate: true },
 );
+function onInspKeywordsPressEnter(ev?: KeyboardEvent) {
+  if (ev && (ev.isComposing || ev.keyCode === 229)) return;
+  refreshOfflineChips();
+}
 </script>
 
 <template>
@@ -1700,7 +1749,7 @@ watch(
     :width="'min(95vw, 980px)'"
     :centered="true"
     :footer="null"
-    :mask-closable="true"
+    :mask-closable="!creationBusy"
     :z-index="1030"
     wrap-class-name="co-model-studio-modal-wrap"
     @cancel="emit('update:open', false)"
@@ -1723,6 +1772,7 @@ watch(
             <span class="co-ms-count-pill">{{ libraryModels.length }}</span>
           </AButton>
           <AButton
+            v-if="externalApiAllowed"
             size="small"
             data-testid="model-studio-open-api-config"
             @click="emit('open-provider-config')"
@@ -2583,17 +2633,25 @@ watch(
                 >
                   {{ t("comfy.fashionModelUseThisBtn") }}
                 </AButton>
-                <AButton
-                  size="small"
-                  danger
-                  type="text"
-                  :loading="deletingModelId === m.id"
+                <APopconfirm
+                  :title="`${t('common.confirmDelete')} ${m.name}?`"
+                  :ok-text="t('common.confirmDelete')"
+                  :cancel-text="t('common.cancel')"
+                  ok-type="danger"
                   :disabled="libraryBusy"
-                  :aria-label="t('common.delete')"
-                  @click="handleDeleteLibraryModel(m)"
+                  @confirm="handleDeleteLibraryModel(m)"
                 >
-                  <template #icon><PhTrash :size="13" /></template>
-                </AButton>
+                  <AButton
+                    size="small"
+                    danger
+                    type="text"
+                    :loading="deletingModelId === m.id"
+                    :disabled="libraryBusy"
+                    :aria-label="t('common.delete')"
+                  >
+                    <template #icon><PhTrash :size="13" /></template>
+                  </AButton>
+                </APopconfirm>
               </div>
             </div>
           </div>
@@ -2698,7 +2756,7 @@ watch(
               allow-clear
               :placeholder="t('comfy.fashionModelInspKeywordsPlaceholder')"
               data-testid="model-studio-insp-keywords"
-              @press-enter="refreshOfflineChips"
+              @press-enter="onInspKeywordsPressEnter"
             />
           </div>
 

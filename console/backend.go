@@ -104,7 +104,6 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"anime.cache.status",
 		"audio.library.list", "audio.library.update", "audio.library.delete", "audio.library.asset",
 		"audio.library.apply_to_anime_cast", "audio.extract.capabilities", "audio.extract.cache.status",
-		"audio.extract.upload.init",
 		"workflow.presets.list", "workflow.presets.save", "workflow.presets.delete",
 		"runtime.share_policy", "runtime.share_force_release",
 		"share.cleanup", "share.guest_config.summary":
@@ -113,7 +112,8 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"ai.providers.test":
 		// 30s DELETE RPC + RefreshRemote headroom, or notification/provider network round-trip.
 		return 45 * time.Second
-	case "ai.prompts.generate", "anime.director.breakdown":
+	case "audio.extract.upload.init":
+		// 60s remote upload-init RPC + headroom.
 		return 90 * time.Second
 	case "fashion.model.generate_hero", "fashion.model.generate_views",
 		"anime.cast.generate_views", "anime.keyframe.generate", "anime.keyframe.edit":
@@ -123,6 +123,9 @@ func colabOneMethodTimeout(method string) time.Duration {
 	case "runtime.start", "runtime.adopt":
 		// Capped exponential-backoff Colab allocation attempts + remote boot.
 		return 900 * time.Second
+	case "audio.extract.sam3_preview":
+		// 360s SAM3 preview RPC + 30s headroom.
+		return 390 * time.Second
 	case "runtime.release", "runtime.release.all", "runtime.upgrade",
 		"drive.connect", "drive.sync", "auth.colab.auto", "comfyui.output.asset",
 		"comfyui.output.export_drive", "comfyui.draft.media.save", "comfyui.draft.media.read",
@@ -131,20 +134,22 @@ func colabOneMethodTimeout(method string) time.Duration {
 		"anime.cast.save", "anime.projects.save", "anime.cache.clear",
 		"audio.library.save", "audio.library.import_output", "audio.library.drive.sync",
 		"audio.extract.upload.chunk", "audio.extract.upload.finish",
-		"audio.extract.probe", "audio.extract.sam3_preview", "audio.extract.cache.clear":
+		"audio.extract.cache.clear":
 		return 300 * time.Second
-	case "comfyui.input.upload", "comfyui.live.avatars.clip.upload", "comfyui.live.driving.upload":
-		// 300s upload RPC + RefreshRemote headroom.
+	case "comfyui.input.upload", "comfyui.live.avatars.clip.upload", "comfyui.live.driving.upload",
+		"audio.extract.probe":
+		// 300s upload/probe RPC + 30s headroom.
 		return 330 * time.Second
-	case "comfyui.outputs.drive.sync":
-		// Drive index sync RPC + RefreshRemote headroom.
+	case "comfyui.outputs.drive.sync", "fashion.output.refine_hands", "short_drama.create":
+		// Drive index sync RPC, or 180s AI image/refinement API request + headroom.
 		return 240 * time.Second
 	case "comfyui.live.start":
 		// Live Studio startup RPC + RefreshRemote headroom.
 		return 180 * time.Second
 	case "comfyui.tts.preview", "comfyui.tts.preview.asset",
-		"comfyui.live.avatars.build_pack", "comfyui.live.llm.test":
-		// 120s RPC + RefreshRemote headroom, or multi-chunk WAV asset assembly.
+		"comfyui.live.avatars.build_pack", "comfyui.live.llm.test",
+		"ai.prompts.generate", "anime.director.breakdown":
+		// 120s RPC / AI chat completion + 30s headroom, or multi-chunk WAV asset assembly.
 		return 150 * time.Second
 	default:
 		return 120 * time.Second

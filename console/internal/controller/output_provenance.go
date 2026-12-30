@@ -7,15 +7,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
-	colabOneOutputProvenanceFilename  = "output-provenance.json"
-	colabOneOutputProvenanceVersion   = 1
-	colabOneOutputProvenanceMaxGroups = 2000
-	colabOneOutputProvenanceMaxLinks  = 8000
-	colabOneRunConfigMaxParamStrRunes = 64000
-	colabOneRunConfigMaxPoseShotsLen  = 160000
+	colabOneOutputProvenanceFilename       = "output-provenance.json"
+	colabOneOutputProvenanceVersion        = 1
+	colabOneOutputProvenanceMaxGroups      = 2000
+	colabOneOutputProvenanceMaxLinks       = 8000
+	colabOneRunConfigMaxParamStrRunes      = 64000
+	colabOneRunConfigMaxPoseShotsLen       = 160000
+	colabOneRunConfigMaxEpisodeJSONRunes   = 200000
 )
 
 // ColabOneOutputRunConfig stores sanitized, reproducible generation metadata and
@@ -213,8 +215,8 @@ func sanitizeRunConfigValue(val any, depth int) any {
 		if looksLikeInlineBinaryData(v) {
 			return nil
 		}
-		if len(v) > colabOneRunConfigMaxParamStrRunes {
-			return v[:colabOneRunConfigMaxParamStrRunes]
+		if utf8.RuneCountInString(v) > colabOneRunConfigMaxParamStrRunes {
+			return truncateRunes(v, colabOneRunConfigMaxParamStrRunes)
 		}
 		return v
 	case []any:
@@ -261,18 +263,29 @@ func sanitizeRunConfigParams(raw map[string]any) map[string]any {
 			continue
 		}
 		if key == "pipeline.episode_json" {
-			// A fee confirmation is not a reusable production setting.
-			var episode map[string]json.RawMessage
-			if raw, ok := v.(string); ok && json.Unmarshal([]byte(raw), &episode) == nil {
-				if _, exists := episode["h3_confirmed"]; exists {
-					delete(episode, "h3_confirmed")
-					clean, err := json.Marshal(episode)
-					if err != nil {
-						continue
-					}
-					v = string(clean)
-				}
+			// A fee confirmation is not a reusable production setting. Never slice JSON mid-document.
+			rawStr, ok := v.(string)
+			if !ok || looksLikeInlineBinaryData(rawStr) {
+				continue
 			}
+			var episode map[string]json.RawMessage
+			if json.Unmarshal([]byte(rawStr), &episode) != nil || len(episode) == 0 {
+				continue
+			}
+			cleanedJSON := rawStr
+			if _, exists := episode["h3_confirmed"]; exists {
+				delete(episode, "h3_confirmed")
+				cleanBytes, err := json.Marshal(episode)
+				if err != nil {
+					continue
+				}
+				cleanedJSON = string(cleanBytes)
+			}
+			if utf8.RuneCountInString(cleanedJSON) > colabOneRunConfigMaxEpisodeJSONRunes {
+				continue
+			}
+			out[key] = cleanedJSON
+			continue
 		}
 		if key == "pipeline.pose_shots" {
 			if sv, ok := v.(string); ok {
@@ -606,6 +619,62 @@ func (c *ColabOneController) pruneOutputProvenanceLocked() {
 		for oid, gkey := range s.ByOutput {
 			if _, ok := s.ByGroup[gkey]; !ok {
 				delete(s.ByOutput, oid)
+			}
+		}
+	}
+	if len(s.ByOutput) > colabOneOutputProvenanceMaxLinks {
+		type groupEntry struct {
+			key       string
+			seq       int
+			createdAt float64
+		}
+		groupsByLinks := make(map[string][]string, len(s.ByGroup))
+		for oid, gkey := range s.ByOutput {
+			groupsByLinks[gkey] = append(groupsByLinks[gkey], oid)
+		}
+		orderedGroups := make([]groupEntry, 0, len(groupsByLinks))
+		for gkey := range groupsByLinks {
+			rec := s.ByGroup[gkey]
+			seq := 0
+			createdAt := 0.0
+			if rec != nil {
+				seq = rec.Seq
+				createdAt = rec.CreatedAt
+			}
+			orderedGroups = append(orderedGroups, groupEntry{key: gkey, seq: seq, createdAt: createdAt})
+		}
+		sort.Slice(orderedGroups, func(i, j int) bool {
+			iUnnumbered := orderedGroups[i].seq <= 0
+			jUnnumbered := orderedGroups[j].seq <= 0
+			if iUnnumbered != jUnnumbered {
+				return !iUnnumbered
+			}
+			if orderedGroups[i].seq != orderedGroups[j].seq {
+				return orderedGroups[i].seq < orderedGroups[j].seq
+			}
+			if orderedGroups[i].createdAt != orderedGroups[j].createdAt {
+				return orderedGroups[i].createdAt < orderedGroups[j].createdAt
+			}
+			return orderedGroups[i].key < orderedGroups[j].key
+		})
+		for _, ge := range orderedGroups {
+			if len(s.ByOutput) <= colabOneOutputProvenanceMaxLinks {
+				break
+			}
+			for _, oid := range groupsByLinks[ge.key] {
+				delete(s.ByOutput, oid)
+			}
+			delete(s.ByGroup, ge.key)
+		}
+		if len(s.ByOutput) > colabOneOutputProvenanceMaxLinks {
+			oids := make([]string, 0, len(s.ByOutput))
+			for oid := range s.ByOutput {
+				oids = append(oids, oid)
+			}
+			sort.Strings(oids)
+			drop := len(oids) - colabOneOutputProvenanceMaxLinks
+			for i := 0; i < drop; i++ {
+				delete(s.ByOutput, oids[i])
 			}
 		}
 	}

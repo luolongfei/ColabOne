@@ -132,12 +132,43 @@ const attentionCount = computed(
   () => counts.value.retake + counts.value.uncertain,
 );
 
+const followLog = ref(true);
+let backdropPressed = false;
+
+function onLogScroll() {
+  const el = log.value;
+  if (!el) return;
+  followLog.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+}
+
+function onBackdropPointerdown(event: PointerEvent) {
+  backdropPressed = event.target === event.currentTarget;
+}
+
+function onBackdropClick(event: MouseEvent) {
+  const shouldClose = backdropPressed && event.target === event.currentTarget;
+  backdropPressed = false;
+  if (shouldClose) emit("toggle");
+}
+
 watch(
-  () => [isBodyOpen.value, props.messages.length, props.messages.at(-1)?.text],
-  async () => {
-    if (!isBodyOpen.value) return;
+  () =>
+    [
+      isBodyOpen.value,
+      props.messages.length,
+      props.messages.at(-1)?.text,
+    ] as const,
+  async ([opened, count], prev) => {
+    if (!opened) return;
+    const justOpened = !prev || !prev[0];
+    const addedCount = prev ? count - prev[1] : count;
+    const lastIsUser = addedCount > 0 && props.messages.at(-1)?.role === "user";
+    if (!justOpened && !lastIsUser && !followLog.value) return;
     await nextTick();
-    if (log.value) log.value.scrollTop = log.value.scrollHeight;
+    if (log.value) {
+      log.value.scrollTop = log.value.scrollHeight;
+      followLog.value = true;
+    }
   },
   { immediate: true },
 );
@@ -145,6 +176,7 @@ watch(
 function run(mode: Mode) {
   const enabled = { plan: canPlan, draft: canDraft, review: canInspect };
   if (!enabled[mode].value) return;
+  followLog.value = true;
   authorized.value = mode === "draft" && autoRetake.value;
   emit("run", wish.value.trim(), mode, authorized.value);
   wish.value = "";
@@ -163,6 +195,7 @@ function shortcut(event: KeyboardEvent) {
   if (
     (event.ctrlKey || event.metaKey) &&
     !event.isComposing &&
+    event.keyCode !== 229 &&
     (wish.value.trim() || shortcutMode.value === "review")
   ) {
     event.preventDefault();
@@ -239,7 +272,8 @@ function shortcut(event: KeyboardEvent) {
     <div
       v-if="presentation === 'drawer' && open"
       class="co-director-backdrop"
-      @click.self="emit('toggle')"
+      @pointerdown="onBackdropPointerdown"
+      @click="onBackdropClick"
     >
       <div :id="bodyId" class="co-director-drawer-pane">
         <div class="co-director-drawer-header">
@@ -299,6 +333,7 @@ function shortcut(event: KeyboardEvent) {
               aria-label="导演对话"
               class="co-director-log"
               tabindex="0"
+              @scroll="onLogScroll"
             >
               <div
                 v-for="(message, index) in messages"
@@ -516,6 +551,7 @@ function shortcut(event: KeyboardEvent) {
             aria-label="导演对话"
             class="co-director-log"
             tabindex="0"
+            @scroll="onLogScroll"
           >
             <div
               v-for="(message, index) in messages"
@@ -562,6 +598,7 @@ function shortcut(event: KeyboardEvent) {
               class="co-btn co-small"
               :class="{ 'co-primary': primary === 'plan' }"
               :disabled="!canPlan"
+              title="只编排分镜，不拍视频"
               @click="run('plan')"
             >
               <PhNotePencil />编排分镜
@@ -571,6 +608,11 @@ function shortcut(event: KeyboardEvent) {
               type="button"
               class="co-btn co-small"
               :disabled="blocked || !!wish.trim()"
+              :title="
+                wish.trim()
+                  ? '请先清空上方文字再按当前分镜预演'
+                  : '检查现有分镜，按需在本机生成白模，不拍摄'
+              "
               @click="emit('stage')"
             >
               <PhVideoCamera />分镜预演
@@ -580,6 +622,7 @@ function shortcut(event: KeyboardEvent) {
               class="co-btn co-small"
               :class="{ 'co-primary': primary === 'draft' }"
               :disabled="!canDraft"
+              :title="canShoot ? '拍摄初剪，再逐镜审片' : '拍摄暂不可用'"
               @click="run('draft')"
             >
               <PhFilmSlate />拍初剪并审片
@@ -589,11 +632,19 @@ function shortcut(event: KeyboardEvent) {
               class="co-btn co-small"
               :class="{ 'co-primary': primary === 'review' }"
               :disabled="!canInspect"
+              :title="
+                canReview
+                  ? '只分析现有初剪，不拍摄或重拍'
+                  : '需要可用的当前初剪'
+              "
               @click="run('review')"
             >
               <PhEye />只审当前初剪
             </button>
           </div>
+          <p v-if="previs" class="co-hint">
+            导演逐镜判断走位和运镜，需白模的镜头会先停下等你确认。
+          </p>
           <label
             v-if="canShoot && !active && scoreChoice"
             class="co-director-permission"
@@ -604,12 +655,32 @@ function shortcut(event: KeyboardEvent) {
               :disabled="!ready"
               @change="emit('score', scoreChoice === 'off' ? 'auto' : 'off')"
             />
-            <span>AI 自动配乐</span>
+            <span
+              >AI 自动配乐<span class="co-hint">{{
+                scoreChoice === "off"
+                  ? "下一版只保留原声。"
+                  : scoreOutdated
+                    ? "热更新后可配乐，当前只出原声。"
+                    : "按情绪配乐，对白时自动压低音乐。"
+              }}</span></span
+            >
           </label>
           <label v-if="canShoot && !active" class="co-director-permission">
             <input v-model="autoRetake" type="checkbox" :disabled="!ready" />
-            <span>拍初剪时自动重拍一轮</span>
+            <span
+              >拍初剪时自动重拍一轮<span class="co-hint"
+                >仅重拍有画面证据的问题镜头，存疑项留给你确认。</span
+              ></span
+            >
           </label>
+          <p v-else-if="ready" class="co-director-note">
+            拍摄暂不可用，仍可编排分镜。
+          </p>
+          <p class="co-director-note">
+            审片会将视频抽帧和文字发给{{
+              provider || "所选 AI 服务"
+            }}。正式版始终由你手动开拍。
+          </p>
         </div>
         <section
           v-if="reports.length"

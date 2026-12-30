@@ -540,9 +540,18 @@ export function installColabOneWindowFocusGuard(
   }
 
   targetWin.addEventListener("keydown", onKeyDown, true);
-  targetWin.addEventListener("pointerdown", onPointerDown, true);
-  targetWin.addEventListener("mousedown", onPointerDown, true);
-  targetWin.addEventListener("touchstart", onPointerDown, true);
+  targetWin.addEventListener("pointerdown", onPointerDown, {
+    capture: true,
+    passive: true,
+  });
+  targetWin.addEventListener("mousedown", onPointerDown, {
+    capture: true,
+    passive: true,
+  });
+  targetWin.addEventListener("touchstart", onPointerDown, {
+    capture: true,
+    passive: true,
+  });
   targetWin.addEventListener("blur", onWindowBlur);
   targetWin.addEventListener("focus", onWindowFocus);
   targetDoc.addEventListener("visibilitychange", onVisibilityChange);

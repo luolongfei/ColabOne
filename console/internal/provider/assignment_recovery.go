@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -58,7 +59,16 @@ func (p *ColabOneProvider) confirmColabOneMissingAssignment(ctx context.Context,
 		return matched, false, nil
 	}
 	if session.RuntimeName != "" {
-		if rt, exists := p.publicRuntimeExists(confirmCtx, client, session.RuntimeName); exists && rt.RuntimeProxyInfo != nil && rt.RuntimeProxyInfo.URL != "" {
+		rt, exists, pubErr := p.publicRuntimeExists(confirmCtx, client, session.RuntimeName)
+		if pubErr != nil {
+			p.logColabOneAssignmentObservation(session.Endpoint, "confirmation_failed", len(assignments), false)
+			return nil, false, pubErr
+		}
+		if exists {
+			var proxyInfo *RuntimeProxyInfo
+			if rt.RuntimeProxyInfo != nil && strings.TrimSpace(rt.RuntimeProxyInfo.URL) != "" && strings.TrimSpace(rt.RuntimeProxyInfo.Token) != "" {
+				proxyInfo = rt.RuntimeProxyInfo
+			}
 			p.logColabOneAssignmentObservation(session.Endpoint, "reappeared", len(assignments), true)
 			return &ListedAssignment{
 				Endpoint:         session.Endpoint,
@@ -66,7 +76,7 @@ func (p *ColabOneProvider) confirmColabOneMissingAssignment(ctx context.Context,
 				Variant:          rt.Variant,
 				Accelerator:      rt.Accelerator,
 				MachineShape:     rt.MachineShape,
-				RuntimeProxyInfo: rt.RuntimeProxyInfo,
+				RuntimeProxyInfo: proxyInfo,
 			}, false, nil
 		}
 	}

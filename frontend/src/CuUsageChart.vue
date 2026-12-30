@@ -137,6 +137,7 @@ let minuteTimer: ReturnType<typeof setInterval> | undefined;
 const plotContainerRef = ref<HTMLElement | null>(null);
 const dateTriggerRef = ref<{ $el?: HTMLElement } | HTMLElement | null>(null);
 const plotWidth = ref<number>(760);
+const stageWidthPx = ref<number>(760);
 const PLOT_HEIGHT = 212;
 let resizeObserver: ResizeObserver | null = null;
 
@@ -339,21 +340,28 @@ const tooltipStyle = computed<CSSProperties>(() => {
   const x = hoverMarkerX.value;
   if (x === null) return { display: "none" };
   const layout = chartLayout.value;
+  const containerWidth = Math.max(120, stageWidthPx.value || layout.width);
+  const cssX = layout.width > 0 ? (x / layout.width) * containerWidth : 0;
   const pad = 8;
   const offset = 12;
-  const estWidth = Math.min(248, Math.max(180, layout.width - pad * 2));
-  const maxLeft = Math.max(pad, layout.width - estWidth - pad);
+  const maxAllowedWidth = Math.max(120, containerWidth - pad * 2);
+  const estWidth = Math.min(248, maxAllowedWidth);
+  const maxLeft = Math.max(pad, containerWidth - estWidth - pad);
   let leftPx: number;
-  if (x <= layout.width * 0.56 && x + offset + estWidth <= layout.width - pad) {
-    leftPx = x + offset;
-  } else if (x - offset - estWidth >= pad) {
-    leftPx = x - offset - estWidth;
+  if (
+    cssX <= containerWidth * 0.56 &&
+    cssX + offset + estWidth <= containerWidth - pad
+  ) {
+    leftPx = cssX + offset;
+  } else if (cssX - offset - estWidth >= pad) {
+    leftPx = cssX - offset - estWidth;
   } else {
-    leftPx = Math.max(pad, Math.min(maxLeft, x - estWidth / 2));
+    leftPx = Math.max(pad, Math.min(maxLeft, cssX - estWidth / 2));
   }
   return {
     left: `${Math.round(leftPx)}px`,
     top: "10px",
+    maxWidth: `${Math.round(maxAllowedWidth)}px`,
   };
 });
 
@@ -810,6 +818,9 @@ function measurePlotWidth() {
   const el = plotContainerRef.value;
   if (!el) return;
   const w = Math.floor(el.getBoundingClientRect().width);
+  if (w > 0 && w !== stageWidthPx.value) {
+    stageWidthPx.value = w;
+  }
   if (w >= 240 && w !== plotWidth.value) {
     plotWidth.value = w;
   }

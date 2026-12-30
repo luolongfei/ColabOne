@@ -417,6 +417,7 @@ func (c *ColabOneController) loadSettings() {
 		"release_cu_limit":       COLABONE_DEFAULT_RELEASE_CU_LIMIT,
 		"auto_drive":                   true,
 		"auto_start_public_api":        true,
+		"allow_share_host_ai_keys":     false,
 		"comfy_show_studio_tab":        true,
 		"comfy_show_live_tab":          false,
 		"comfy_show_builtin_workflows": false,
@@ -441,6 +442,7 @@ func (c *ColabOneController) loadSettings() {
 				"release_cu_limit",
 				"auto_drive",
 				"auto_start_public_api",
+				"allow_share_host_ai_keys",
 				"comfy_show_studio_tab",
 				"comfy_show_live_tab",
 				"comfy_show_builtin_workflows",
@@ -464,6 +466,11 @@ func (c *ColabOneController) loadSettings() {
 					c.settings[k] = val
 				}
 			}
+		} else {
+			backupCorruptLocalFile(settingsPath, rawBytes)
+			if c.activity != nil {
+				c.log("读取本地软件设置失败，已备份损坏文件为 .corrupt 副本并恢复默认设置", "客户端", "warning")
+			}
 		}
 	}
 
@@ -484,6 +491,11 @@ func (c *ColabOneController) loadSettings() {
 	}
 
 	if countdownVal, ok := asInt(c.settings["idle_countdown_seconds"]); ok {
+		if countdownVal < 10 {
+			countdownVal = 10
+		} else if countdownVal > 300 {
+			countdownVal = 300
+		}
 		c.settings["idle_countdown_seconds"] = countdownVal
 	} else {
 		c.settings["idle_countdown_seconds"] = 60
@@ -501,6 +513,9 @@ func (c *ColabOneController) loadSettings() {
 	}
 	if _, ok := isStrictBool(c.settings["auto_start_public_api"]); !ok {
 		c.settings["auto_start_public_api"] = true
+	}
+	if _, ok := isStrictBool(c.settings["allow_share_host_ai_keys"]); !ok {
+		c.settings["allow_share_host_ai_keys"] = false
 	}
 	if _, ok := isStrictBool(c.settings["comfy_show_studio_tab"]); !ok {
 		c.settings["comfy_show_studio_tab"] = true
@@ -936,8 +951,15 @@ func (c *ColabOneController) saveLibrary() error {
 	if len(hubMeta) > 0 {
 		payload["hub_repo_meta"] = hubMeta
 	}
+	wasCorrupt := c.libraryCorrupt
 	c.mu.Unlock()
-	if err := AtomicJSON(filepath.Join(c.directory, "library.json"), payload); err != nil {
+	libPath := filepath.Join(c.directory, "library.json")
+	if wasCorrupt {
+		if curRaw, curExisted, _ := readRegularFileBounded(libPath, colabOneMaxLocalConfigJSONBytes); curExisted {
+			backupCorruptLocalFile(libPath, curRaw)
+		}
+	}
+	if err := AtomicJSON(libPath, payload); err != nil {
 		return err
 	}
 	c.mu.Lock()
@@ -958,6 +980,10 @@ func (c *ColabOneController) loadWorkflows() {
 	}
 	var raw any
 	if decodeJSONWithNumbers(rawBytes, &raw) != nil {
+		backupCorruptLocalFile(path, rawBytes)
+		if c.activity != nil {
+			c.log("读取本地自定义工作流配置失败，已备份损坏文件为 .corrupt 副本", "ComfyUI", "warning")
+		}
 		return
 	}
 	var items []map[string]any
@@ -975,6 +1001,10 @@ func (c *ColabOneController) loadWorkflows() {
 			}
 		}
 	default:
+		backupCorruptLocalFile(path, rawBytes)
+		if c.activity != nil {
+			c.log("读取本地自定义工作流配置失败，已备份损坏文件为 .corrupt 副本", "ComfyUI", "warning")
+		}
 		return
 	}
 	builtinIDs := c.builtinWorkflowIDSet()

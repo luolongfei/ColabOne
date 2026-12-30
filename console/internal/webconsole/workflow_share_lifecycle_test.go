@@ -898,3 +898,227 @@ func TestWorkflowShareLifecycleAllocatedBootRemainsCancellable(t *testing.T) {
 		t.Fatalf("published allocation ownership must preserve cancellation until boot finishes, status=%d token=%q: %s", response.Code, cancelledToken, response.Body.String())
 	}
 }
+
+func TestWorkflowShareRuntimeStartRejectsSecondConcurrentGPU(t *testing.T) {
+	var startCalls int
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(), Vault: newMemoryVault(),
+		CallBridge: func(_ context.Context, action string, _ map[string]any) (string, error) {
+			switch action {
+			case "snapshot", "share.runtime.snapshot":
+				// Simulate an owned GPU that is not yet "ready" (e.g. unknown/booting) so pre-lock reuse does not short-circuit.
+				return `{"account":{"logged_in":true},"runtime":{"state":"unknown","id":"ep-existing"}}`, nil
+			case "runtime.start":
+				startCalls++
+				return `{"ok":true,"started":true}`, nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	share := colabOneLifecycleShare(t, wc, "24h")
+	wc.mu.Lock()
+	wc.shareGPUOwners["ep-existing"] = colabOneShareGPUOwner{ShareID: share.ID, StartToken: "tok-existing"}
+	wc.mu.Unlock()
+
+	res := colabOneLifecycleCommand(wc, share.ID, "runtime.start", map[string]any{"gpu": "T4"})
+	if res.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when share already owns a GPU, got %d body=%s", res.Code, res.Body.String())
+	}
+	if startCalls != 0 {
+		t.Fatalf("runtime.start bridge must not be called when share already owns a GPU, got %d", startCalls)
+	}
+}
+
+func TestWorkflowShareRevokeStopsGPUAndCancelsTasks(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC))
+	var mu sync.Mutex
+	var releasedEndpoints []string
+	var cancelledTasks []string
+	cmdStarted := make(chan struct{})
+	cmdDone := make(chan int, 1)
+
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(), Vault: newMemoryVault(), Now: clock.Now,
+		FetchSnapshot: func(context.Context) (string, error) {
+			return `{"runtime":{"state":"ready","id":"ep-revoked","tasks":[{"id":"task-rev-1","state":"running","kind":"comfyui_run"}]}}`, nil
+		},
+		CallBridge: func(ctx context.Context, action string, payload map[string]any) (string, error) {
+			switch action {
+			case "snapshot", "share.runtime.snapshot":
+				select {
+				case <-cmdStarted:
+				default:
+					close(cmdStarted)
+				}
+				<-ctx.Done()
+				return "", ctx.Err()
+			case "runtime.share_force_release":
+				mu.Lock()
+				releasedEndpoints = append(releasedEndpoints, shareAsString(payload["endpoint"]))
+				mu.Unlock()
+				return `{"ok":true,"started":true}`, nil
+			case "task.cancel":
+				mu.Lock()
+				cancelledTasks = append(cancelledTasks, shareAsString(payload["id"]))
+				mu.Unlock()
+				return `{"ok":true}`, nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	share := colabOneLifecycleShare(t, wc, "24h")
+	wc.mu.Lock()
+	wc.shareGPUOwners["ep-revoked"] = colabOneShareGPUOwner{ShareID: share.ID, StartToken: "tok-rev"}
+	wc.shareTasks["task-rev-1"] = colabOneShareTrackedTask{
+		TaskID: "task-rev-1", ShareID: share.ID, WorkflowID: "fashion-tryon-h3", HostRuntimeID: "ep-revoked",
+	}
+	wc.mu.Unlock()
+
+	go func() {
+		res := colabOneLifecycleCommand(wc, share.ID, "comfyui.run", map[string]any{"workflow_id": "fashion-tryon-h3"})
+		cmdDone <- res.Code
+	}()
+	select {
+	case <-cmdStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight command did not start")
+	}
+
+	if _, err := wc.RevokeWorkflowShare(share.ID); err != nil {
+		t.Fatalf("RevokeWorkflowShare failed: %v", err)
+	}
+	select {
+	case code := <-cmdDone:
+		if code == http.StatusOK {
+			t.Fatalf("revocation must cancel in-flight command, got 200")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("revocation did not cancel in-flight command")
+	}
+
+	wc.mu.RLock()
+	rec := wc.workflowShares[share.ID]
+	wc.mu.RUnlock()
+	if rec.RevokedAt == 0 || !rec.StopGPURequested {
+		t.Fatalf("revoked share with active GPU/tasks must set RevokedAt and StopGPURequested, got %+v", rec)
+	}
+
+	mu.Lock()
+	gotReleased := append([]string(nil), releasedEndpoints...)
+	gotCancelled := append([]string(nil), cancelledTasks...)
+	mu.Unlock()
+	if len(gotReleased) == 0 || gotReleased[0] != "ep-revoked" {
+		t.Fatalf("revoke must release owned GPU ep-revoked, got %v", gotReleased)
+	}
+	if len(gotCancelled) == 0 || gotCancelled[0] != "task-rev-1" {
+		t.Fatalf("revoke must cancel tracked task-rev-1, got %v", gotCancelled)
+	}
+
+	// Subsequent monitor tick must continue enforcing release on revoked shares with bound GPUs.
+	wc.mu.Lock()
+	rec.StopGPURequested = false
+	wc.workflowShares[share.ID] = rec
+	wc.mu.Unlock()
+	clock.Advance(shareForceReleaseCooldown + time.Second)
+	wc.OnShareMonitorTick(context.Background(), ColabOneShareMonitorTick{
+		Now:             float64(clock.Now().Unix()),
+		RuntimeID:       "ep-revoked",
+		RuntimeState:    "ready",
+		InventoryReady:  true,
+		KnownRuntimeIDs: []string{"ep-revoked"},
+		Instances: []ColabOneShareMonitorInstance{{
+			RuntimeID: "ep-revoked", RuntimeState: "ready",
+			ShareID: share.ID, ShareStartToken: "tok-rev",
+		}},
+	})
+	mu.Lock()
+	totalReleases := len(releasedEndpoints)
+	mu.Unlock()
+	if totalReleases < 2 {
+		t.Fatalf("OnShareMonitorTick must enforce cleanup for revoked share with bound GPU, releases=%v", releasedEndpoints)
+	}
+}
+
+func TestWorkflowShareComfyUIInputUploadChecksGPUAllowed(t *testing.T) {
+	var bridgeCalls int
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(), Vault: newMemoryVault(),
+		CallBridge: func(_ context.Context, _ string, _ map[string]any) (string, error) {
+			bridgeCalls++
+			return `{"id":"11111111111111111111111111111111"}`, nil
+		},
+	})
+	defer wc.Close()
+
+	for _, tc := range []struct {
+		name string
+		rec  colabOneWorkflowShareRecord
+	}{
+		{"gpu_disabled", colabOneWorkflowShareRecord{ID: "upguard00001", WorkflowIDs: []string{"fashion-tryon-h3"}, AllowGPUUse: false}},
+		{"paused", colabOneWorkflowShareRecord{ID: "upguard00002", WorkflowIDs: []string{"fashion-tryon-h3"}, AllowGPUUse: true, Paused: true}},
+		{"cu_exhausted", colabOneWorkflowShareRecord{ID: "upguard00003", WorkflowIDs: []string{"fashion-tryon-h3"}, AllowGPUUse: true, CULimit: 1, CUUsed: 1}},
+	} {
+		wc.mu.Lock()
+		wc.workflowShares[tc.rec.ID] = tc.rec
+		wc.mu.Unlock()
+		res := colabOneLifecycleCommand(wc, tc.rec.ID, "comfyui.input.upload", map[string]any{"filename": "a.png", "data": "AA=="})
+		if res.Code != http.StatusForbidden {
+			t.Fatalf("%s: comfyui.input.upload expected 403, got %d body=%s", tc.name, res.Code, res.Body.String())
+		}
+	}
+	if bridgeCalls != 0 {
+		t.Fatalf("blocked comfyui.input.upload must not hit bridge, got %d calls", bridgeCalls)
+	}
+}
+
+func TestWorkflowSharePolicySyncTimeoutUsesFreshReleaseContext(t *testing.T) {
+	clock := newFakeClock(time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC))
+	var releaseCtxErr error
+	var releaseCalled bool
+
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(), Vault: newMemoryVault(), Now: clock.Now,
+		CallBridge: func(ctx context.Context, action string, _ map[string]any) (string, error) {
+			switch action {
+			case "runtime.share_policy":
+				return "", context.DeadlineExceeded
+			case "runtime.share_force_release":
+				releaseCalled = true
+				releaseCtxErr = ctx.Err()
+				return `{"ok":true,"started":true}`, nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	share := colabOneLifecycleShare(t, wc, "24h")
+	// Even when the parent monitor context is already cancelled/expired on policy sync failure,
+	// fail-closed releaseShareEndpoint must receive a fresh non-expired context.
+	expiredParent, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	wc.OnShareMonitorTick(expiredParent, ColabOneShareMonitorTick{
+		Now:             float64(clock.Now().Unix()),
+		RuntimeID:       "ep-timeout",
+		RuntimeState:    "ready",
+		InventoryReady:  true,
+		KnownRuntimeIDs: []string{"ep-timeout"},
+		Instances: []ColabOneShareMonitorInstance{{
+			RuntimeID: "ep-timeout", RuntimeState: "ready",
+			ShareID: share.ID, ShareStartToken: "tok-timeout",
+		}},
+	})
+	if !releaseCalled {
+		t.Fatal("expected fail-closed releaseShareEndpoint call after policy sync timeout")
+	}
+	if releaseCtxErr != nil {
+		t.Fatalf("fail-closed releaseShareEndpoint received expired/cancelled context: %v", releaseCtxErr)
+	}
+}

@@ -3170,7 +3170,7 @@
       "min_vram_mib": 49152,
       "min_disk_mib": 79872,
       "recommended_gpu": "G4 96 GB / H100 80 GB / A100 80 GB",
-      "license": "MIT / Apache-2.0",
+      "license": "Multi-Model Non-Commercial / MIT / Apache-2.0",
       "commercial_ok": false,
       "license_notice": "本旗舰数字人集成方案（LongCat-Video-Avatar 1.6 + SeedVR2 7B + FlashVSR+ 及内置旗舰 TTS）仅限个人学习、研究与非商用演示，严禁用于任何商业用途。",
       "custom_nodes": [],
@@ -6041,7 +6041,7 @@
       "pipeline": {
         "kind": "audio_extract",
         "video_backend": "custom",
-        "default_tts_engine": "indextts2",
+        "default_tts_engine": "",
         "supported_tts_engines": [],
         "max_segment_seconds": 45.0,
         "tail_frame_offset_seconds": 0.08,

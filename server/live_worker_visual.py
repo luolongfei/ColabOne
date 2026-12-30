@@ -661,6 +661,9 @@ class ColabOneVisualEngineBase(ABC):
         self._model_worker = None
         self._inference_required = False
         self._source_dir: Path | None = None
+        self._worker_restart_attempts = 0
+        self._worker_max_restarts = 3
+        self._worker_next_restart_at = 0.0
         self.audio_window_frames = 1
         self._render_epoch = 0
         self._audio_epoch = None
@@ -731,6 +734,55 @@ class ColabOneVisualEngineBase(ABC):
             worker.close()
         self._model_frames.clear()
 
+    def _ensure_live_model_worker(self) -> Any:
+        worker = self._model_worker
+        if not self._inference_required:
+            return worker
+        if worker is not None and not getattr(worker, "is_closed", False) and worker.ready:
+            return worker
+        self._ensure_not_disposed()
+        if self._worker_restart_attempts >= self._worker_max_restarts:
+            raise RuntimeError(f"视觉引擎 {self.engine_id} 推理进程连续异常，已达重启上限")
+        now = time.monotonic()
+        if now < self._worker_next_restart_at:
+            raise RuntimeError(f"视觉引擎 {self.engine_id} 推理进程正在冷却重启")
+        self._worker_restart_attempts += 1
+        backoff = min(2.0, 0.25 * (2 ** (self._worker_restart_attempts - 1)))
+        self._worker_next_restart_at = now + backoff
+        self._load_model_worker()
+        return self._model_worker
+
+    def _render_with_model_worker(
+        self, pcm: bytes, frames: list[bytes], *, epoch: int, count: int
+    ) -> list[bytes]:
+        worker = self._ensure_live_model_worker()
+        if worker is None:
+            raise RuntimeError(f"视觉引擎 {self.engine_id} 模型进程尚未加载")
+        try:
+            generated = worker.render(pcm, frames, epoch=epoch, count=count)
+            self._worker_restart_attempts = 0
+            self._worker_next_restart_at = 0.0
+            return generated
+        except Exception:
+            if (
+                self._disposed
+                or not self._inference_required
+                or self._worker_restart_attempts >= self._worker_max_restarts
+            ):
+                raise
+            # Bounded auto-recovery restart after a transient worker crash or timeout.
+            self._worker_restart_attempts += 1
+            backoff = min(2.0, 0.25 * (2 ** (self._worker_restart_attempts - 1)))
+            self._worker_next_restart_at = time.monotonic() + backoff
+            self._load_model_worker()
+            restarted = self._model_worker
+            if restarted is None:
+                raise
+            generated = restarted.render(pcm, frames, epoch=epoch, count=count)
+            self._worker_restart_attempts = 0
+            self._worker_next_restart_at = 0.0
+            return generated
+
     def render_audio_window(self, audio_pcm_24k: bytes, *, epoch: int = 0,
                             pts_ms: int = 0, state: str = "SPEAKING",
                             audio_frame_index: int | None = None) -> list[ColabOneVisualFrame]:
@@ -780,7 +832,7 @@ class ColabOneVisualEngineBase(ABC):
                     completed = self._driving_completed
                     self._driving_completed = False
                 pcm = slice_pcm(start, start + remaining)
-                generated = worker.render(pcm, source_frames, epoch=epoch, count=remaining)
+                generated = self._render_with_model_worker(pcm, source_frames, epoch=epoch, count=remaining)
                 for index, raw in enumerate(generated):
                     if completed and self.engine_id == "musetalk_bank" and index == len(generated) - 1:
                         self._pending_return_to_default = True
@@ -1061,11 +1113,13 @@ class ColabOneFlashHeadVisualEngine(ColabOneVisualEngineBase):
         ]
 
     def _produce_raw_rgb(self, audio_pcm_24k: bytes, *, state: str) -> bytes:
-        if self._model_worker is not None:
+        if self._model_worker is not None or self._inference_required:
             if not self._model_frames:
                 count = self.audio_window_frames
                 pcm = audio_pcm_24k or bytes(count * (24000 // self.fps) * 2)
-                self._model_frames.extend(self._model_worker.render(pcm, [], epoch=self._render_epoch, count=count))
+                self._model_frames.extend(
+                    self._render_with_model_worker(pcm, [], epoch=self._render_epoch, count=count)
+                )
             return self._model_frames.popleft()
         if audio_pcm_24k:
             self._audio_window.append(audio_pcm_24k)
@@ -1117,13 +1171,17 @@ class ColabOneAvatarMiniVisualEngine(ColabOneVisualEngineBase):
         if not self._model_frames:
             future = self._idle_future
             self._idle_future = None
-            generated = (
-                future.result()
-                if future is not None
-                else self._model_worker.render(bytes(24000), [], epoch=0, count=12)
-            )
+            if future is not None:
+                try:
+                    generated = future.result()
+                except Exception:
+                    if not self._inference_required or self._disposed:
+                        raise
+                    generated = self._render_with_model_worker(bytes(24000), [], epoch=0, count=12)
+            else:
+                generated = self._render_with_model_worker(bytes(24000), [], epoch=0, count=12)
             self._model_frames.extend(generated)
-        if self._idle_future is None:
+        if self._idle_future is None and self._model_worker is not None and not getattr(self._model_worker, "is_closed", False):
             self._idle_future = self._prefetch_pool.submit(
                 self._model_worker.render, bytes(24000), [], epoch=0, count=12)
         return self._model_frames.popleft()
@@ -1361,8 +1419,8 @@ class ColabOneMuseTalkVisualEngine(ColabOneVisualEngineBase):
     def _produce_raw_rgb(self, audio_pcm_24k: bytes, *, state: str) -> bytes:
         frame = self._next_source_frame()
         if frame is not None:
-            if self._model_worker is not None and audio_pcm_24k:
-                return self._model_worker.render(audio_pcm_24k, [frame], epoch=self._render_epoch, count=1)[0]
+            if (self._model_worker is not None or self._inference_required) and audio_pcm_24k:
+                return self._render_with_model_worker(audio_pcm_24k, [frame], epoch=self._render_epoch, count=1)[0]
             return frame
         rms = compute_pcm16_rms(audio_pcm_24k)
         return _render_synthetic_rgb(
@@ -1555,12 +1613,14 @@ class ColabOnePersonaLiveVisualEngine(ColabOneVisualEngineBase):
         self.load()
 
     def _produce_raw_rgb(self, audio_pcm_24k: bytes, *, state: str) -> bytes:
-        if self._model_worker is not None:
+        if self._model_worker is not None or self._inference_required:
             if not self._model_frames:
                 sources = [self._next_driving_source_rgb(audio_pcm_24k, state=state) for _ in range(4)]
                 self._model_driving_completed = self._driving_completed
                 self._driving_completed = False
-                self._model_frames.extend(self._model_worker.render(b"", sources, epoch=self._render_epoch, count=4))
+                self._model_frames.extend(
+                    self._render_with_model_worker(b"", sources, epoch=self._render_epoch, count=4)
+                )
             frame = self._model_frames.popleft()
             if not self._model_frames and self._model_driving_completed:
                 self._driving_completed = True

@@ -415,7 +415,7 @@ func (c *ColabOneController) handleAnimeDirectorBreakdown(ctx context.Context, p
 		for _, pid := range order {
 			resolved := c.resolveAIProviderForScope(shareID, pid, allowHostKeys)
 			prof := resolved.Profile
-			if strings.TrimSpace(prof.APIKey) != "" && strings.TrimSpace(prof.TextModel) != "" {
+			if prof.Summarize().PromptReady {
 				p := prof
 				chosenProfile = &p
 				usingHostKey = resolved.UsingHostKey
@@ -429,7 +429,7 @@ func (c *ColabOneController) handleAnimeDirectorBreakdown(ctx context.Context, p
 	}
 
 	allowLoopback := !asBool(payload["_forbid_loopback"])
-	if !allowLoopback {
+	if !allowLoopback && !usingHostKey {
 		if _, urlErr := aiprovider.ValidateColabOneProviderBaseURLWithOptions(chosenProfile.BaseURL, false); urlErr != nil {
 			return nil, urlErr
 		}

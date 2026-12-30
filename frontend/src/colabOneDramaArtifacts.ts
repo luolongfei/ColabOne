@@ -181,27 +181,49 @@ function stripExtension(filename: string): string {
   return base.replace(/\.[a-zA-Z0-9]{2,5}$/, "").trim();
 }
 
-function extractCutLabelAndCleanStem(rawStem: string): {
+function readOutputArtifactRole(item?: WorkflowOutput | null): string {
+  if (!item) return "";
+  const rc = item.run_config as
+    | (WorkflowOutput["run_config"] & { params?: Record<string, unknown> })
+    | null
+    | undefined;
+  return String(rc?.artifact_role ?? rc?.params?.artifact_role ?? "")
+    .trim()
+    .toLowerCase();
+}
+
+function extractCutLabelAndCleanStem(
+  rawStem: string,
+  item?: WorkflowOutput | null,
+): {
   stem: string;
   cutLabel: string;
   isOriginalAudio: boolean;
 } {
   let stem = rawStem.trim();
   let isOriginalAudio = false;
-  if (/[_\s-]原声版$/i.test(stem)) {
-    isOriginalAudio = true;
-    stem = stem.replace(/[_\s-]原声版$/i, "").trim();
-  }
-  if (/[_\s-]纯净版$/i.test(stem)) {
-    stem = stem.replace(/[_\s-]纯净版$/i, "").trim();
+  let hasSubtitled = false;
+  let hasClean = false;
+  let hasScored = false;
+  const trailingVariantRe = /(?:[_\s·•-]+)(字幕版|净版|纯净版|配乐版|原声版)$/i;
+  for (;;) {
+    const m = stem.match(trailingVariantRe);
+    if (!m) break;
+    const tag = m[1];
+    if (tag === "原声版") isOriginalAudio = true;
+    else if (tag === "配乐版") hasScored = true;
+    else if (tag === "字幕版") hasSubtitled = true;
+    else if (tag === "净版" || tag === "纯净版") hasClean = true;
+    stem = stem.slice(0, m.index).trim();
   }
 
   let cutLabel = "";
+  let res = "";
   const qualMatch = stem.match(
     /(?:[_\s·•-]+)(2160P|4K|2K|1080P|768P|720P|480P)(?:\s*(初剪|复剪|複剪|正式版|原片|字幕版|待复审|待複審|成片))?$/i,
   );
   if (qualMatch) {
-    const res = qualMatch[1].toUpperCase();
+    res = qualMatch[1].toUpperCase();
     const suffix = (qualMatch[2] || "").trim();
     if (suffix === "复剪" || suffix === "複剪") {
       cutLabel = `${res} 初剪`;
@@ -219,12 +241,35 @@ function extractCutLabelAndCleanStem(rawStem: string): {
     stem = stem.slice(0, qualMatch.index).trim();
   } else if (/(?:[_\s·•-]+)(H3\s*原片|H3\s*字幕版|H3\s*成片)$/i.test(stem)) {
     const m = stem.match(/(?:[_\s·•-]+)(H3\s*原片|H3\s*字幕版|H3\s*成片)$/i)!;
+    res = "768P";
     cutLabel = m[1].includes("字幕") ? "768P 字幕版" : "768P 正式版";
     stem = stem.slice(0, m.index).trim();
   } else if (/(?:[_\s·•-]+)(初剪|复剪|複剪|正式版|成片)$/i.test(stem)) {
     const m = stem.match(/(?:[_\s·•-]+)(初剪|复剪|複剪|正式版|成片)$/i)!;
+    if (!m[1].includes("正") && !m[1].includes("成")) res = "480P";
     cutLabel = m[1].includes("正") || m[1].includes("成") ? "正式版" : "480P 初剪";
     stem = stem.slice(0, m.index).trim();
+  }
+
+  const artifactRole = readOutputArtifactRole(item);
+  if (artifactRole === "subtitle_srt") {
+    cutLabel = res ? `${res} SRT 字幕` : "SRT 字幕";
+  } else if (artifactRole === "subtitle_ass") {
+    cutLabel = res ? `${res} ASS 字幕` : "ASS 字幕";
+  } else if (artifactRole === "subtitled_master") {
+    cutLabel = res ? `${res} 字幕版` : "字幕版";
+  } else if (artifactRole === "clean_master") {
+    if (res === "480P" && !hasClean) {
+      cutLabel = "480P 初剪";
+    } else {
+      cutLabel = res ? `${res} 净版` : "净版";
+    }
+  } else if (hasSubtitled) {
+    cutLabel = res ? `${res} 字幕版` : "字幕版";
+  } else if (hasClean) {
+    cutLabel = res ? `${res} 净版` : "净版";
+  } else if (hasScored && !cutLabel) {
+    cutLabel = "配乐版";
   }
 
   return { stem, cutLabel, isOriginalAudio };
@@ -341,8 +386,10 @@ export function parseColabOneDramaOutputMeta(
   item: WorkflowOutput,
 ): ColabOneDramaOutputMeta {
   const rawStem = stripExtension(item.filename || item.id);
-  const { stem, cutLabel: parsedCutLabel } =
-    extractCutLabelAndCleanStem(rawStem);
+  const { stem, cutLabel: parsedCutLabel } = extractCutLabelAndCleanStem(
+    rawStem,
+    item,
+  );
 
   // 1. Honor explicit structured metadata if present on the output record.
   if (item.drama_series && item.drama_artifact_role) {
@@ -832,7 +879,12 @@ export function organizeColabOneDramaOutputGroups(
     }> = [];
 
     for (const entry of bucket.entries) {
-      if (entry.item.kind === "subtitle") {
+      const artifactRole = readOutputArtifactRole(entry.item);
+      if (
+        entry.item.kind === "subtitle" ||
+        artifactRole === "subtitle_srt" ||
+        artifactRole === "subtitle_ass"
+      ) {
         intermediateItems.push({
           item: entry.item,
           meta: entry.meta,
@@ -1706,18 +1758,34 @@ function resolveProjectDirectOutputs(
   outputs: readonly WorkflowOutput[],
 ): WorkflowOutput[] {
   const byId = new Map(outputs.map((o) => [o.id, o]));
-  const result: WorkflowOutput[] = [];
+  const matched: Array<{
+    item: WorkflowOutput;
+    isFinal: boolean;
+    versionIndex: number;
+  }> = [];
   const seen = new Set<string>();
-  for (let i = project.versions.length - 1; i >= 0; i -= 1) {
+  for (let i = 0; i < project.versions.length; i += 1) {
     const ver = project.versions[i];
     if (!ver?.output || seen.has(ver.output)) continue;
-    const matched = byId.get(ver.output);
-    if (matched) {
-      seen.add(matched.id);
-      result.push(matched);
+    const item = byId.get(ver.output);
+    if (item) {
+      seen.add(item.id);
+      matched.push({
+        item,
+        isFinal: ver.pass === "final",
+        versionIndex: i,
+      });
     }
   }
-  return result;
+  matched.sort((a, b) => {
+    if (a.isFinal !== b.isFinal) return a.isFinal ? -1 : 1;
+    const timeDiff =
+      normalizePositiveNumber(b.item.created_at) -
+      normalizePositiveNumber(a.item.created_at);
+    if (timeDiff !== 0) return timeDiff;
+    return a.versionIndex - b.versionIndex;
+  });
+  return matched.map((entry) => entry.item);
 }
 
 function mergeUniqueOutputs(

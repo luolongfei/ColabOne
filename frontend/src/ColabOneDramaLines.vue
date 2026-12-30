@@ -120,7 +120,7 @@ async function speak(who: string, position?: number) {
     el?.focus({ preventScroll: true });
     el?.scrollIntoView({ block: "nearest" });
   } catch (e) {
-    emit("error", String(e));
+    emit("error", e instanceof Error ? e.message : String(e));
   }
 }
 function moveLine(j: number, delta: -1 | 1) {

@@ -58,7 +58,7 @@ const scopedBody = computed(() => {
   >
     <svg
       v-if="iconDef"
-      class="co-brand-mark"
+      class="co-brand-mark is-in-badge"
       :width="innerSize"
       :height="innerSize"
       :viewBox="iconDef.viewBox"
@@ -100,6 +100,7 @@ const scopedBody = computed(() => {
   justify-content: center;
   flex-shrink: 0;
   background: #ffffff;
+  color: #111827;
   box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.08);
   line-height: 0;
 }
@@ -112,7 +113,7 @@ const scopedBody = computed(() => {
   border-radius: 4px;
 }
 
-:root[data-theme="dark"] .co-brand-mark[data-brand-icon="qwen"] {
+:root[data-theme="dark"] .co-brand-mark[data-brand-icon="qwen"]:not(.is-in-badge) {
   filter: brightness(1.48) saturate(1.1);
 }
 </style>

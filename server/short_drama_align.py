@@ -264,27 +264,39 @@ def colabone_drama_estimate_shot_words(
         max(1.0, sum(_token_visual_weight(tok) for tok in toks))
         for toks in line_tokens
     ]
-    pause_ms = 180 if len(shot.dialogues) > 1 else 0
-    total_pause = pause_ms * max(0, len(shot.dialogues) - 1)
-    speech_budget = max(200, usable - total_pause)
+    n_lines = len(shot.dialogues)
+    pause_ms = min(180, usable // max(1, 2 * n_lines)) if n_lines > 1 else 0
+    total_pause = pause_ms * max(0, n_lines - 1)
+    speech_budget = max(1, usable - total_pause)
     total_weight = sum(line_weights) or 1.0
+    end_limit = dur_ms - min(20, margin)
 
-    cursor = margin
+    cum_weight = 0.0
     grouped: list[dict[str, Any]] = []
-    for line, toks, weight in zip(shot.dialogues, line_tokens, line_weights, strict=True):
-        line_ms = max(120, int(round(speech_budget * weight / total_weight)))
+    for line_idx, (line, toks, weight) in enumerate(
+        zip(shot.dialogues, line_tokens, line_weights, strict=True)
+    ):
+        line_start = margin + int(round(speech_budget * (cum_weight / total_weight))) + line_idx * pause_ms
+        cum_weight += weight
+        line_end = margin + int(round(speech_budget * (cum_weight / total_weight))) + line_idx * pause_ms
+        line_start = max(0, min(end_limit - 1, line_start))
+        line_end = max(line_start + 1, min(end_limit, line_end))
+        line_span = max(1, line_end - line_start)
+
         tok_weights = [_token_visual_weight(tok) for tok in toks]
         tw_sum = sum(tok_weights) or 1.0
-        w_cursor = cursor
+        tok_acc = 0.0
         words: list[dict[str, Any]] = []
         for idx, (tok, tw) in enumerate(zip(toks, tok_weights, strict=True)):
+            w_start = line_start + int(round(line_span * (tok_acc / tw_sum)))
+            tok_acc += tw
             if idx == len(toks) - 1:
-                w_end = min(dur_ms - 20, max(w_cursor + 40, cursor + line_ms))
+                w_end = line_end
             else:
-                span = max(40, int(round(line_ms * tw / tw_sum)))
-                w_end = min(dur_ms - 20, w_cursor + span)
-            words.append({"text": tok, "start_ms": w_cursor, "end_ms": w_end, "emphasis": False})
-            w_cursor = w_end
+                w_end = line_start + int(round(line_span * (tok_acc / tw_sum)))
+            w_start = max(line_start, min(end_limit - 1, w_start))
+            w_end = max(w_start + 1, min(end_limit, w_end))
+            words.append({"text": tok, "start_ms": w_start, "end_ms": w_end, "emphasis": False})
         grouped.append(
             {
                 "speaker": _subtitle_speaker(line),
@@ -293,7 +305,6 @@ def colabone_drama_estimate_shot_words(
                 "words": words,
             }
         )
-        cursor = min(dur_ms - 40, cursor + line_ms + pause_ms)
     return grouped
 
 
@@ -570,8 +581,10 @@ def colabone_drama_segment_shot_cues(
             cue_text = "".join(text_parts).strip()
             if not cue_text or not word_models:
                 continue
-            c_start = word_models[0].start_ms
-            c_end = max(c_start + 80, min(shot_end_ms, word_models[-1].end_ms))
+            c_start = min(word_models[0].start_ms, max(shot_offset_ms, shot_end_ms - 20))
+            c_end = min(shot_end_ms, max(c_start + 20, word_models[-1].end_ms))
+            if c_end <= c_start:
+                c_start = max(shot_offset_ms, c_end - 1)
             cues.append(
                 ColabOneDramaSubtitleCue(
                     id=f"{shot_id}_c{cue_counter:02d}",
@@ -587,22 +600,67 @@ def colabone_drama_segment_shot_cues(
 
     # Preserve punctuation until after segmentation so pauses and boundaries survive.
     cues = colabone_drama_subtitle_cues(cues)
+    return _enforce_monotonic_cue_bounds(cues, shot_offset_ms, shot_end_ms)
 
-    # Enforce strict monotonic non-overlapping cue spans.
-    for i in range(1, len(cues)):
-        prev = cues[i - 1]
-        cur = cues[i]
-        if cur.start_ms < prev.end_ms:
-            midpoint = min(prev.end_ms, max(prev.start_ms + 40, cur.start_ms))
-            cues[i - 1] = prev.model_copy(update={"end_ms": max(prev.start_ms + 20, midpoint)})
-            adjusted_start = cues[i - 1].end_ms
-            if cur.end_ms <= adjusted_start:
-                cues[i] = cur.model_copy(
-                    update={"start_ms": adjusted_start, "end_ms": min(shot_end_ms, adjusted_start + 60)}
-                )
-            else:
-                cues[i] = cur.model_copy(update={"start_ms": adjusted_start})
-    return cues
+
+def _enforce_monotonic_cue_bounds(
+    cues: list[ColabOneDramaSubtitleCue],
+    min_ms: int,
+    max_ms: int,
+) -> list[ColabOneDramaSubtitleCue]:
+    """Guarantee strict non-overlapping cues inside [min_ms, max_ms] with start_ms < end_ms."""
+    if not cues or max_ms <= min_ms:
+        return cues
+    n = len(cues)
+    min_cue_ms = max(1, min(20, (max_ms - min_ms) // max(1, n)))
+    starts: list[int] = []
+    ends: list[int] = []
+    for cue in cues:
+        st = max(min_ms, min(max_ms - min_cue_ms, int(cue.start_ms)))
+        ed = max(st + min_cue_ms, min(max_ms, int(cue.end_ms)))
+        starts.append(st)
+        ends.append(ed)
+
+    # Forward pass: resolve overlaps without losing monotonic order.
+    for i in range(1, n):
+        if starts[i] < ends[i - 1]:
+            midpoint = min(ends[i - 1], max(starts[i - 1] + min_cue_ms, starts[i]))
+            ends[i - 1] = max(starts[i - 1] + min_cue_ms, midpoint)
+            starts[i] = ends[i - 1]
+            if ends[i] < starts[i] + min_cue_ms:
+                ends[i] = starts[i] + min_cue_ms
+
+    # Backward pull pass: if trailing cues pushed past max_ms, pull earlier boundaries back
+    # inside [min_ms, max_ms] so no cue is ever inverted or dropped.
+    if ends[-1] > max_ms:
+        ends[-1] = max_ms
+        for i in range(n - 1, -1, -1):
+            if starts[i] > ends[i] - min_cue_ms:
+                starts[i] = max(min_ms, ends[i] - min_cue_ms)
+            if i > 0 and ends[i - 1] > starts[i]:
+                ends[i - 1] = starts[i]
+
+    # Final safety guard for extreme density (e.g. more cues than min_cue_ms slots):
+    if any(ends[i] <= starts[i] or starts[i] < min_ms or ends[i] > max_ms for i in range(n)) or any(
+        starts[i] < ends[i - 1] for i in range(1, n)
+    ):
+        span = max_ms - min_ms
+        for i in range(n):
+            st = min_ms + (span * i) // n
+            ed = min_ms + (span * (i + 1)) // n
+            if ed <= st:
+                ed = min(max_ms, st + 1)
+                st = max(min_ms, ed - 1)
+            starts[i] = st
+            ends[i] = ed
+
+    out: list[ColabOneDramaSubtitleCue] = []
+    for cue, st, ed in zip(cues, starts, ends, strict=True):
+        if st != cue.start_ms or ed != cue.end_ms:
+            out.append(cue.model_copy(update={"start_ms": st, "end_ms": ed}))
+        else:
+            out.append(cue)
+    return out
 
 
 def colabone_drama_align_shots(
@@ -739,6 +797,9 @@ def colabone_drama_align_shots(
                 )
             )
         offset_ms += shot_dur_ms
+
+    if all_cues and offset_ms > 0:
+        all_cues = _enforce_monotonic_cue_bounds(all_cues, 0, offset_ms)
 
     if not all_cues:
         overall_source = "none"

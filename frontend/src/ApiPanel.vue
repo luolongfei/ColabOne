@@ -63,6 +63,7 @@ import {
   colabOneOpenURL,
   colabOneRuntimeCapabilities,
   colabOneWriteClipboard,
+  isColabOneDesktopRuntime,
 } from "./api";
 import {
   formatDurationMs,
@@ -158,6 +159,7 @@ const tunnelToken = ref("");
 const tunnelInputRef = ref<InstanceType<typeof ColabOneSecretInput> | null>(null);
 const key = ref("");
 const revealingKey = ref(false);
+const copyingKey = ref(false);
 const keyTimer = ref<ReturnType<typeof setTimeout>>();
 let keySeq = 0;
 let unmounted = false;
@@ -287,8 +289,21 @@ const model = computed(() =>
 const activeTask = computed(() =>
   props.state.runtime.state === "stopped"
     ? undefined
-    : props.state.runtime.tasks?.find((t) => t.state === "running"),
+    : props.state.runtime.tasks?.find(
+        (t) => t.state === "running" || t.state === "queued",
+      ),
 );
+const unloadDisabledReason = computed(() => {
+  if (!ready.value) {
+    return gpuStarting.value
+      ? t("api.gpuStartingTooltip")
+      : t("api.startGpuFirstTooltip");
+  }
+  if (props.state.operation) return tb(props.state.operation.title);
+  if (activeTask.value) return t("models.disabledWaitTask");
+  if (busy.value || props.busy) return t("common.submitting");
+  return "";
+});
 const blockingModelTask = computed(() =>
   colabOneModelBlockingTask(props.state),
 );
@@ -410,9 +425,9 @@ const statusBadgeStatus = computed<
 });
 const base = computed(() =>
   api.value?.url
-    ? `${api.value.url}/v1`
+    ? `${api.value.url.replace(/\/+$/, "")}/v1`
     : props.state.api_settings?.domain
-      ? `${props.state.api_settings.domain}/v1`
+      ? `${props.state.api_settings.domain.replace(/\/+$/, "")}/v1`
       : "https://YOUR-API-HOST/v1",
 );
 const activeApiModelId = computed(() => colabOneModelApiId(model.value));
@@ -1004,6 +1019,11 @@ function onReasoningEffortChange(val: string | number) {
   void persistReasoningPolicy(parsed, reasoningOverrideClient.value);
 }
 
+function onReasoningCustomPressEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  applyCustomReasoningEffort();
+}
+
 function applyCustomReasoningEffort() {
   const parsed = parseColabOneReasoningEffort(reasoningCustomDraft.value, true);
   if (!parsed) {
@@ -1120,6 +1140,10 @@ const codexCompactTokenLimit = computed(() => {
   return Math.min(ctx, Math.max(2048, Math.round(ctx * codexRatio)));
 });
 
+function shSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 const selectedModel = computed(() => activeApiModelId.value || "YOUR-MODEL-ID");
 const code = computed(() => {
   const id = selectedModel.value;
@@ -1128,12 +1152,22 @@ const code = computed(() => {
     const ctx = activeContextTokens.value;
     const compactLimit = codexCompactTokenLimit.value;
     const effort = effectiveCodexReasoningEffort.value;
-    return `# ~/.codex/config.toml\nmodel = "${id}"\nmodel_provider = "colabone"\nmodel_reasoning_effort = "${effort}"\nmodel_context_window = ${ctx}\nmodel_auto_compact_token_limit = ${compactLimit}\n# Optional: unlock multi-level reasoning for colabone/auto (must be an absolute path)\n# model_catalog_json = "/path/to/.codex/colabone-models.json"\n\n[model_providers.colabone]\nname = "ColabOne"\nbase_url = "${base.value}"\nenv_key = "COLABONE_API_KEY"\nwire_api = "responses"\nsupports_websockets = false`;
+    return `# ~/.codex/config.toml\nmodel = ${JSON.stringify(id)}\nmodel_provider = "colabone"\nmodel_reasoning_effort = ${JSON.stringify(effort)}\nmodel_context_window = ${ctx}\nmodel_auto_compact_token_limit = ${compactLimit}\n# Optional: unlock multi-level reasoning for colabone/auto (must be an absolute path)\n# model_catalog_json = "/path/to/.codex/colabone-models.json"\n\n[model_providers.colabone]\nname = "ColabOne"\nbase_url = ${JSON.stringify(base.value)}\nenv_key = "COLABONE_API_KEY"\nwire_api = "responses"\nsupports_websockets = false`;
   }
   if (language.value === "python") {
-    return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url="${base.value}",\n    api_key=os.environ["COLABONE_API_KEY"],\n)\nreply = client.chat.completions.create(\n    model="${id}",\n    messages=[{"role": "user", "content": ${JSON.stringify(prompt)}}],\n    max_tokens=512,\n    stream=True,\n)\nfor chunk in reply:\n    if chunk.choices:\n        print(chunk.choices[0].delta.content or "", end="", flush=True)`;
+    return `import os\nfrom openai import OpenAI\n\nclient = OpenAI(\n    base_url=${JSON.stringify(base.value)},\n    api_key=os.environ["COLABONE_API_KEY"],\n)\nreply = client.chat.completions.create(\n    model=${JSON.stringify(id)},\n    messages=[{"role": "user", "content": ${JSON.stringify(prompt)}}],\n    max_tokens=512,\n    stream=True,\n)\nfor chunk in reply:\n    if chunk.choices:\n        print(chunk.choices[0].delta.content or "", end="", flush=True)`;
   }
-  return `curl -N "${base.value}/chat/completions" \\\n  -H "Authorization: Bearer $COLABONE_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ model: id, messages: [{ role: "user", content: prompt }], max_tokens: 512, stream: true }, null, 2)}'`;
+  const payloadJson = JSON.stringify(
+    {
+      model: id,
+      messages: [{ role: "user", content: prompt }],
+      max_tokens: 512,
+      stream: true,
+    },
+    null,
+    2,
+  );
+  return `curl -N ${shSingleQuote(`${base.value}/chat/completions`)} \\\n  -H "Authorization: Bearer $COLABONE_API_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d ${shSingleQuote(payloadJson)}`;
 });
 
 const codexCatalogJson = computed(() => {
@@ -1322,6 +1356,12 @@ async function cancelRequest(taskId: string) {
   }
 }
 
+watch(enabled, (isEnabled) => {
+  if (isEnabled) {
+    settingsDirty.value = false;
+    domain.value = props.state.api_settings?.domain || "";
+  }
+});
 watch(
   () => api.value?.state,
   (next) => {
@@ -1420,6 +1460,17 @@ function startEditModelId() {
   editingModelId.value = true;
 }
 
+function onModelIdPressEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  void saveModelId(false);
+}
+
+function onModelIdEsc(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.stopPropagation();
+  cancelEditModelId();
+}
+
 function cancelEditModelId() {
   editingModelId.value = false;
   modelIdDraft.value = "";
@@ -1480,7 +1531,9 @@ async function copy(
   try {
     await colabOneWriteClipboard(value);
     if (unmounted) return;
-    await navigator.clipboard?.writeText(value).catch(() => {});
+    if (isColabOneDesktopRuntime()) {
+      await navigator.clipboard?.writeText(value).catch(() => {});
+    }
     markCopied();
   } catch {
     if (unmounted) return;
@@ -1494,12 +1547,20 @@ async function copy(
 }
 
 async function copyKey() {
+  if (copyingKey.value || busy.value || props.loading) return;
+  copyingKey.value = true;
   try {
     const value = await colabOneCommand("api.key");
     if (unmounted) return;
+    if (typeof value?.key !== "string" || !value.key) {
+      emit("error", t("common.copyFailed"));
+      return;
+    }
     await copy(value.key, "key");
   } catch (e) {
     if (!unmounted) emit("error", String(e));
+  } finally {
+    if (!unmounted) copyingKey.value = false;
   }
 }
 
@@ -1511,20 +1572,25 @@ async function openExternalURL(url: string) {
   }
 }
 
+function clearRevealedKey() {
+  keySeq += 1;
+  revealingKey.value = false;
+  key.value = "";
+  clearTimeout(keyTimer.value);
+  keyTimer.value = undefined;
+}
+
 async function reveal() {
-  if (revealingKey.value || colabOnePrivacyActive.value) return;
+  if (revealingKey.value || busy.value || colabOnePrivacyActive.value) return;
   if (key.value) {
-    keySeq += 1;
-    key.value = "";
-    clearTimeout(keyTimer.value);
-    keyTimer.value = undefined;
+    clearRevealedKey();
     return;
   }
   const seq = ++keySeq;
   revealingKey.value = true;
   try {
     const res = await colabOneCommand("api.key");
-    if (unmounted || seq !== keySeq || colabOnePrivacyActive.value) return;
+    if (unmounted || seq !== keySeq || colabOnePrivacyActive.value || busy.value) return;
     key.value = res.key;
     clearTimeout(keyTimer.value);
     keyTimer.value = setTimeout(() => {
@@ -1543,23 +1609,17 @@ watch(
   colabOnePrivacyActive,
   (masked) => {
     if (masked) {
-      keySeq += 1;
-      revealingKey.value = false;
-      key.value = "";
-      clearTimeout(keyTimer.value);
-      keyTimer.value = undefined;
+      clearRevealedKey();
     }
   },
   { immediate: true },
 );
 
 async function rotate() {
-  keySeq += 1;
-  revealingKey.value = false;
-  key.value = "";
-  clearTimeout(keyTimer.value);
-  keyTimer.value = undefined;
-  if ((await act("api.rotate")) && !unmounted) {
+  clearRevealedKey();
+  const ok = await act("api.rotate");
+  clearRevealedKey();
+  if (ok && !unmounted) {
     emit("notify", t("api.rotatedKeyNotice"), "info");
   }
 }
@@ -1938,14 +1998,21 @@ onUnmounted(() => {
         </div>
 
         <ASpace :size="8" wrap class="co-api-model-actions">
-          <AButton
-            v-if="model"
-            size="small"
-            :disabled="!!activeTask || busy || !!props.busy"
-            @click="unloadModel"
-          >
-            {{ t("api.unload") }}
-          </AButton>
+          <ColabOneTooltip v-if="model" :title="unloadDisabledReason">
+            <AButton
+              size="small"
+              :disabled="
+                !ready ||
+                !!activeTask ||
+                busy ||
+                !!props.busy ||
+                !!state.operation
+              "
+              @click="unloadModel"
+            >
+              {{ t("api.unload") }}
+            </AButton>
+          </ColabOneTooltip>
           <ColabOneTooltip
             v-if="!model && !activeModelTask && lastDeployed"
             :title="redeployDisabledReason"
@@ -2024,39 +2091,43 @@ onUnmounted(() => {
           <div class="co-api-form-grid">
             <div class="co-field-group">
               <label class="co-field-label" for="api-domain">{{ t("api.domainLabel") }}</label>
-              <ColabOnePrivacyInput
-                id="api-domain"
-                :value="domain"
-                :disabled="enabled || busy"
-                placeholder="api.example.com"
-                @update:value="onDomainUpdate"
-              />
+              <ColabOneTooltip :title="enabled ? t('api.stopService') : ''">
+                <ColabOnePrivacyInput
+                  id="api-domain"
+                  :value="domain"
+                  :disabled="enabled || busy"
+                  placeholder="api.example.com"
+                  @update:value="onDomainUpdate"
+                />
+              </ColabOneTooltip>
             </div>
 
             <div class="co-field-group">
               <label class="co-field-label" for="api-tunnel">
                 {{ t("api.tunnelTokenLabel") }}
               </label>
-              <ColabOneSecretInput
-                ref="tunnelInputRef"
-                id="api-tunnel"
-                v-model:value="tunnelToken"
-                :has-saved="!!state.api_settings?.has_token"
-                :disabled="enabled || busy"
-                :placeholder="t('api.tunnelTokenEmptyPlaceholder')"
-                :saved-placeholder="t('api.tunnelTokenSavedPlaceholder')"
-                :load-saved="
-                  colabOneRuntimeCapabilities.can_reveal_tunnel_tokens
-                    ? loadSavedTunnelToken
-                    : undefined
-                "
-                :extract-secret="colabOneExtractTunnelToken"
-                :copyable="true"
-                :copy-label="t('api.copyTunnelTokenTooltip')"
-                @extracted="onTunnelTokenExtracted"
-                @copied="onTunnelTokenCopied"
-                @error="emit('error', $event)"
-              />
+              <ColabOneTooltip :title="enabled ? t('api.stopService') : ''">
+                <ColabOneSecretInput
+                  ref="tunnelInputRef"
+                  id="api-tunnel"
+                  v-model:value="tunnelToken"
+                  :has-saved="!!state.api_settings?.has_token"
+                  :disabled="enabled || busy"
+                  :placeholder="t('api.tunnelTokenEmptyPlaceholder')"
+                  :saved-placeholder="t('api.tunnelTokenSavedPlaceholder')"
+                  :load-saved="
+                    colabOneRuntimeCapabilities.can_reveal_tunnel_tokens
+                      ? loadSavedTunnelToken
+                      : undefined
+                  "
+                  :extract-secret="colabOneExtractTunnelToken"
+                  :copyable="true"
+                  :copy-label="t('api.copyTunnelTokenTooltip')"
+                  @extracted="onTunnelTokenExtracted"
+                  @copied="onTunnelTokenCopied"
+                  @error="emit('error', $event)"
+                />
+              </ColabOneTooltip>
             </div>
           </div>
 
@@ -2145,8 +2216,13 @@ onUnmounted(() => {
                 <template v-else>{{ t("api.urlPlaceholder") }}</template>
               </code>
               <ColabOneTooltip
-                :title="copiedField === 'url' ? t('common.copied') : t('api.copyUrlTooltip')"
-                :disabled="!api?.url || api.state !== 'ready'"
+                :title="
+                  !api?.url || api.state !== 'ready'
+                    ? t('api.urlPlaceholder')
+                    : copiedField === 'url'
+                      ? t('common.copied')
+                      : t('api.copyUrlTooltip')
+                "
               >
                 <AButton
                   size="small"
@@ -2192,12 +2268,12 @@ onUnmounted(() => {
                         ? t('api.hideKeyTooltip')
                         : t('api.showKeyTooltip')
                   "
-                  :disabled="(props.loading || revealingKey) && !colabOnePrivacyActive"
+                  :disabled="(props.loading || revealingKey || busy) && !colabOnePrivacyActive"
                 >
                   <span class="co-inline-tooltip-wrap">
                     <AButton
                       size="small"
-                      :disabled="props.loading || revealingKey || colabOnePrivacyActive"
+                      :disabled="props.loading || revealingKey || busy || colabOnePrivacyActive"
                       :aria-label="
                         colabOnePrivacyActive
                           ? t('privacy.secretLockedTooltip')
@@ -2208,8 +2284,8 @@ onUnmounted(() => {
                       @click="reveal"
                     >
                       <template #icon>
-                        <PhEyeSlash v-if="key || colabOnePrivacyActive" :size="14" />
-                        <PhEye v-else :size="14" />
+                        <PhEye v-if="key && !colabOnePrivacyActive" :size="14" />
+                        <PhEyeSlash v-else :size="14" />
                       </template>
                     </AButton>
                   </span>
@@ -2217,7 +2293,8 @@ onUnmounted(() => {
 
                 <AButton
                   size="small"
-                  :disabled="props.loading"
+                  :loading="copyingKey"
+                  :disabled="props.loading || copyingKey || busy"
                   :aria-label="t('api.copyKeyAria')"
                   @click="copyKey"
                 >
@@ -2259,8 +2336,8 @@ onUnmounted(() => {
                 :aria-label="t('api.editModelIdAria')"
                 autocomplete="off"
                 spellcheck="false"
-                @press-enter="saveModelId(false)"
-                @keydown.esc.stop="cancelEditModelId"
+                @press-enter="onModelIdPressEnter"
+                @keydown.esc="onModelIdEsc"
               />
               <ASpace :size="6" class="co-cred-actions">
                 <AButton
@@ -2525,7 +2602,7 @@ onUnmounted(() => {
                     reasoningCustomDirty = true;
                     reasoningCustomError = '';
                   "
-                  @press-enter="applyCustomReasoningEffort"
+                  @press-enter="onReasoningCustomPressEnter"
                 />
                 <AButton
                   size="small"
@@ -4359,13 +4436,13 @@ onUnmounted(() => {
   gap: 6px;
   font-size: 13px;
   font-weight: 600;
-  color: var(--co-ink);
+  color: var(--co-text);
 }
 
 .co-compaction-stats-pill {
   font-size: 11.5px;
   color: var(--co-muted);
-  background: var(--co-surface-2);
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
   border-radius: 999px;
   padding: 2px 9px;
@@ -4405,7 +4482,7 @@ onUnmounted(() => {
   gap: 8px;
   padding: 9px 10px;
   border-radius: var(--co-radius-md);
-  background: var(--co-surface-2);
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
 }
 
@@ -4430,7 +4507,7 @@ onUnmounted(() => {
 
 .co-reasoning-chip {
   border: 1px solid var(--co-border);
-  background: var(--co-surface-1, transparent);
+  background: var(--co-surface);
   color: var(--co-muted);
   border-radius: 999px;
   padding: 1px 8px;
@@ -4445,7 +4522,7 @@ onUnmounted(() => {
 
 .co-reasoning-chip:hover:not(:disabled) {
   border-color: var(--co-accent);
-  color: var(--co-ink);
+  color: var(--co-text);
 }
 
 .co-reasoning-chip.is-active {
@@ -4480,9 +4557,9 @@ onUnmounted(() => {
   font-size: 11.5px;
   padding: 1px 6px;
   border-radius: 5px;
-  background: var(--co-surface-2);
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
-  color: var(--co-ink);
+  color: var(--co-text);
 }
 
 .co-reasoning-override-row {
@@ -4492,7 +4569,7 @@ onUnmounted(() => {
   gap: 12px;
   padding: 8px 10px;
   border-radius: var(--co-radius-md);
-  background: var(--co-surface-2);
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
 }
 
@@ -4515,7 +4592,7 @@ onUnmounted(() => {
   gap: 4px;
   padding: 8px 10px 4px;
   border-radius: var(--co-radius-md);
-  background: var(--co-surface-2);
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
 }
 
@@ -4529,7 +4606,7 @@ onUnmounted(() => {
 
 .co-compaction-trigger-value {
   font-size: 12px;
-  color: var(--co-ink);
+  color: var(--co-text);
 }
 
 .co-compaction-header-hint,
@@ -4588,7 +4665,7 @@ onUnmounted(() => {
   gap: 3px;
   padding: 10px 12px;
   border-radius: var(--co-radius-md);
-  background: var(--co-surface-2);
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
 }
 
@@ -4600,7 +4677,7 @@ onUnmounted(() => {
 .co-compaction-kpi-val {
   font-size: 13px;
   font-weight: 600;
-  color: var(--co-ink);
+  color: var(--co-text);
   word-break: break-word;
 }
 
@@ -4627,7 +4704,7 @@ onUnmounted(() => {
 .co-compaction-section-card {
   padding: 10px 12px;
   border-radius: var(--co-radius-md);
-  background: var(--co-surface-2);
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
 }
 
@@ -4635,7 +4712,7 @@ onUnmounted(() => {
   margin: 0 0 6px;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--co-ink);
+  color: var(--co-text);
 }
 
 .co-compaction-section-pre {
@@ -4645,7 +4722,7 @@ onUnmounted(() => {
   font-family: var(--co-font-mono, monospace);
   font-size: 12px;
   line-height: 1.5;
-  color: var(--co-ink);
+  color: var(--co-text);
 }
 
 .co-compaction-outline {
@@ -4665,7 +4742,7 @@ onUnmounted(() => {
   margin: 0 0 6px;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--co-ink);
+  color: var(--co-text);
 }
 
 .co-compaction-outline-list {
@@ -4677,7 +4754,7 @@ onUnmounted(() => {
 .co-compaction-outline-item {
   padding: 8px 10px;
   border-radius: var(--co-radius-sm, 6px);
-  background: var(--co-surface-2);
+  background: var(--co-subtle);
   border: 1px solid var(--co-border);
   display: flex;
   flex-direction: column;

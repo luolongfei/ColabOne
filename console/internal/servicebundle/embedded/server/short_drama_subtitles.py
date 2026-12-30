@@ -455,18 +455,21 @@ def _render_cue_ass_text(cue: ColabOneDramaSubtitleCue, style: ColabOneDramaSubt
 
     if mode == "karaoke_fill":
         parts: list[str] = []
-        cursor = cue.start_ms
+        cursor_cs = int(round(cue.start_ms / 10.0))
         for word in words:
-            gap_cs = max(0, int(round((word.start_ms - cursor) / 10.0)))
+            word_start_cs = int(round(word.start_ms / 10.0))
+            word_end_cs = int(round(word.end_ms / 10.0))
+            gap_cs = max(0, word_start_cs - cursor_cs)
             if gap_cs > 0:
                 parts.append(f"{{\\k{gap_cs}}}")
-            dur_cs = max(1, int(round(max(10, word.end_ms - word.start_ms) / 10.0)))
+                cursor_cs += gap_cs
+            dur_cs = max(1, word_end_cs - cursor_cs)
             esc = _escape_ass_text(word.text)
             if word.emphasis:
                 parts.append(f"{{\\kf{dur_cs}\\fscx108\\fscy108}}{esc}{{\\fscx100\\fscy100}}")
             else:
                 parts.append(f"{{\\kf{dur_cs}}}{esc}")
-            cursor = max(cursor, word.end_ms)
+            cursor_cs += dur_cs
         return "".join(parts)
 
     if mode == "karaoke_pop":
@@ -603,14 +606,35 @@ def colabone_parse_drama_ass_timeline(ass_text: str) -> dict[str, Any] | None:
 
 
 def _escape_ffmpeg_filter_path(path: Path) -> str:
-    return (
-        str(path)
-        .replace("\\", "/")
+    """Two-level escape for unquoted FFmpeg filtergraph named option values (av_opt then graphparser)."""
+    # Normalize Windows separators first; FFmpeg accepts '/' on both Windows and POSIX.
+    s = str(path).replace("\\", "/")
+    # Level 2 (av_opt_set_from_string / av_get_token with ':' and '='):
+    s = (
+        s.replace("\\", r"\\")
         .replace(":", r"\:")
         .replace("'", r"\'")
+        .replace("=", r"\=")
+    )
+    # Level 1 (avfilter_graph_parse2 / av_get_token with ',', ';', '[', ']'):
+    s = (
+        s.replace("\\", r"\\")
+        .replace("'", r"\'")
+        .replace(",", r"\,")
+        .replace(";", r"\;")
         .replace("[", r"\[")
         .replace("]", r"\]")
     )
+    return s
+
+
+def build_colabone_ass_burn_vf(ass_path: Path, fonts_dir: Path | None = None) -> str:
+    """Build a properly escaped FFmpeg `ass` video filter expression with explicit named keys."""
+    esc_ass = _escape_ffmpeg_filter_path(ass_path)
+    if fonts_dir is not None:
+        esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
+        return f"ass=filename={esc_ass}:fontsdir={esc_fonts}"
+    return f"ass=filename={esc_ass}"
 
 
 def _probe_nvenc(ffmpeg: str) -> bool:
@@ -640,9 +664,7 @@ def colabone_burn_drama_subtitles(
     use_nvenc: bool | None = None,
 ) -> None:
     """Burn an ASS script into an MP4 video stream with explicit fontsdir and lossless audio copy."""
-    esc_ass = _escape_ffmpeg_filter_path(ass_path)
-    esc_fonts = _escape_ffmpeg_filter_path(fonts_dir)
-    vf = f"ass='{esc_ass}':fontsdir='{esc_fonts}'"
+    vf = build_colabone_ass_burn_vf(ass_path, fonts_dir)
 
     nvenc = _probe_nvenc(ffmpeg) if use_nvenc is None else bool(use_nvenc)
     if nvenc:

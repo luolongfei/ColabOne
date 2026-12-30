@@ -2715,3 +2715,105 @@ def test_xet_poll_hook_refreshes_progress_when_callback_lags(tmp_path, monkeypat
         srv.shutdown()
         th.join()
         srv.server_close()
+
+
+def test_single_stream_http_retry_discards_sparse_xet_partial_with_range_metadata(
+    tmp_path,
+):
+    """A <= chunk sparse .part file left by an interrupted Xet write (with .ranges.json)
+    must be wiped and re-downloaded from offset 0 on HTTP retry, even when sha256 is empty."""
+    from server.download import (
+        ColabOneDownloadItem,
+        download_files_parallel,
+        metadata_path,
+    )
+
+    cfg_payload = b'{"vocab_size": 32000, "model_type": "qwen3"}' * 64
+    weight_payload = bytes((i * 17 + 3) % 256 for i in range(4096))
+    payloads = {"/config.json": cfg_payload, "/drafter.bin": weight_payload}
+    seen_ranges: dict[str, list[str | None]] = {"/config.json": [], "/drafter.bin": []}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_HEAD(self):
+            data = payloads[self.path]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_GET(self):
+            data = payloads[self.path]
+            rng = self.headers.get("Range")
+            seen_ranges[self.path].append(rng)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        out = tmp_path / "out"
+        out.mkdir()
+        items = [
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/config.json",
+                headers={},
+                partial=out / "config.json.part",
+                target=out / "config.json",
+                size=len(cfg_payload),
+                sha256="",  # config file without sha256
+                display_name="config.json",
+                index=1,
+                file_count=2,
+            ),
+            ColabOneDownloadItem(
+                url=f"http://127.0.0.1:{srv.server_port}/drafter.bin",
+                headers={},
+                partial=out / "drafter.bin.part",
+                target=out / "drafter.bin",
+                size=len(weight_payload),
+                sha256=hashlib.sha256(weight_payload).hexdigest(),
+                display_name="drafter.bin",
+                index=2,
+                file_count=2,
+            ),
+        ]
+        # Plant full-length zero-filled sparse partials + empty Xet .ranges.json journals.
+        for item in items:
+            item.partial.write_bytes(b"\x00" * item.size)
+            metadata_path(item.partial).write_text(
+                json.dumps(
+                    {"size": item.size, "sha256": item.sha256, "chunk": 64 * 1024 * 1024, "completed": []}
+                ),
+                encoding="utf-8",
+            )
+
+        task = ColabOneTask("download")
+        total = len(cfg_payload) + len(weight_payload)
+        task.transfer = ColabOneTransfer(total, 4)
+        task.transfer.count = 2
+        download_files_parallel(
+            items,
+            task,
+            threads=4,
+            max_concurrent_files=2,
+            chunk=64 * 1024 * 1024,
+            enable_xet=False,
+        )
+
+        assert (out / "config.json").read_bytes() == cfg_payload
+        assert (out / "drafter.bin").read_bytes() == weight_payload
+        assert seen_ranges["/config.json"] == [None]
+        assert seen_ranges["/drafter.bin"] == [None]
+        for item in items:
+            assert not metadata_path(item.partial).exists()
+    finally:
+        srv.shutdown()
+        th.join()
+        srv.server_close()

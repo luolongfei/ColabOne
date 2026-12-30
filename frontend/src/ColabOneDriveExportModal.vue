@@ -904,8 +904,8 @@ function onAutoDriveToggle(event: { target?: { checked?: boolean } }) {
         </template>
 
         <template v-else-if="isConnectingDrive">
-          <AButton @click="driveConnectOpActive ? emit('cancel-auth') : requestClose()">
-            {{ t("common.cancel") }}
+          <AButton @click="canCancelDriveMount ? emit('cancel-auth') : requestClose()">
+            {{ canCancelDriveMount ? t("common.cancel") : t("comfy.driveModalBackgroundBtn") }}
           </AButton>
           <AButton type="primary" loading>
             {{ t("comfy.driveModalConnectingBtn") }}

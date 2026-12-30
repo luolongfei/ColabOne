@@ -784,12 +784,18 @@ func (c *ColabOneColabClient) CreatePublicRuntime(
 		return nil, mapGRPCStatusToOperationError(op.Error, http.MethodPost, base.String())
 	}
 
-	if op.Response != nil && (strings.TrimSpace(op.Response.ConnectionInfo.URL) != "" || strings.TrimSpace(op.Response.Name) != "") {
+	if op.Response != nil &&
+		strings.TrimSpace(op.Response.ConnectionInfo.URL) != "" &&
+		strings.TrimSpace(op.Response.ConnectionInfo.Token) != "" {
 		if op.Response.Name == "" {
 			op.Response.Name = "runtimes/" + cleanID
 		}
 		return op.Response, nil
 	}
 
-	return c.GetPublicRuntime(ctx, "runtimes/"+cleanID, quotaProject)
+	rtName := "runtimes/" + cleanID
+	if op.Response != nil && strings.TrimSpace(op.Response.Name) != "" {
+		rtName = strings.TrimSpace(op.Response.Name)
+	}
+	return c.GetPublicRuntime(ctx, rtName, quotaProject)
 }

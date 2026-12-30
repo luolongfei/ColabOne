@@ -109,6 +109,21 @@ describe("colabOneTooltipInput", () => {
     expect(getColabOneTooltipInputModality()).toBe("mouse");
     expect(isColabOneTouchInputActive(nowMs)).toBe(false);
     expect(shouldSuppressColabOneHoverTooltip(120, nowMs)).toBe(false);
+
+    // Stylus / pen pointer recovers hover modality from touch just like mouse
+    nowMs += 200;
+    fakeWindow.dispatch("pointerdown", { pointerType: "touch" });
+    expect(getColabOneTooltipInputModality()).toBe("touch");
+
+    nowMs += COLABONE_TOOLTIP_MOUSE_RECOVERY_GAP_MS + 50;
+    fakeWindow.dispatch("pointermove", { pointerType: "pen" });
+    expect(getColabOneTooltipInputModality()).toBe("mouse");
+    expect(isColabOneTouchInputActive(nowMs)).toBe(false);
+
+    fakeWindow.dispatch("pointerdown", { pointerType: "touch" });
+    expect(getColabOneTooltipInputModality()).toBe("touch");
+    fakeWindow.dispatch("pointerdown", { pointerType: "pen" });
+    expect(getColabOneTooltipInputModality()).toBe("mouse");
   });
 
   it("does not trigger long-press tooltip on a normal quick tap", () => {

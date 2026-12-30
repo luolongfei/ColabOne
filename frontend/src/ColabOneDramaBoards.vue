@@ -454,6 +454,15 @@ async function confirm() {
     stopping.value = false;
   }
 }
+let backdropPressed = false;
+function onBackdropPointerdown(event: PointerEvent) {
+  backdropPressed = event.target === event.currentTarget;
+}
+function onBackdropClick(event: MouseEvent) {
+  const shouldClose = backdropPressed && event.target === event.currentTarget;
+  backdropPressed = false;
+  if (shouldClose) close();
+}
 </script>
 
 <template>
@@ -462,7 +471,8 @@ async function confirm() {
     class="co-board-dialog"
     aria-labelledby="co-board-title"
     @cancel.stop.prevent="close"
-    @click.self="close"
+    @pointerdown="onBackdropPointerdown"
+    @click="onBackdropClick"
   >
     <div class="co-board-shell">
       <header class="co-row co-between" :inert="!!ending">

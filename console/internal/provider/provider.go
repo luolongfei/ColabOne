@@ -78,6 +78,10 @@ const (
 	// Keeping small control-plane payloads off /content prevents heavy data-plane
 	// disk writeback from blocking single-threaded Jupyter Tornado handlers.
 	colabOneInlineRPCBodyMaxBytes = 64 * 1024
+
+	// colabOneDefaultAccountTimeout caps Account() calls when the caller did not
+	// supply a context deadline, preventing unbounded hangs on stalled networks.
+	colabOneDefaultAccountTimeout = 90 * time.Second
 )
 
 // AssignRetryDelayForAttempt computes the capped exponential-backoff delay for zero-based retryIndex:
@@ -239,6 +243,7 @@ type ColabOneProvider struct {
 	closed     atomic.Bool
 	closedOnce sync.Once
 	closedCh   chan struct{}
+	accountGen atomic.Uint64
 
 	kernelMu       sync.Mutex
 	kernels        map[string]*kernelSlot
@@ -1068,6 +1073,14 @@ func DescribeAssignment(a ListedAssignment, managedSet map[string]bool, activeEP
 // Account queries Google Colab compute unit balance, hourly rate, and active assignments,
 // caching external runtime proxies for read-only observation.
 func (p *ColabOneProvider) Account(ctx context.Context) (map[string]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, colabOneDefaultAccountTimeout)
+		defer cancel()
+	}
 	if !p.hasColabAuth() {
 		return map[string]any{"logged_in": false}, nil
 	}
@@ -1090,11 +1103,12 @@ func (p *ColabOneProvider) Account(ctx context.Context) (map[string]any, error) 
 		}
 	}
 	activeEP := p.ActiveEndpoint()
+	acctGen := p.accountGen.Load()
 	assignments, err := client.ListAssignments(ctx)
 	if err != nil {
 		return nil, err
 	}
-	p.cacheAssignmentProxies(assignments)
+	p.cacheAssignmentProxies(assignments, acctGen)
 
 	seenManaged := make(map[string]bool, len(managedSet))
 	instances := make([]map[string]any, 0, len(assignments))
@@ -1118,7 +1132,28 @@ func (p *ColabOneProvider) Account(ctx context.Context) (map[string]any, error) 
 		if !ok || strings.TrimSpace(sess.RuntimeName) == "" {
 			continue
 		}
-		if rt, exists := p.publicRuntimeExists(ctx, client, sess.RuntimeName); exists {
+		rt, exists, pubErr := p.publicRuntimeExists(ctx, client, sess.RuntimeName)
+		if pubErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// Non-404 errors (e.g. transient 5xx or quota-project refresh failure)
+			// do not prove the runtime stopped; preserve local session visibility
+			// without failing the rest of Account().
+			synthetic := ListedAssignment{
+				Endpoint:     ep,
+				RuntimeName:  sess.RuntimeName,
+				Variant:      firstNonEmptyString(sess.Variant, "GPU"),
+				Accelerator:  sess.Accelerator,
+				MachineShape: sess.MachineShape,
+			}
+			if strings.TrimSpace(sess.URL) != "" {
+				synthetic.RuntimeProxyInfo = &RuntimeProxyInfo{URL: sess.URL}
+			}
+			instances = append(instances, DescribeAssignment(synthetic, managedSet, activeEP, p.location))
+			continue
+		}
+		if exists {
 			synthetic := ListedAssignment{
 				Endpoint:         ep,
 				RuntimeName:      sess.RuntimeName,
@@ -1204,14 +1239,22 @@ func (p *ColabOneProvider) session(ctx context.Context, refresh bool, endpoint s
 		}
 		matched := matchListedAssignmentForSession(assignments, &session)
 		if matched == nil && session.RuntimeName != "" {
-			if rt, exists := p.publicRuntimeExists(ctx, client, session.RuntimeName); exists && rt.RuntimeProxyInfo != nil && rt.RuntimeProxyInfo.URL != "" {
+			rt, exists, pubErr := p.publicRuntimeExists(ctx, client, session.RuntimeName)
+			if pubErr != nil {
+				return nil, pubErr
+			}
+			if exists {
+				var proxyInfo *RuntimeProxyInfo
+				if rt.RuntimeProxyInfo != nil && strings.TrimSpace(rt.RuntimeProxyInfo.URL) != "" && strings.TrimSpace(rt.RuntimeProxyInfo.Token) != "" {
+					proxyInfo = rt.RuntimeProxyInfo
+				}
 				matched = &ListedAssignment{
 					Endpoint:         session.Endpoint,
 					RuntimeName:      rt.RuntimeName,
 					Variant:          rt.Variant,
 					Accelerator:      rt.Accelerator,
 					MachineShape:     rt.MachineShape,
-					RuntimeProxyInfo: rt.RuntimeProxyInfo,
+					RuntimeProxyInfo: proxyInfo,
 				}
 			}
 		}
@@ -1883,12 +1926,15 @@ func (p *ColabOneProvider) Allocate(ctx context.Context, gpu string, opts Alloca
 		expPtr = &exp
 	}
 	machineShape := "STANDARD"
-	if shape == "HIGH_RAM" {
+	if strings.TrimSpace(result.MachineShape) != "" {
+		machineShape = normalizedAssignmentShape(result.MachineShape)
+	} else if shape == "HIGH_RAM" {
 		machineShape = "HIGH_RAM"
 	}
 	session := &ColabOneSessionState{
 		Name:           "colabone",
 		Endpoint:       result.Endpoint,
+		RuntimeName:    strings.TrimSpace(result.RuntimeName),
 		Token:          info.Token,
 		URL:            info.URL,
 		TokenExpiresAt: expPtr,
@@ -2271,6 +2317,26 @@ func (p *ColabOneProvider) closeDetachedKernelSlots(slots []*kernelSlot) {
 		slot.evicted = true
 		slot.mu.Unlock()
 	}
+}
+
+// ResetAccountState invalidates per-account in-memory caches and closes any
+// active read-only external observer when the Google account switches or signs
+// out, preventing stale proxy tokens or location probes from leaking across accounts.
+func (p *ColabOneProvider) ResetAccountState() {
+	if p == nil {
+		return
+	}
+	p.accountGen.Add(1)
+
+	p.proxyMu.Lock()
+	clear(p.externalProxies)
+	p.proxyMu.Unlock()
+
+	p.stateMu.Lock()
+	clear(p.locProbed)
+	p.stateMu.Unlock()
+
+	p.CloseObserver("", true)
 }
 
 // Close releases all active kernel channels, closes the external read-only observer
@@ -4562,7 +4628,8 @@ func (p *ColabOneProvider) Release(ctx context.Context, endpoint string, onLog L
 		}
 	}
 	if !stillListed && session.RuntimeName != "" {
-		if _, exists := p.publicRuntimeExists(ctx, client, session.RuntimeName); exists {
+		_, exists, pubErr := p.publicRuntimeExists(ctx, client, session.RuntimeName)
+		if pubErr != nil || exists {
 			stillListed = true
 		}
 	}
@@ -4596,8 +4663,23 @@ func (p *ColabOneProvider) Release(ctx context.Context, endpoint string, onLog L
 				stopEP = strings.TrimSpace(matched.Endpoint)
 			}
 		}
-		if !stillPresent && session.RuntimeName != "" && !isCanonicalTunnelEndpoint(session.Endpoint) {
-			if _, exists := p.publicRuntimeExists(ctx, client, session.RuntimeName); exists {
+		if !stillPresent && session.RuntimeName != "" {
+			_, exists, pubErr := p.publicRuntimeExists(ctx, client, session.RuntimeName)
+			if pubErr != nil {
+				if isReleaseRetryableError(pubErr) && attempt < 14 {
+					if !unassignOK && (attempt == 2 || attempt == 6) {
+						if delErr := p.unassignOrDeleteRuntime(ctx, client, stopEP, session.RuntimeName, ""); delErr == nil {
+							unassignOK = true
+						}
+					}
+					if sleepErr := p.sleep(ctx, p.releasePollInterval); sleepErr != nil {
+						return nil, sleepErr
+					}
+					continue
+				}
+				return nil, pubErr
+			}
+			if exists {
 				stillPresent = true
 			}
 		}
@@ -4605,6 +4687,10 @@ func (p *ColabOneProvider) Release(ctx context.Context, endpoint string, onLog L
 			_ = p.Clear(session.Endpoint)
 			p.CloseKernelChannel(session.Endpoint, true)
 			p.CloseObserver(session.Endpoint, false)
+			p.evictExternalProxy(session.Endpoint)
+			if stopEP != "" && stopEP != session.Endpoint {
+				p.evictExternalProxy(stopEP)
+			}
 			emitLog(onLog, fmt.Sprintf("已确认实例停止并清理本机会话：%s", session.Endpoint), "GPU", "info")
 			return map[string]any{"ok": true}, nil
 		}
@@ -4643,7 +4729,7 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 	emitStage(notify, fmt.Sprintf("正在查询账号运行实例（待停止 %d 个）", len(targetSet)))
 
 	sessionsMap := p.SessionsMap()
-	resolvePresent := func(curList []ListedAssignment) (map[string]bool, map[string]string, int) {
+	resolvePresent := func(curList []ListedAssignment) (map[string]bool, map[string]string, int, error) {
 		listedSet := assignmentEndpointSet(curList)
 		present := make(map[string]bool, len(targetSet))
 		canonicalEP := make(map[string]string, len(targetSet))
@@ -4664,21 +4750,28 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 				continue
 			}
 			if strings.TrimSpace(sess.RuntimeName) != "" {
-				if _, exists := p.publicRuntimeExists(ctx, client, sess.RuntimeName); exists {
+				_, exists, pubErr := p.publicRuntimeExists(ctx, client, sess.RuntimeName)
+				if pubErr != nil {
+					return nil, nil, 0, pubErr
+				}
+				if exists {
 					present[ep] = true
 					canonicalEP[ep] = ep
 					extraPublicCount++
 				}
 			}
 		}
-		return present, canonicalEP, len(listedSet) + extraPublicCount
+		return present, canonicalEP, len(listedSet) + extraPublicCount, nil
 	}
 
 	listed, err := client.ListAssignments(ctx)
 	if err != nil {
 		return nil, err
 	}
-	presentNow, canonicalEPs, _ := resolvePresent(listed)
+	presentNow, canonicalEPs, _, err := resolvePresent(listed)
+	if err != nil {
+		return nil, err
+	}
 	toStop := sortedIntersection(targetSet, presentNow)
 	if len(toStop) == 0 {
 		emitStage(notify, "目标实例均已不在运行列表中")
@@ -4719,7 +4812,33 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 			}
 			return nil, err
 		}
-		presentNow, canonicalEPs, totalRemainingCount := resolvePresent(curList)
+		nextPresent, nextCanonicalEPs, totalRemainingCount, err := resolvePresent(curList)
+		if err != nil {
+			if isReleaseRetryableError(err) && attempt < 14 {
+				if len(unassignFailed) > 0 && (attempt == 2 || attempt == 6) {
+					for _, ep := range sortedIntersection(unassignFailed, remaining) {
+						rtName := ""
+						if sess, ok := sessionsMap[ep]; ok {
+							rtName = sess.RuntimeName
+						}
+						stopEP := ep
+						if mapped := canonicalEPs[ep]; mapped != "" {
+							stopEP = mapped
+						}
+						if delErr := p.unassignOrDeleteRuntime(ctx, client, stopEP, rtName, ""); delErr == nil {
+							delete(unassignFailed, ep)
+						}
+					}
+				}
+				if sleepErr := p.sleep(ctx, p.releasePollInterval); sleepErr != nil {
+					return nil, sleepErr
+				}
+				continue
+			}
+			return nil, err
+		}
+		presentNow = nextPresent
+		canonicalEPs = nextCanonicalEPs
 
 		newlyStopped := make([]string, 0)
 		for ep := range targetSet {
@@ -4731,6 +4850,10 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 		for _, ep := range newlyStopped {
 			confirmed[ep] = true
 			delete(unassignFailed, ep)
+			p.evictExternalProxy(ep)
+			if mapped := canonicalEPs[ep]; mapped != "" && mapped != ep {
+				p.evictExternalProxy(mapped)
+			}
 			emitStage(notify, "已确认停止实例："+ep)
 		}
 
@@ -4738,6 +4861,7 @@ func (p *ColabOneProvider) ReleaseAll(ctx context.Context, targets []string, not
 			if targetSet[owned] && !presentNow[owned] {
 				_ = p.Clear(owned)
 				p.CloseKernelChannel(owned, true)
+				p.evictExternalProxy(owned)
 			}
 		}
 

@@ -1367,26 +1367,7 @@ func (s *ColabOneCUUsageStore) SaveCUPlan(
 		}
 		// Drop unconfirmed plan-generated cycles; convert calibrated real topups to
 		// detected_topup so they stay editable/deletable without a stale plan: prefix.
-		kept := make([]ColabOneCUGrantLot, 0, len(acct.GrantLots))
-		for _, lot := range acct.GrantLots {
-			if strings.HasPrefix(lot.ID, "plan:") {
-				if lot.Calibrated && !lot.Dismissed {
-					cp := lot
-					grantTS := cp.GrantTS
-					if grantTS <= 0 {
-						grantTS = nowSec
-					}
-					cp.ID = fmt.Sprintf("topup:%d:%s", grantTS, randomColabOneCULotSuffix()[:6])
-					cp.Source = ColabOneCUGrantSourceDetectedTopup
-					cp.CycleDate = ""
-					cp.Calibrated = false
-					kept = append(kept, cp)
-				}
-				continue
-			}
-			kept = append(kept, lot)
-		}
-		acct.GrantLots = kept
+		acct.GrantLots = demoteOrDropPlanLots(acct.GrantLots, nowSec)
 	} else {
 		wasAutoRenew := acct.Plan != nil && acct.Plan.AutoRenew
 		planChanged := acct.Plan == nil ||
@@ -1398,28 +1379,7 @@ func (s *ColabOneCUUsageStore) SaveCUPlan(
 			// Reset configuredAt to nowSec when the user changes plan/start date so historical
 			// cycles <= today backfill cleanly, and purge stale uncalibrated plan cycles.
 			configuredAt = nowSec
-			kept := make([]ColabOneCUGrantLot, 0, len(acct.GrantLots))
-			for _, lot := range acct.GrantLots {
-				if strings.HasPrefix(lot.ID, "plan:") {
-					// Convert calibrated real topup lots to detected_topup so real observed
-					// grants are never lost and can be re-promoted if the new plan matches.
-					if lot.Calibrated && !lot.Dismissed {
-						cp := lot
-						grantTS := cp.GrantTS
-						if grantTS <= 0 {
-							grantTS = nowSec
-						}
-						cp.ID = fmt.Sprintf("topup:%d:%s", grantTS, randomColabOneCULotSuffix()[:6])
-						cp.Source = ColabOneCUGrantSourceDetectedTopup
-						cp.CycleDate = ""
-						cp.Calibrated = false
-						kept = append(kept, cp)
-					}
-					continue
-				}
-				kept = append(kept, lot)
-			}
-			acct.GrantLots = kept
+			acct.GrantLots = demoteOrDropPlanLots(acct.GrantLots, nowSec)
 		} else if wasAutoRenew != autoRenew {
 			if !autoRenew {
 				// User turned off auto-renew (e.g. canceled subscription): preserve all
@@ -1489,14 +1449,7 @@ func (s *ColabOneCUUsageStore) ClearCUPlan(
 			acct.GrantLots = nil
 			acct.ExpiryNotified = nil
 		} else {
-			kept := make([]ColabOneCUGrantLot, 0, len(acct.GrantLots))
-			for _, lot := range acct.GrantLots {
-				if strings.HasPrefix(lot.ID, "plan:") {
-					continue
-				}
-				kept = append(kept, lot)
-			}
-			acct.GrantLots = kept
+			acct.GrantLots = demoteOrDropPlanLots(acct.GrantLots, nowSec)
 		}
 		s.dirty = true
 	}
@@ -1507,6 +1460,32 @@ func (s *ColabOneCUUsageStore) ClearCUPlan(
 		return summary, err
 	}
 	return summary, nil
+}
+
+// demoteOrDropPlanLots drops uncalibrated or dismissed plan-generated lots while
+// demoting calibrated real topup lots back into detected_topup so observed CU grants
+// are never silently lost when clearing or changing a recurring plan.
+func demoteOrDropPlanLots(lots []ColabOneCUGrantLot, nowSec int64) []ColabOneCUGrantLot {
+	kept := make([]ColabOneCUGrantLot, 0, len(lots))
+	for _, lot := range lots {
+		if strings.HasPrefix(lot.ID, "plan:") {
+			if lot.Calibrated && !lot.Dismissed {
+				cp := lot
+				grantTS := cp.GrantTS
+				if grantTS <= 0 {
+					grantTS = nowSec
+				}
+				cp.ID = fmt.Sprintf("topup:%d:%s", grantTS, randomColabOneCULotSuffix()[:6])
+				cp.Source = ColabOneCUGrantSourceDetectedTopup
+				cp.CycleDate = ""
+				cp.Calibrated = false
+				kept = append(kept, cp)
+			}
+			continue
+		}
+		kept = append(kept, lot)
+	}
+	return kept
 }
 
 // AddManualGrantLot records one manual CU top-up / Pay-As-You-Go batch.

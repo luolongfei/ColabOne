@@ -23,8 +23,9 @@ from typing import Any
 
 
 def emit_progress(pct: float, msg: str) -> None:
-    clamped = max(0.0, min(100.0, float(pct)))
-    print(f"COLABONE_PROGRESS {clamped:.1f} {msg}", flush=True)
+    clamped = round(max(0.0, min(100.0, float(pct))), 1)
+    payload = json.dumps({"progress": clamped, "message": str(msg or "")}, ensure_ascii=False)
+    print(f"COLABONE_PROGRESS:{payload}", flush=True)
 
 
 def release_cuda() -> None:

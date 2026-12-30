@@ -357,6 +357,7 @@ type preparedMigrationCredentials struct {
 
 type preparedMigrationLibraryWorkflows struct {
 	defaultCommonVersion   int
+	libraryCorrupt         bool
 	commonIDs              map[string]bool
 	customModels           map[string]map[string]any
 	apiIDOverrides         map[string]string
@@ -684,6 +685,7 @@ func (c *ColabOneController) ApplyMigrationPayload(
 		if wroteLibrary && prevLib != nil {
 			c.mu.Lock()
 			c.defaultCommonVersion = prevLib.defaultCommonVersion
+			c.libraryCorrupt = prevLib.libraryCorrupt
 			c.commonIDs = prevLib.commonIDs
 			c.customModels = prevLib.customModels
 			c.apiIDOverrides = prevLib.apiIDOverrides
@@ -771,7 +773,13 @@ func (c *ColabOneController) ApplyMigrationPayload(
 		libPayload := c.buildLibraryPayloadLocked()
 		c.mu.Unlock()
 
-		if err := AtomicJSON(filepath.Join(c.directory, "library.json"), libPayload); err != nil {
+		libPath := filepath.Join(c.directory, "library.json")
+		if prevLib != nil && prevLib.libraryCorrupt {
+			if curRaw, curExisted, _ := readRegularFileBounded(libPath, colabOneMaxLocalConfigJSONBytes); curExisted {
+				backupCorruptLocalFile(libPath, curRaw)
+			}
+		}
+		if err := AtomicJSON(libPath, libPayload); err != nil {
 			c.mu.Lock()
 			c.restoreLibraryWorkflowsLocked(prevLib)
 			c.mu.Unlock()
@@ -780,6 +788,9 @@ func (c *ColabOneController) ApplyMigrationPayload(
 			rollbackVault()
 			return nil, fmt.Errorf("写入模型库配置失败：%w", err)
 		}
+		c.mu.Lock()
+		c.libraryCorrupt = false
+		c.mu.Unlock()
 		wroteLibrary = true
 
 		c.mu.Lock()
@@ -1024,6 +1035,7 @@ func (c *ColabOneController) snapshotLibraryWorkflowsLocked() *preparedMigration
 	}
 	return &preparedMigrationLibraryWorkflows{
 		defaultCommonVersion:   c.defaultCommonVersion,
+		libraryCorrupt:         c.libraryCorrupt,
 		commonIDs:              commonIDs,
 		customModels:           customModels,
 		apiIDOverrides:         overrides,
@@ -1041,6 +1053,7 @@ func (c *ColabOneController) restoreLibraryWorkflowsLocked(snap *preparedMigrati
 		return
 	}
 	c.defaultCommonVersion = snap.defaultCommonVersion
+	c.libraryCorrupt = snap.libraryCorrupt
 	c.commonIDs = snap.commonIDs
 	c.customModels = snap.customModels
 	c.apiIDOverrides = snap.apiIDOverrides
@@ -1429,6 +1442,7 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 		"release_cu_limit":                   COLABONE_DEFAULT_RELEASE_CU_LIMIT,
 		"auto_drive":                         true,
 		"auto_start_public_api":              true,
+		"allow_share_host_ai_keys":           false,
 		"comfy_show_studio_tab":              true,
 		"comfy_show_live_tab":                false,
 		"comfy_show_builtin_workflows":       false,
@@ -1462,7 +1476,12 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 		if v, ok := asInt(raw["idle_minutes"]); ok && v >= 1 && v <= 240 {
 			next["idle_minutes"] = v
 		}
-		if v, ok := asInt(raw["idle_countdown_seconds"]); ok && v >= 0 && v <= 600 {
+		if v, ok := asInt(raw["idle_countdown_seconds"]); ok {
+			if v < 10 {
+				v = 10
+			} else if v > 300 {
+				v = 300
+			}
 			next["idle_countdown_seconds"] = v
 		}
 		if v, ok := raw["release_mode"].(string); ok && validColabOneReleaseModes[strings.TrimSpace(v)] {
@@ -1476,6 +1495,9 @@ func (c *ColabOneController) validateMigrationSettings(src *migration.ColabOneMi
 		}
 		if v, ok := isStrictBool(raw["auto_start_public_api"]); ok {
 			next["auto_start_public_api"] = v
+		}
+		if v, ok := isStrictBool(raw["allow_share_host_ai_keys"]); ok {
+			next["allow_share_host_ai_keys"] = v
 		}
 		if v, ok := isStrictBool(raw["comfy_show_studio_tab"]); ok {
 			next["comfy_show_studio_tab"] = v

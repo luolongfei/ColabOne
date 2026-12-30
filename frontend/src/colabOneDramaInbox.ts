@@ -10,9 +10,27 @@ import {
 } from "./colabOneDramaFile";
 import { colabOneKeepDramaCast } from "./colabOneDramaLibrary";
 import type { ColabOneDramaStorage } from "./colabOneDramaStorage";
+import {
+  colabOneDramaFontDataValid,
+  colabOneIsValidFontHeader,
+} from "./colabOneDramaSubtitles";
 import type { ColabOneDramaDesk } from "./colabOneShortDrama";
 
 type Progress = (text: string) => void;
+
+function decodeBase64FontData(url: string): Uint8Array {
+  const comma = url.indexOf(",");
+  if (comma < 0) throw new Error("工程中的字体文件已损坏。");
+  let binary = "";
+  try {
+    binary = atob(url.slice(comma + 1));
+  } catch {
+    throw new Error("工程中的字体文件已损坏。");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
 
 export async function colabOneCheckDramaPhotos(
   photos: Record<string, string>,
@@ -26,6 +44,17 @@ export async function colabOneCheckDramaPhotos(
       progress?.("正在检查白模视频 · " + (i + 1) + "/" + urls.length);
       const clip = await colabOneDramaOpenMotion(url);
       colabOneDramaCloseMotion(clip);
+      continue;
+    }
+    if (colabOneDramaFontDataValid(url)) {
+      progress?.("正在检查工程字体 · " + (i + 1) + "/" + urls.length);
+      const bytes = decodeBase64FontData(url);
+      if (
+        !colabOneIsValidFontHeader(bytes, "ttf") &&
+        !colabOneIsValidFontHeader(bytes, "otf")
+      ) {
+        throw new Error("工程中的字体文件已损坏。");
+      }
       continue;
     }
     progress?.("正在检查工程图片 · " + (i + 1) + "/" + urls.length);

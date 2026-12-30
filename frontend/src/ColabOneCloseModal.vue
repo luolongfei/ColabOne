@@ -194,6 +194,7 @@ watch(
       cancelScheduledFocus();
     }
   },
+  { immediate: true },
 );
 
 watch(
@@ -203,6 +204,18 @@ watch(
       selectedAction.value = props.runningGpuActive
         ? "release_and_quit"
         : "quit";
+    }
+  },
+);
+
+watch(
+  () => props.runningGpuActive,
+  (active) => {
+    if (!active && selectedAction.value === "release_and_quit") {
+      selectedAction.value =
+        props.defaultChoice === "background" && props.canBackground
+          ? "background"
+          : "quit";
     }
   },
 );

@@ -470,6 +470,8 @@ class ColabOneTunnel:
                     was_ready = True
                 elif was_ready:
                     with g.lock:
+                        if self.cancel.is_set() or not g.enabled:
+                            break
                         if g.phase != "reconnecting":
                             g.note("公网连接暂时不可用，正在重新检查")
                         g.phase = "reconnecting"

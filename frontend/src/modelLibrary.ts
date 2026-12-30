@@ -1,5 +1,5 @@
 import { t, tb } from "./i18n";
-import type { ModelSpec, RuntimeStatus } from "./types";
+import type { ModelSpec, RuntimeStatus, TaskStatus } from "./types";
 
 export type ModelLibraryTab = "common" | "hub";
 
@@ -39,13 +39,22 @@ function modelRepo(model: ModelSpec): string {
   return model.repo || model.files?.[0]?.repo || "";
 }
 
-function isModelTaskActive(model: ModelSpec, runtime: RuntimeStatus): boolean {
-  return !!runtime.tasks?.some(
+export function findColabOneModelLifecycleTask(
+  tasks: readonly TaskStatus[] | undefined | null,
+  modelId: string,
+): TaskStatus | undefined {
+  if (!modelId || !tasks?.length) return undefined;
+  return tasks.find(
     (t) =>
       t.state === "running" &&
-      t.model_id === model.id &&
+      t.model_id === modelId &&
       (t.kind === "download" || t.kind === "load"),
   );
+}
+
+function isModelTaskActive(model: ModelSpec, runtime: RuntimeStatus): boolean {
+  if (runtime.state === "stopped") return false;
+  return !!findColabOneModelLifecycleTask(runtime.tasks, model.id);
 }
 
 function matchesModelQuery(model: ModelSpec, normalizedQuery: string): boolean {
@@ -117,12 +126,10 @@ export function describeModelRemoteStatus(
   model: ModelSpec,
   runtime: RuntimeStatus,
 ): ModelRemoteBadge {
-  const running = runtime.tasks?.find(
-    (t) =>
-      t.state === "running" &&
-      t.model_id === model.id &&
-      (t.kind === "load" || t.kind === "download"),
-  );
+  const running =
+    runtime.state === "stopped"
+      ? undefined
+      : findColabOneModelLifecycleTask(runtime.tasks, model.id);
   if (isModelActiveInVram(model, runtime)) {
     return {
       state: "loaded",

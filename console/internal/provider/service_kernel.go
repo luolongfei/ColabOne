@@ -148,19 +148,12 @@ func (p *ColabOneProvider) ensureColabOneServiceKernelOnce(ctx context.Context, 
 	if session.ServiceKernelID != "" && session.ServiceKernelID == session.KernelID {
 		return errors.New("service kernel conflicts with control kernel")
 	}
-	connectTimeout := 15 * time.Second
-	if session.ServiceKernelID == "" {
-		// Creating a kernel can take longer than reconnecting an existing one.
-		connectTimeout = 60 * time.Second
-	}
-	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
-	defer cancel()
-	stop := context.AfterFunc(slot.ctx, cancel)
-	defer stop()
 	state := "idle"
 	if session.ServiceKernelID != "" {
-		probeCtx, probeCancel := context.WithTimeout(connectCtx, 3*time.Second)
+		probeCtx, probeCancel := context.WithTimeout(ctx, 3*time.Second)
+		stopProbe := context.AfterFunc(slot.ctx, probeCancel)
 		state, err = p.colabOneServiceKernelState(probeCtx, session)
+		stopProbe()
 		probeCancel()
 		if err != nil {
 			return err
@@ -175,6 +168,16 @@ func (p *ColabOneProvider) ensureColabOneServiceKernelOnce(ctx context.Context, 
 			state = "idle"
 		}
 	}
+	connectTimeout := 15 * time.Second
+	if session.ServiceKernelID == "" {
+		// Creating a kernel (initial or replacement after confirmed missing/dead)
+		// can take longer than reconnecting an existing one.
+		connectTimeout = 60 * time.Second
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	stop := context.AfterFunc(slot.ctx, cancel)
+	defer stop()
 	rt := slot.getRuntime()
 	if rt != nil {
 		connected := true
@@ -259,13 +262,23 @@ func (p *ColabOneProvider) ensureColabOneServiceKernelOnce(ctx context.Context, 
 			select {
 			case <-run.done:
 			case <-connectCtx.Done():
+				rt.Abort()
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = rt.Stop(stopCtx, true)
+				stopCancel()
+				slot.setRuntime(nil)
+				slot.key = kernelKey{}
+				slot.execution = nil
 				return connectCtx.Err()
 			}
 			if err := p.saveColabOneServiceIdentity(endpoint, slot, signal.KernelID, signal.SessionID); err != nil {
 				return err
 			}
-			_ = rt.Stop(connectCtx, true) // Only our completed duplicate supervisor kernel.
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = rt.Stop(stopCtx, true) // Only our completed duplicate supervisor kernel.
+			stopCancel()
 			slot.setRuntime(nil)
+			slot.key = kernelKey{}
 			slot.execution = nil
 			p.logColabOneServiceEvent(endpoint, "owner_recovered", true)
 			return nil
@@ -311,15 +324,11 @@ func colabOneKernelIdentityValid(id string) bool {
 func (p *ColabOneProvider) runColabOneServiceSupervisor(ctx context.Context, endpoint string, rt KernelClient, code string, run *colabOneServiceExecution) {
 	defer close(run.done)
 	buf := ""
-	_, err := rt.ExecuteCode(ctx, code, ExecuteOptions{Timeout: 0, OutputHook: func(out KernelOutput) {
+	_, err := rt.ExecuteCode(ctx, code, ExecuteOptions{Timeout: 0, DiscardOutputs: true, OutputHook: func(out KernelOutput) {
 		if out.Name == "stderr" || out.OutputType != "stream" {
 			return
 		}
 		buf += out.Text
-		if len(buf) > 8192 {
-			buf = ""
-			return
-		}
 		for {
 			i := strings.IndexByte(buf, '\n')
 			if i < 0 {
@@ -345,6 +354,9 @@ func (p *ColabOneProvider) runColabOneServiceSupervisor(ctx context.Context, end
 				continue
 			}
 			p.logColabOneServiceEvent(endpoint, signal.Event, signal.Event == "ready" || signal.Event == "recovered" || signal.Event == "stopped" || signal.Event == "owner")
+		}
+		if len(buf) > 8192 {
+			buf = ""
 		}
 	}})
 	event := "execution_finished"

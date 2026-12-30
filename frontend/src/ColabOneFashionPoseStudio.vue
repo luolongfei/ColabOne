@@ -10,6 +10,7 @@ import {
   watch,
 } from "vue";
 import {
+  Popconfirm as APopconfirm,
   Select as ASelect,
   SelectOption as ASelectOption,
   Switch as ASwitch,
@@ -17,6 +18,8 @@ import {
 } from "ant-design-vue";
 import {
   PhArrowsClockwise,
+  PhCaretLeft,
+  PhCaretRight,
   PhCube,
   PhImage,
   PhMagnifyingGlassPlus,
@@ -1205,6 +1208,10 @@ function applyPack(packId: ColabOneFashionPosePackId) {
   });
 }
 
+const hasCustomPoseShots = computed(() =>
+  props.shots.some((shot) => shot.kind !== "preset"),
+);
+
 function clearAllShots() {
   if (props.disabled) return;
   exitEditMode();
@@ -1252,6 +1259,20 @@ function promoteShot(idx: number) {
     editingShotIndex.value = 0;
   } else if (editingShotIndex.value !== null && editingShotIndex.value < idx) {
     editingShotIndex.value += 1;
+  }
+  emitShots(next);
+}
+
+function moveShot(idx: number, delta: -1 | 1) {
+  const target = idx + delta;
+  if (props.disabled || idx < 0 || target < 0 || target >= props.shots.length) return;
+  const next = [...props.shots];
+  const [moved] = next.splice(idx, 1);
+  next.splice(target, 0, moved);
+  if (editingShotIndex.value === idx) {
+    editingShotIndex.value = target;
+  } else if (editingShotIndex.value === target) {
+    editingShotIndex.value = idx;
   }
   emitShots(next);
 }
@@ -1685,6 +1706,14 @@ function closeRefPreview() {
   previewRefKey.value = null;
 }
 
+function onTextPoseKeydown(ev: KeyboardEvent) {
+  if (ev.isComposing || ev.keyCode === 229) return;
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+    ev.preventDefault();
+    submitTextPose();
+  }
+}
+
 function submitTextPose() {
   if (props.disabled) return;
   const raw = textDraft.value.trim();
@@ -1789,8 +1818,26 @@ function applyTextChip(chip: string) {
         >
           {{ t(pack.labelKey) }}
         </button>
+        <APopconfirm
+          v-if="shots.length > 0 && hasCustomPoseShots"
+          :title="`${t('comfy.fashionPoseClearBtn')} (${shots.length})?`"
+          :ok-text="t('common.confirm')"
+          :cancel-text="t('common.cancel')"
+          ok-type="danger"
+          :disabled="disabled"
+          @confirm="clearAllShots"
+        >
+          <button
+            type="button"
+            class="co-pose-clear-btn"
+            :disabled="disabled"
+            data-testid="comfy-fashion-pose-clear"
+          >
+            {{ t("comfy.fashionPoseClearBtn") }}
+          </button>
+        </APopconfirm>
         <button
-          v-if="shots.length > 0"
+          v-else-if="shots.length > 0"
           type="button"
           class="co-pose-clear-btn"
           :disabled="disabled"
@@ -1876,6 +1923,28 @@ function applyTextChip(chip: string) {
                   </span>
                 </div>
                 <div class="co-pose-shot-actions">
+                  <button
+                    v-if="idx > 0"
+                    type="button"
+                    class="co-pose-mini-btn co-pose-reorder-btn"
+                    :disabled="disabled"
+                    :aria-label="`Move #${idx + 1} left`"
+                    :data-testid="`comfy-fashion-shot-move-left-${idx}`"
+                    @click.stop="moveShot(idx, -1)"
+                  >
+                    <PhCaretLeft :size="11" weight="bold" aria-hidden="true" />
+                  </button>
+                  <button
+                    v-if="idx < shots.length - 1"
+                    type="button"
+                    class="co-pose-mini-btn co-pose-reorder-btn"
+                    :disabled="disabled"
+                    :aria-label="`Move #${idx + 1} right`"
+                    :data-testid="`comfy-fashion-shot-move-right-${idx}`"
+                    @click.stop="moveShot(idx, 1)"
+                  >
+                    <PhCaretRight :size="11" weight="bold" aria-hidden="true" />
+                  </button>
                   <button
                     v-if="idx > 0"
                     type="button"
@@ -2003,9 +2072,15 @@ function applyTextChip(chip: string) {
       </div>
 
       <!-- Mode Indicator Banner -->
-      <div class="co-pose-mode-banner" :class="{ 'is-editing': editingShot !== null }">
+      <div
+        class="co-pose-mode-banner"
+        :class="{ 'is-editing': editingShot !== null }"
+        :role="editingShot !== null ? 'status' : undefined"
+        data-testid="comfy-fashion-pose-mode-banner"
+      >
         <span class="co-pose-mode-text">
           <template v-if="editingShot !== null && editingShotIndex !== null">
+            <PhPencilSimple :size="13" weight="bold" class="co-pose-mode-edit-icon" aria-hidden="true" />
             {{
               t("comfy.fashionPoseEditingBanner", {
                 index: String(editingShotIndex + 1).padStart(2, "0"),
@@ -2021,6 +2096,7 @@ function applyTextChip(chip: string) {
           v-if="editingShot !== null"
           type="button"
           class="co-pose-exit-edit-btn"
+          data-testid="comfy-fashion-pose-exit-edit"
           @click="exitEditMode"
         >
           {{ t("comfy.fashionPoseExitEditBtn") }}
@@ -2720,8 +2796,7 @@ function applyTextChip(chip: string) {
           :disabled="disabled"
           :placeholder="t('comfy.fashionPoseTextPlaceholder')"
           data-testid="comfy-fashion-pose-textarea"
-          @keydown.ctrl.enter.prevent="submitTextPose"
-          @keydown.meta.enter.prevent="submitTextPose"
+          @keydown="onTextPoseKeydown"
         />
         <div class="co-pose-text-side">
           <ASelect
@@ -3285,6 +3360,15 @@ function applyTextChip(chip: string) {
   color: var(--co-danger, #dc2626);
 }
 
+.co-pose-reorder-btn {
+  padding: 2px;
+}
+
+.co-pose-mode-edit-icon {
+  vertical-align: -2px;
+  margin-right: 4px;
+}
+
 .co-pose-shot-body {
   display: flex;
   align-items: center;
@@ -3783,8 +3867,15 @@ function applyTextChip(chip: string) {
   transition: opacity 140ms ease;
 }
 
-.co-pose-ref-thumb-btn:hover .co-pose-ref-zoom {
+.co-pose-ref-thumb-btn:hover .co-pose-ref-zoom,
+.co-pose-ref-thumb-btn:focus-visible .co-pose-ref-zoom {
   opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .co-pose-ref-zoom {
+    opacity: 0.85;
+  }
 }
 
 .co-pose-ref-fields {

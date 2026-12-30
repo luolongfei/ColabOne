@@ -435,3 +435,132 @@ func TestColabOneStartServiceSupervisionAndCancelHandshake(t *testing.T) {
 		})
 	}
 }
+
+func TestColabOneServiceSupervisorDiscardOutputsAndLongChunkBeforeMarker(t *testing.T) {
+	vault := newMemoryVault()
+	var sawDiscard atomic.Bool
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:    vault,
+		Contents: &fakeContents{},
+		KernelFactory: func(opts KernelOptions) KernelClient {
+			k := &colabOneTestServiceKernel{fakeKernel: newFakeKernel(opts)}
+			k.kernelID, k.sessionID = "svc-kid-long", "svc-sid-long"
+			k.executeFn = func(ctx context.Context, code string, eo ExecuteOptions) ([]KernelOutput, error) {
+				sawDiscard.Store(eo.DiscardOutputs)
+				if eo.OutputHook != nil {
+					// Send >8 KiB of noise plus the ready marker in a SINGLE chunk.
+					chunk := strings.Repeat("x", 12000) + "\nCOLABONE_SERVICE={\"event\":\"ready\",\"pid\":42,\"port\":7860}\n"
+					eo.OutputHook(KernelOutput{OutputType: "stream", Name: "stdout", Text: chunk})
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return k
+		},
+	})
+	defer p.Close()
+	_ = p.SaveSession(&ColabOneSessionState{Endpoint: "ep-long", URL: "http://local.invalid", ServiceSupervision: true}, true)
+
+	if err := p.ensureColabOneServiceKernel(context.Background(), "ep-long"); err != nil {
+		t.Fatalf("ensureColabOneServiceKernel failed on >8KiB chunk with ready marker: %v", err)
+	}
+	if !sawDiscard.Load() {
+		t.Fatal("expected runColabOneServiceSupervisor to set DiscardOutputs=true")
+	}
+}
+
+func TestColabOneServiceKernelReplacementAfter404GetsFullCreateTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	var observedTTL time.Duration
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:      newMemoryVault(),
+		HTTPClient: srv.Client(),
+		KernelFactory: func(opts KernelOptions) KernelClient {
+			k := newFakeKernel(opts)
+			k.startFn = func(ctx context.Context) error {
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					t.Error("expected connect deadline on replacement service kernel Start")
+					return errors.New("missing deadline")
+				}
+				observedTTL = time.Until(deadline)
+				return errors.New("simulated replacement start error")
+			}
+			return k
+		},
+	})
+	defer p.Close()
+	_ = p.SaveSession(&ColabOneSessionState{
+		Endpoint:           "ep-404",
+		URL:                srv.URL,
+		ServiceKernelID:    "gone-kid",
+		ServiceSessionID:   "gone-sid",
+		ServiceSupervision: true,
+	}, true)
+
+	if err := p.ensureColabOneServiceKernel(context.Background(), "ep-404"); err == nil {
+		t.Fatal("expected simulated start error")
+	}
+	if observedTTL < 50*time.Second || observedTTL > 61*time.Second {
+		t.Fatalf("expected full ~60s connect timeout after 404 eviction, got %v", observedTTL)
+	}
+}
+
+func TestColabOneServiceKernelOwnerTimeoutAbortsAndStopsDuplicate(t *testing.T) {
+	var dupKernel *colabOneTestServiceKernel
+	var stopTrueCalled atomic.Bool
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:    newMemoryVault(),
+		Contents: &fakeContents{},
+		KernelFactory: func(opts KernelOptions) KernelClient {
+			k := &colabOneTestServiceKernel{fakeKernel: newFakeKernel(opts)}
+			k.kernelID, k.sessionID = "dup-kid", "dup-sid"
+			k.executeFn = func(ctx context.Context, code string, eo ExecuteOptions) ([]KernelOutput, error) {
+				if eo.OutputHook != nil {
+					eo.OutputHook(KernelOutput{
+						OutputType: "stream",
+						Name:       "stdout",
+						Text:       "COLABONE_SERVICE={\"event\":\"owner\",\"kernel_id\":\"existing-owner-kid\",\"session_id\":\"existing-owner-sid\",\"pid\":99}\n",
+					})
+				}
+				// Hang until aborted so wait on <-run.done hits connectCtx deadline.
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			k.stopFn = func(shutdown bool) {
+				if shutdown {
+					stopTrueCalled.Store(true)
+				}
+			}
+			dupKernel = k
+			return k
+		},
+	})
+	defer p.Close()
+	_ = p.SaveSession(&ColabOneSessionState{Endpoint: "ep-owner-to", URL: "http://local.invalid", ServiceSupervision: true}, true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	err := p.ensureColabOneServiceKernel(ctx, "ep-owner-to")
+	if err == nil {
+		t.Fatal("expected timeout error while waiting for duplicate owner kernel exit")
+	}
+	if dupKernel == nil || !dupKernel.aborted.Load() {
+		t.Fatal("expected duplicate kernel Abort() to be called on owner wait timeout")
+	}
+	if !stopTrueCalled.Load() {
+		t.Fatal("expected duplicate kernel Stop(..., true) to be called on owner wait timeout")
+	}
+	slot, _ := p.serviceKernelSlot("ep-owner-to")
+	slot.mu.Lock()
+	clearedKey := slot.key == (kernelKey{})
+	clearedRT := slot.getRuntime() == nil
+	slot.mu.Unlock()
+	if !clearedKey || !clearedRT {
+		t.Fatalf("expected slot.key and runtime cleared after owner wait timeout, clearedKey=%v clearedRT=%v", clearedKey, clearedRT)
+	}
+}

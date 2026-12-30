@@ -7,6 +7,7 @@ import {
   cloneColabOnePose3DState,
   describeColabOnePose3DState,
   inferColabOnePose3DView,
+  normalizeColabOnePose3DExportCamera,
   roundRad,
   unwrapAndClampColabOneJointRotation,
   type ColabOnePose3DCameraState,
@@ -306,6 +307,7 @@ export class ColabOnePose3DEngine {
       this.animate();
     } catch (err) {
       this.webglReady = false;
+      this.cleanupWebGLBindings();
       this.callbacks.onWebGLFallback?.(err instanceof Error ? err.message : String(err));
     }
   }
@@ -358,6 +360,10 @@ export class ColabOnePose3DEngine {
   private handleContextLost = (ev: Event): void => {
     ev.preventDefault();
     this.webglReady = false;
+    if (this.rafId) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
     this.callbacks.onWebGLFallback?.("WebGL context lost");
   };
 
@@ -366,6 +372,9 @@ export class ColabOnePose3DEngine {
     this.webglReady = true;
     this.callbacks.onWebGLFallback?.("");
     this.resize();
+    if (!this.rafId) {
+      this.animate();
+    }
   };
 
   private buildIKHandles(): void {
@@ -647,8 +656,10 @@ export class ColabOnePose3DEngine {
   /**
    * Synchronously finish any active IK/FK drag and flush in-flight camera animation so the caller
    * can read an atomic snapshot state matching the exact pixels captured by captureSnapshotBlob().
+   * When export dimensions are provided, normalizes `camera` for narrow-viewport crops so saved
+   * `poseData.camera`, `poseSummary`, and offscreen re-renders stay viewport-independent.
    */
-  prepareForSnapshot(): ColabOnePose3DState {
+  prepareForSnapshot(exportWidth?: number, exportHeight?: number): ColabOnePose3DState {
     this.cancelIKDrag(true);
     this.cancelTransformDrag(true);
     if (this.cameraAnim) {
@@ -658,7 +669,27 @@ export class ColabOnePose3DEngine {
       this.state.camera = { ...dest, target: [...dest.target] };
     }
     const snap = cloneColabOnePose3DState(this.state);
-    snap.camera = this.getCurrentCameraState();
+    const liveCam = this.getCurrentCameraState();
+    if (
+      typeof exportWidth === "number" &&
+      typeof exportHeight === "number" &&
+      exportWidth > 0 &&
+      exportHeight > 0
+    ) {
+      const liveW = Math.max(this.container.clientWidth || 320, 120);
+      const liveH = Math.max(this.container.clientHeight || 240, 120);
+      const viewAspect =
+        this.webglReady && Number.isFinite(this.camera.aspect) && this.camera.aspect > 0
+          ? this.camera.aspect
+          : liveW / liveH;
+      snap.camera = normalizeColabOnePose3DExportCamera(
+        liveCam,
+        viewAspect,
+        exportWidth / exportHeight,
+      );
+    } else {
+      snap.camera = liveCam;
+    }
     return snap;
   }
 
@@ -1045,7 +1076,9 @@ export class ColabOnePose3DEngine {
     const height = Math.max(this.container.clientHeight || 240, 120);
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height, false);
+    this.transform?.setSize(width < 640 ? 1.15 : 0.85);
   }
 
   private animate = (): void => {
@@ -1288,9 +1321,7 @@ export class ColabOnePose3DEngine {
     });
   }
 
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+  private cleanupWebGLBindings(): void {
     if (this.rafId) {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = 0;
@@ -1315,17 +1346,16 @@ export class ColabOnePose3DEngine {
       this.orbit.dispose();
       this.orbit = null;
     }
+    if (this.transformHelper) {
+      this.scene.remove(this.transformHelper);
+      this.transformHelper = null;
+    }
     if (this.transform) {
       this.transform.enabled = false;
       this.transform.detach();
       this.transform.dispose();
       this.transform = null;
     }
-    this.keyLight.dispose();
-    this.rig.dispose();
-    for (const g of this.helperGeoms) g.dispose();
-    for (const m of this.helperMats) m.dispose();
-    this.disposeGrid(this.studioGrid);
     if (this.renderer) {
       this.renderer.dispose();
       try {
@@ -1336,6 +1366,17 @@ export class ColabOnePose3DEngine {
       this.renderer.domElement.remove();
       this.renderer = null;
     }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.cleanupWebGLBindings();
+    this.keyLight.dispose();
+    this.rig.dispose();
+    for (const g of this.helperGeoms) g.dispose();
+    for (const m of this.helperMats) m.dispose();
+    this.disposeGrid(this.studioGrid);
   }
 }
 
@@ -1400,7 +1441,7 @@ export async function renderColabOnePose3DBatchSnapshots(
           clearPoles: true,
         });
       }
-      const snapState = engine.prepareForSnapshot();
+      const snapState = engine.prepareForSnapshot(w, h);
       const blob = await engine.captureSnapshotBlob(w, h);
       results.push({
         id: item.id,

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -47,15 +48,17 @@ def _run_cancellable_subprocess(
     env: Mapping[str, str] | None = None,
 ) -> tuple[int, str]:
     """Run a subprocess with live task cancellation support and bounded wait."""
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        text=True,
-        errors="replace",
-        env=dict(env) if env is not None else None,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "stdin": subprocess.DEVNULL,
+        "text": True,
+        "errors": "replace",
+        "env": dict(env) if env is not None else None,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     chunks: list[str] = []
 
     def _drain() -> None:
@@ -74,12 +77,45 @@ def _run_cancellable_subprocess(
     reader = threading.Thread(target=_drain, daemon=True)
     reader.start()
 
-    def _terminate_proc() -> None:
-        if proc.poll() is None:
+    def _signal_proc_group(force: bool = False) -> None:
+        pid = getattr(proc, "pid", None)
+        own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+        can_killpg = (
+            os.name == "posix"
+            and isinstance(pid, int)
+            and not isinstance(pid, bool)
+            and pid > 0
+            and hasattr(os, "killpg")
+            and pid != own_pgrp
+        )
+        leader_alive = proc.poll() is None
+        skip_pg = False
+        if not leader_alive and can_killpg:
             try:
-                proc.terminate()
+                os.kill(pid, 0)
+                skip_pg = True
+            except ProcessLookupError:
+                skip_pg = False
+            except OSError:
+                skip_pg = True
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        if can_killpg and not skip_pg:
+            try:
+                os.killpg(pid, sig)
+                return
             except OSError:
                 pass
+        if leader_alive:
+            try:
+                if force:
+                    proc.kill()
+                else:
+                    proc.terminate()
+            except OSError:
+                pass
+
+    def _terminate_proc() -> None:
+        _signal_proc_group(force=False)
 
     task_lock = getattr(task, "lock", None)
     if task_lock is not None:
@@ -95,30 +131,35 @@ def _run_cancellable_subprocess(
         while proc.poll() is None:
             task.check()
             if time.monotonic() >= deadline:
-                _terminate_proc()
+                _signal_proc_group(force=False)
                 try:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                    _signal_proc_group(force=True)
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                 raise RuntimeError(timeout_error)
             if task.cancel.wait(0.25):
-                _terminate_proc()
+                _signal_proc_group(force=False)
                 task.check()
         rc = proc.wait()
         reader.join(timeout=5)
         return rc, "".join(chunks)
     finally:
         if proc.poll() is None:
-            _terminate_proc()
+            _signal_proc_group(force=False)
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
+                _signal_proc_group(force=True)
                 try:
-                    proc.kill()
                     proc.wait(timeout=5)
                 except Exception:
                     pass
+        else:
+            _signal_proc_group(force=True)
         if task_lock is not None:
             with task_lock:
                 if getattr(task, "cancel_hook", None) is _terminate_proc:
@@ -1901,6 +1942,7 @@ class ColabOneSGLangAdapter:
         task.update(message=f"安装远端 SGLang {tag} 推理环境")
         env_dir.mkdir(parents=True, exist_ok=True)
 
+        clean_env = colabone_sanitized_subprocess_env(strip_prefixes=("PIP_",))
         # Build isolated venv reusing system PyTorch/CUDA without polluting the control service.
         if not py_bin.is_file():
             subprocess.run(
@@ -1909,6 +1951,7 @@ class ColabOneSGLangAdapter:
                 capture_output=True,
                 text=True,
                 timeout=120,
+                env=clean_env,
             )
         site_candidates = sorted((env_dir / "lib").glob("python*/site-packages"))
         if not site_candidates:
@@ -1959,6 +2002,7 @@ class ColabOneSGLangAdapter:
                 task=task,
                 timeout=900,
                 timeout_error="SGLang 环境安装超时，请稍后重试",
+                env=clean_env,
             )
             if rc != 0:
                 err_tail = (pip_out or "").strip()[-400:]
@@ -1976,6 +2020,7 @@ class ColabOneSGLangAdapter:
             task=task,
             timeout=30,
             timeout_error="SGLang 导入自检超时",
+            env=clean_env,
         )
         if check_rc != 0:
             err_tail = (check_out or "").strip()[-240:]

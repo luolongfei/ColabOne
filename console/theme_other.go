@@ -3,9 +3,11 @@
 package main
 
 import (
+	"context"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // colabOneDetectSystemAppearance reads the true OS appearance ("dark" or
@@ -13,7 +15,9 @@ import (
 // platform cannot be queried directly so the frontend falls back to matchMedia.
 func colabOneDetectSystemAppearance() string {
 	if runtime.GOOS == "darwin" {
-		out, err := exec.Command("defaults", "read", "-g", "AppleInterfaceStyle").Output()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, "/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle").Output()
+		cancel()
 		if err != nil {
 			// macOS omits AppleInterfaceStyle when in Light mode.
 			return "light"

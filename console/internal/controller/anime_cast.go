@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -201,7 +200,13 @@ func (c *ColabOneController) safeAnimeCastItemDirForScope(shareID, itemID string
 	if root == "" {
 		return "", errors.New("本地配置目录未初始化")
 	}
-	if !isSafeCacheDir(c.directory) || !isSafeCacheDir(root) {
+	if !isSafeCacheDir(c.directory) {
+		return "", errors.New("动漫资产目录状态异常")
+	}
+	if shareID != "" && !isSafeCacheDir(filepath.Join(c.directory, colabOneShareAnimeCastDirName)) {
+		return "", errors.New("分享动漫资产目录状态异常")
+	}
+	if !isSafeCacheDir(root) {
 		return "", errors.New("动漫资产目录状态异常")
 	}
 	target := filepath.Join(root, cleanID)
@@ -209,6 +214,25 @@ func (c *ColabOneController) safeAnimeCastItemDirForScope(shareID, itemID string
 		return "", errors.New("动漫资产子目录不安全")
 	}
 	return target, nil
+}
+
+func (c *ColabOneController) cleanupShareAnimeCast(shareID string) error {
+	if !reColabOneShareScopeID.MatchString(shareID) {
+		return errors.New("分享编号无效")
+	}
+	dir := c.animeCastDirForScope(shareID)
+	c.animeCastMu.Lock()
+	defer c.animeCastMu.Unlock()
+	if dir == "" || !isSafeCacheDir(c.directory) || !isSafeCacheDir(filepath.Join(c.directory, colabOneShareAnimeCastDirName)) || !isSafeCacheDir(dir) {
+		return errors.New("分享动漫资产目录状态异常，无法安全清理")
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("清理分享动漫资产文件失败：%w", err)
+	}
+	if c.shareAnimeCast != nil {
+		delete(c.shareAnimeCast, shareID)
+	}
+	return nil
 }
 
 func validateAnimeCastRecordMeta(rec *ColabOneAnimeCastRecord) error {
@@ -338,50 +362,64 @@ func (c *ColabOneController) persistAnimeCastForScopeLocked(shareID string) erro
 	return AtomicJSON(path, idx)
 }
 
-func decodeBase64AudioInput(raw string) ([]byte, string, string, error) {
+func detectAllowlistedAudioMagic(data []byte) (mime string, ext string, ok bool) {
+	switch {
+	case len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WAVE":
+		return "audio/wav", ".wav", true
+	case len(data) >= 4 && string(data[0:4]) == "fLaC":
+		return "audio/flac", ".flac", true
+	case len(data) >= 4 && string(data[0:4]) == "OggS":
+		return "audio/ogg", ".ogg", true
+	case len(data) >= 3 && string(data[0:3]) == "ID3":
+		return "audio/mpeg", ".mp3", true
+	case len(data) >= 2 && data[0] == 0xff && (data[1]&0xe0) == 0xe0 && (data[1]&0x18) != 0x08 && (data[1]&0x06) != 0x00:
+		return "audio/mpeg", ".mp3", true
+	case len(data) >= 8 && string(data[4:8]) == "ftyp":
+		return "audio/mp4", ".m4a", true
+	default:
+		return "", "", false
+	}
+}
+
+func decodeBase64AudioInputWithLimit(raw string, maxBytes int) ([]byte, string, string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return nil, "", "", errors.New("音频内容为空")
 	}
 	b64Part := trimmed
-	declaredMIME := ""
 	if strings.HasPrefix(trimmed, "data:") {
 		comma := strings.IndexByte(trimmed, ',')
 		if comma <= 5 || !strings.HasSuffix(strings.ToLower(trimmed[5:comma]), ";base64") {
 			return nil, "", "", errors.New("音频 Data URL 格式不合法")
 		}
-		declaredMIME = strings.ToLower(strings.TrimSuffix(trimmed[5:comma], ";base64"))
-		b64Part = trimmed[comma+1:]
+		b64Part = strings.TrimSpace(trimmed[comma+1:])
+	}
+	if b64Part == "" {
+		return nil, "", "", errors.New("音频内容为空")
+	}
+	// Check encoded length before decoding to avoid allocating giant buffers.
+	if len(b64Part) > base64.StdEncoding.EncodedLen(maxBytes) {
+		return nil, "", "", fmt.Errorf("音频文件超过 %d MiB 上限", maxBytes/(1024*1024))
 	}
 	decoded, err := base64.StdEncoding.DecodeString(b64Part)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("音频 Base64 解码失败：%w", err)
-	}
-	if len(decoded) == 0 || len(decoded) > colabOneAnimeCastMaxAudioBytes {
-		return nil, "", "", errors.New("音频文件为空或超过 32 MiB 上限")
-	}
-	mime := declaredMIME
-	ext := ".wav"
-	switch {
-	case len(decoded) >= 12 && string(decoded[0:4]) == "RIFF" && string(decoded[8:12]) == "WAVE":
-		mime, ext = "audio/wav", ".wav"
-	case len(decoded) >= 4 && string(decoded[0:4]) == "fLaC":
-		mime, ext = "audio/flac", ".flac"
-	case len(decoded) >= 4 && string(decoded[0:4]) == "OggS":
-		mime, ext = "audio/ogg", ".ogg"
-	case len(decoded) >= 3 && string(decoded[0:3]) == "ID3" || (len(decoded) >= 2 && decoded[0] == 0xff && (decoded[1]&0xe0) == 0xe0):
-		mime, ext = "audio/mpeg", ".mp3"
-	case len(decoded) >= 8 && string(decoded[4:8]) == "ftyp":
-		mime, ext = "audio/mp4", ".m4a"
-	default:
-		detected := strings.ToLower(http.DetectContentType(decoded))
-		if strings.HasPrefix(detected, "audio/") {
-			mime = detected
-		} else if mime == "" {
-			return nil, "", "", errors.New("不支持的音频格式（支持 WAV/MP3/FLAC/OGG/M4A）")
+		decoded, err = base64.RawStdEncoding.DecodeString(b64Part)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("音频 Base64 解码失败：%w", err)
 		}
 	}
+	if len(decoded) == 0 || len(decoded) > maxBytes {
+		return nil, "", "", fmt.Errorf("音频文件为空或超过 %d MiB 上限", maxBytes/(1024*1024))
+	}
+	mime, ext, ok := detectAllowlistedAudioMagic(decoded)
+	if !ok {
+		return nil, "", "", errors.New("不支持的音频格式（仅支持 WAV/MP3/FLAC/OGG/M4A 文件头）")
+	}
 	return decoded, mime, ext, nil
+}
+
+func decodeBase64AudioInput(raw string) ([]byte, string, string, error) {
+	return decodeBase64AudioInputWithLimit(raw, colabOneAnimeCastMaxAudioBytes)
 }
 
 func (c *ColabOneController) handleAnimeCastList(_ context.Context, payload map[string]any) (any, error) {
@@ -423,7 +461,7 @@ func (c *ColabOneController) handleAnimeCastSave(_ context.Context, payload map[
 	}
 	itemID := strings.ToLower(strings.TrimSpace(asString(payload["id"])))
 	if itemID == "" {
-		itemID = fmt.Sprintf("cast_%d", time.Now().UnixNano()/1e6)
+		itemID = "cast_" + newRandomHex32ID()[:12]
 	}
 	if !reAnimeCastID.MatchString(itemID) {
 		return nil, errors.New("资产 ID 仅允许小写字母、数字、下划线或连字符（4-64 位）")
@@ -471,6 +509,84 @@ func (c *ColabOneController) handleAnimeCastSave(_ context.Context, payload map[
 		return nil, err
 	}
 
+	// Decode and validate inline view images & reference audio outside animeCastMu.
+	rawViews := asAnySlice(payload["views"])
+	if len(rawViews) > colabOneAnimeCastMaxViews {
+		return nil, fmt.Errorf("单个资产最多保存 %d 张定妆视图", colabOneAnimeCastMaxViews)
+	}
+	type pendingCastView struct {
+		role          string
+		fname         string
+		existingFname string
+		mime          string
+		shaHex        string
+		data          []byte
+	}
+	parsedViews := make([]pendingCastView, 0, len(rawViews))
+	for i, rv := range rawViews {
+		vm := asMap(rv)
+		if vm == nil {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(asString(vm["role"])))
+		if !validAnimeRoles[role] {
+			role = "front"
+		}
+		dataURL := strings.TrimSpace(asString(vm["data_url"]))
+		existingFname := strings.TrimSpace(asString(vm["filename"]))
+		if dataURL != "" {
+			imgBytes, mime, decErr := decodeBase64ImageInput(dataURL)
+			if decErr != nil {
+				return nil, fmt.Errorf("视图 %d 解码失败：%w", i+1, decErr)
+			}
+			if len(imgBytes) > colabOneAnimeCastMaxImageBytes {
+				return nil, errors.New("单张定妆照大小不能超过 24 MiB")
+			}
+			ext := ".png"
+			switch mime {
+			case "image/jpeg":
+				ext = ".jpg"
+			case "image/webp":
+				ext = ".webp"
+			}
+			sum := sha256.Sum256(imgBytes)
+			shaHex := hex.EncodeToString(sum[:])
+			fname := fmt.Sprintf("view_%02d_%s_%s%s", i+1, role, shaHex[:8], ext)
+			parsedViews = append(parsedViews, pendingCastView{
+				role:   role,
+				fname:  fname,
+				mime:   mime,
+				shaHex: shaHex,
+				data:   imgBytes,
+			})
+		} else if existingFname != "" {
+			parsedViews = append(parsedViews, pendingCastView{
+				role:          role,
+				existingFname: existingFname,
+			})
+		}
+	}
+
+	clearRefAudio := asBool(vpMap["clear_ref_audio"])
+	refAudioDataURL := strings.TrimSpace(asString(vpMap["ref_audio_data_url"]))
+	var (
+		refAudioBytes  []byte
+		refAudioMIME   string
+		refAudioSHA    string
+		refAudioFname  string
+	)
+	if refAudioDataURL != "" {
+		audioBytes, audioMIME, audioExt, decErr := decodeBase64AudioInput(refAudioDataURL)
+		if decErr != nil {
+			return nil, fmt.Errorf("角色参考干声无效：%w", decErr)
+		}
+		sum := sha256.Sum256(audioBytes)
+		refAudioSHA = hex.EncodeToString(sum[:])
+		refAudioBytes = audioBytes
+		refAudioMIME = audioMIME
+		refAudioFname = fmt.Sprintf("voice_ref_%s%s", refAudioSHA[:10], audioExt)
+	}
+
 	c.animeCastMu.Lock()
 	defer c.animeCastMu.Unlock()
 	idx := c.ensureAnimeCastIndexForScopeLocked(shareID)
@@ -490,65 +606,49 @@ func (c *ColabOneController) handleAnimeCastSave(_ context.Context, payload map[
 		return nil, fmt.Errorf("创建动漫资产目录失败：%w", err)
 	}
 
-	rawViews := asAnySlice(payload["views"])
-	if len(rawViews) > colabOneAnimeCastMaxViews {
-		return nil, fmt.Errorf("单个资产最多保存 %d 张定妆视图", colabOneAnimeCastMaxViews)
-	}
 	existingViewByFile := make(map[string]ColabOneAnimeCastView)
+	existingOwnedFiles := make(map[string]bool)
 	if existing != nil {
 		for _, v := range existing.Views {
 			existingViewByFile[v.Filename] = v
+			existingOwnedFiles[v.Filename] = true
+		}
+		if existing.VoiceProfile.RefAudioFilename != "" {
+			existingOwnedFiles[existing.VoiceProfile.RefAudioFilename] = true
 		}
 	}
 
-	savedViews := make([]ColabOneAnimeCastView, 0, len(rawViews))
+	savedViews := make([]ColabOneAnimeCastView, 0, len(parsedViews))
 	keepFiles := make(map[string]bool)
-	for i, rv := range rawViews {
-		vm := asMap(rv)
-		if vm == nil {
-			continue
+	newlyWrittenFiles := make([]string, 0, len(parsedViews)+1)
+	cleanupNewFiles := func() {
+		for _, fn := range newlyWrittenFiles {
+			if !existingOwnedFiles[fn] {
+				_ = os.Remove(filepath.Join(itemDir, fn))
+			}
 		}
-		role := strings.ToLower(strings.TrimSpace(asString(vm["role"])))
-		if !validAnimeRoles[role] {
-			role = "front"
-		}
-		dataURL := strings.TrimSpace(asString(vm["data_url"]))
-		existingFname := strings.TrimSpace(asString(vm["filename"]))
-		if dataURL != "" {
-			imgBytes, mime, err := decodeBase64ImageInput(dataURL)
-			if err != nil {
-				return nil, fmt.Errorf("视图 %d 解码失败：%w", i+1, err)
-			}
-			if len(imgBytes) > colabOneAnimeCastMaxImageBytes {
-				return nil, errors.New("单张定妆照大小不能超过 24 MiB")
-			}
-			ext := ".png"
-			switch mime {
-			case "image/jpeg":
-				ext = ".jpg"
-			case "image/webp":
-				ext = ".webp"
-			}
-			sum := sha256.Sum256(imgBytes)
-			shaHex := hex.EncodeToString(sum[:])
-			fname := fmt.Sprintf("view_%02d_%s_%s%s", i+1, role, shaHex[:8], ext)
-			fpath := filepath.Join(itemDir, fname)
-			if err := atomicWriteBytes(fpath, imgBytes, 0o600); err != nil {
+	}
+	for _, pv := range parsedViews {
+		if len(pv.data) > 0 {
+			fpath := filepath.Join(itemDir, pv.fname)
+			if err := atomicWriteBytes(fpath, pv.data, 0o600); err != nil {
+				cleanupNewFiles()
 				return nil, fmt.Errorf("保存定妆视图失败：%w", err)
 			}
-			keepFiles[fname] = true
+			newlyWrittenFiles = append(newlyWrittenFiles, pv.fname)
+			keepFiles[pv.fname] = true
 			savedViews = append(savedViews, ColabOneAnimeCastView{
-				Role:      role,
-				Filename:  fname,
-				MIME:      mime,
-				Size:      int64(len(imgBytes)),
-				SHA256:    shaHex,
+				Role:      pv.role,
+				Filename:  pv.fname,
+				MIME:      pv.mime,
+				Size:      int64(len(pv.data)),
+				SHA256:    pv.shaHex,
 				CreatedAt: now,
 			})
-		} else if existingFname != "" {
-			if prev, ok := existingViewByFile[existingFname]; ok && validAnimeAssetFilename(existingFname) {
-				prev.Role = role
-				keepFiles[existingFname] = true
+		} else if pv.existingFname != "" {
+			if prev, ok := existingViewByFile[pv.existingFname]; ok && validAnimeAssetFilename(pv.existingFname) {
+				prev.Role = pv.role
+				keepFiles[pv.existingFname] = true
 				savedViews = append(savedViews, prev)
 			}
 		}
@@ -556,24 +656,17 @@ func (c *ColabOneController) handleAnimeCastSave(_ context.Context, payload map[
 	rec.Views = savedViews
 
 	// Handle character voice reference audio (optional upload, keep existing, or clear).
-	clearRefAudio := asBool(vpMap["clear_ref_audio"])
-	refAudioDataURL := strings.TrimSpace(asString(vpMap["ref_audio_data_url"]))
-	if refAudioDataURL != "" {
-		audioBytes, audioMIME, audioExt, err := decodeBase64AudioInput(refAudioDataURL)
-		if err != nil {
-			return nil, fmt.Errorf("角色参考干声无效：%w", err)
-		}
-		sum := sha256.Sum256(audioBytes)
-		shaHex := hex.EncodeToString(sum[:])
-		afname := fmt.Sprintf("voice_ref_%s%s", shaHex[:10], audioExt)
-		if err := atomicWriteBytes(filepath.Join(itemDir, afname), audioBytes, 0o600); err != nil {
+	if len(refAudioBytes) > 0 {
+		if err := atomicWriteBytes(filepath.Join(itemDir, refAudioFname), refAudioBytes, 0o600); err != nil {
+			cleanupNewFiles()
 			return nil, fmt.Errorf("保存角色参考干声失败：%w", err)
 		}
-		keepFiles[afname] = true
-		rec.VoiceProfile.RefAudioFilename = afname
-		rec.VoiceProfile.RefAudioMIME = audioMIME
-		rec.VoiceProfile.RefAudioSize = int64(len(audioBytes))
-		rec.VoiceProfile.RefAudioSHA256 = shaHex
+		newlyWrittenFiles = append(newlyWrittenFiles, refAudioFname)
+		keepFiles[refAudioFname] = true
+		rec.VoiceProfile.RefAudioFilename = refAudioFname
+		rec.VoiceProfile.RefAudioMIME = refAudioMIME
+		rec.VoiceProfile.RefAudioSize = int64(len(refAudioBytes))
+		rec.VoiceProfile.RefAudioSHA256 = refAudioSHA
 	} else if !clearRefAudio && existing != nil && existing.VoiceProfile.RefAudioFilename != "" {
 		keepFiles[existing.VoiceProfile.RefAudioFilename] = true
 		rec.VoiceProfile.RefAudioFilename = existing.VoiceProfile.RefAudioFilename
@@ -582,19 +675,29 @@ func (c *ColabOneController) handleAnimeCastSave(_ context.Context, payload map[
 		rec.VoiceProfile.RefAudioSHA256 = existing.VoiceProfile.RefAudioSHA256
 	}
 
-	// Clean up orphaned old view/audio files inside this asset directory.
-	if entries, err := os.ReadDir(itemDir); err == nil {
-		for _, ent := range entries {
-			if !ent.IsDir() && !keepFiles[ent.Name()] {
-				_ = os.Remove(filepath.Join(itemDir, ent.Name()))
-			}
-		}
-	}
-
+	prevDel, hadDel := idx.Deleted[itemID]
 	delete(idx.Deleted, itemID)
 	idx.Items[itemID] = rec
 	if err := c.persistAnimeCastForScopeLocked(shareID); err != nil {
+		if existing != nil {
+			idx.Items[itemID] = existing
+		} else {
+			delete(idx.Items, itemID)
+		}
+		if hadDel {
+			idx.Deleted[itemID] = prevDel
+		}
+		cleanupNewFiles()
 		return nil, fmt.Errorf("写入动漫资产索引失败：%w", err)
+	}
+
+	// Clean up orphaned old view/audio files ONLY after index persist succeeds.
+	if entries, err := os.ReadDir(itemDir); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() && !keepFiles[ent.Name()] && !strings.HasPrefix(ent.Name(), ".save-") {
+				_ = os.Remove(filepath.Join(itemDir, ent.Name()))
+			}
+		}
 	}
 	return map[string]any{"item": rec}, nil
 }
@@ -612,15 +715,25 @@ func (c *ColabOneController) handleAnimeCastDelete(_ context.Context, payload ma
 	c.animeCastMu.Lock()
 	defer c.animeCastMu.Unlock()
 	idx := c.ensureAnimeCastIndexForScopeLocked(shareID)
+	prevRec, hadPrev := idx.Items[itemID]
+	prevDel, hadDel := idx.Deleted[itemID]
 	delete(idx.Items, itemID)
 	if idx.Deleted == nil {
 		idx.Deleted = make(map[string]float64)
 	}
 	idx.Deleted[itemID] = float64(time.Now().UnixMilli()) / 1000.0
-	_ = os.RemoveAll(itemDir)
 	if err := c.persistAnimeCastForScopeLocked(shareID); err != nil {
+		if hadPrev {
+			idx.Items[itemID] = prevRec
+		}
+		if hadDel {
+			idx.Deleted[itemID] = prevDel
+		} else {
+			delete(idx.Deleted, itemID)
+		}
 		return nil, err
 	}
+	_ = os.RemoveAll(itemDir)
 	return map[string]any{"deleted": true, "id": itemID}, nil
 }
 
@@ -639,9 +752,12 @@ func (c *ColabOneController) handleAnimeCastAsset(_ context.Context, payload map
 		return nil, err
 	}
 	fpath := filepath.Join(itemDir, filename)
-	raw, _, err := readRegularFileBounded(fpath, colabOneAnimeCastMaxAudioBytes)
+	raw, exists, err := readRegularFileBounded(fpath, colabOneAnimeCastMaxAudioBytes)
 	if err != nil {
 		return nil, fmt.Errorf("读取动漫资产文件失败：%w", err)
+	}
+	if !exists {
+		return nil, errors.New("动漫资产文件不存在")
 	}
 	mime := "application/octet-stream"
 	ext := strings.ToLower(filepath.Ext(filename))

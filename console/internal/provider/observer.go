@@ -345,7 +345,7 @@ type observerStopItem struct {
 	shutdown bool
 }
 
-func (p *ColabOneProvider) cacheAssignmentProxies(assignments []ListedAssignment) {
+func (p *ColabOneProvider) cacheAssignmentProxies(assignments []ListedAssignment, expectedGen uint64) {
 	now := p.now()
 	fresh := make(map[string]cachedExternalProxy, len(assignments))
 	for _, a := range assignments {
@@ -366,13 +366,19 @@ func (p *ColabOneProvider) cacheAssignmentProxies(assignments []ListedAssignment
 		}
 	}
 	p.proxyMu.Lock()
-	p.externalProxies = fresh
+	if p.accountGen.Load() == expectedGen {
+		p.externalProxies = fresh
+	}
 	p.proxyMu.Unlock()
 }
 
 func (p *ColabOneProvider) evictExternalProxy(endpoint string) {
 	p.proxyMu.Lock()
-	delete(p.externalProxies, endpoint)
+	if endpoint == "" {
+		clear(p.externalProxies)
+	} else {
+		delete(p.externalProxies, endpoint)
+	}
 	p.proxyMu.Unlock()
 }
 
@@ -394,11 +400,15 @@ func (p *ColabOneProvider) externalProxyInfo(ctx context.Context, endpoint strin
 	if err != nil {
 		return nil, err
 	}
+	acctGen := p.accountGen.Load()
 	assignments, err := client.ListAssignments(ctx)
 	if err != nil {
 		return nil, err
 	}
-	p.cacheAssignmentProxies(assignments)
+	p.cacheAssignmentProxies(assignments, acctGen)
+	if p.accountGen.Load() != acctGen {
+		return nil, nil
+	}
 	found := false
 	for _, a := range assignments {
 		if a.Endpoint == endpoint {
@@ -428,9 +438,12 @@ func (p *ColabOneProvider) isObserverSlotActive(slot *observerSlot, obsGen uint6
 	return active
 }
 
-// CloseObserver closes the isolated read-only external observer kernel (if any).
-// When endpoint is non-empty, only closes the observer if it currently targets that endpoint.
+// CloseObserver closes the isolated read-only external observer kernel (if any)
+// and evicts cached external proxy credentials (all entries when endpoint is empty,
+// or the single matching endpoint otherwise).
 func (p *ColabOneProvider) CloseObserver(endpoint string, shutdownKernel bool) {
+	p.evictExternalProxy(endpoint)
+
 	p.observerMu.Lock()
 	obs := p.observer
 	if obs == nil {
@@ -468,6 +481,7 @@ func (p *ColabOneProvider) ObserveExternalTelemetry(ctx context.Context, endpoin
 	if p.closed.Load() {
 		return nil, ErrExternalObserverClosed
 	}
+	acctGen := p.accountGen.Load()
 	proxy, err := p.externalProxyInfo(ctx, endpoint, false)
 	if err != nil {
 		return nil, err
@@ -475,6 +489,9 @@ func (p *ColabOneProvider) ObserveExternalTelemetry(ctx context.Context, endpoin
 	if proxy == nil {
 		p.CloseObserver(endpoint, false)
 		return nil, ErrExternalEndpointGone
+	}
+	if p.accountGen.Load() != acctGen {
+		return nil, ErrExternalObserverClosed
 	}
 	if p.kernelFactory == nil {
 		return nil, errors.New("未配置远端内核客户端工厂")
@@ -496,7 +513,7 @@ func (p *ColabOneProvider) ObserveExternalTelemetry(ctx context.Context, endpoin
 	prevSID := ""
 
 	p.observerMu.Lock()
-	if p.closed.Load() {
+	if p.closed.Load() || p.accountGen.Load() != acctGen {
 		p.observerMu.Unlock()
 		return nil, ErrExternalObserverClosed
 	}
@@ -565,7 +582,7 @@ func (p *ColabOneProvider) ObserveExternalTelemetry(ctx context.Context, endpoin
 		}
 
 		p.observerMu.Lock()
-		invalidated := p.closed.Load() || p.observer != nil || p.observerGen != baseGen
+		invalidated := p.closed.Load() || p.accountGen.Load() != acctGen || p.observer != nil || p.observerGen != baseGen
 		if invalidated && p.observerPendingEndpoint == endpoint {
 			p.observerPendingEndpoint = ""
 			pendingSet = false
@@ -607,7 +624,7 @@ func (p *ColabOneProvider) ObserveExternalTelemetry(ctx context.Context, endpoin
 		slot.runtime = newRT
 
 		p.observerMu.Lock()
-		if p.closed.Load() || p.observer != nil || p.observerGen != baseGen {
+		if p.closed.Load() || p.accountGen.Load() != acctGen || p.observer != nil || p.observerGen != baseGen {
 			if p.observerPendingEndpoint == endpoint {
 				p.observerPendingEndpoint = ""
 			}

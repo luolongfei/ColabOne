@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { colabOneImportDramaInbox } from "./colabOneDramaInbox";
+import {
+  colabOneCheckDramaPhotos,
+  colabOneImportDramaInbox,
+} from "./colabOneDramaInbox";
+import {
+  colabOneDramaDefaultCardStyle,
+  colabOneDramaDefaultSubtitles,
+} from "./colabOneDramaSubtitles";
 import {
   COLABONE_DRAMA_FILE_BYTES,
   colabOneDramaFile,
@@ -198,4 +205,102 @@ it("does not restore previously deleted library actors from older projects", asy
   desk.librarySeeded = true;
   expect(await run()).toMatchObject({ added: 1, failed: 0 });
   expect(desk.library.map((r) => r.name)).toEqual(["林夏"]);
+});
+
+function buildMinimalSfnt(otf = false): string {
+  const buf = new Uint8Array(12 + 16);
+  if (otf) {
+    buf.set([0x4f, 0x54, 0x54, 0x4f], 0); // OTTO
+  } else {
+    buf.set([0x00, 0x01, 0x00, 0x00], 0); // TrueType
+  }
+  buf[5] = 1; // numTables = 1
+  const mime = otf ? "font/otf" : "font/ttf";
+  return `data:${mime};base64,${btoa(String.fromCharCode(...buf))}`;
+}
+
+it("accepts custom TTF/OTF font data URLs without invoking Image.decode and rejects bad font headers", async () => {
+  const decodeStrict = vi.fn(function (this: { src?: string }) {
+    if (!this.src?.startsWith("data:image/")) {
+      return Promise.reject(new Error("not an image"));
+    }
+    return Promise.resolve();
+  });
+  vi.stubGlobal(
+    "Image",
+    class {
+      src = "";
+      naturalWidth = 1;
+      naturalHeight = 1;
+      decode = decodeStrict;
+    },
+  );
+
+  const ttfUrl = buildMinimalSfnt(false);
+  const otfUrl = buildMinimalSfnt(true);
+  await colabOneCheckDramaPhotos(
+    {
+      img: "data:image/jpeg;base64,AA==",
+      subFont: ttfUrl,
+      cardFont: otfUrl,
+    },
+    () => false,
+  );
+  expect(decodeStrict).toHaveBeenCalledTimes(1);
+
+  const badFontUrl = `data:font/ttf;base64,${btoa("not-a-valid-sfnt-header-bytes")}`;
+  await expect(
+    colabOneCheckDramaPhotos({ brokenFont: badFontUrl }, () => false),
+  ).rejects.toThrow("字体文件已损坏");
+
+  const { desk, photos, project, db } = await example();
+  const subKey = "subfont01";
+  const cardKey = "cardfont01";
+  project.subtitles = {
+    ...colabOneDramaDefaultSubtitles(project.format),
+    style: {
+      ...colabOneDramaDefaultSubtitles(project.format).style,
+      fontId: "custom",
+      customFontKey: subKey,
+      customFontName: "CustomTTF",
+    },
+  };
+  project.cardStyle = {
+    ...colabOneDramaDefaultCardStyle(),
+    followSubtitle: false,
+    fontId: "custom",
+    customFontKey: cardKey,
+    customFontName: "CustomOTF",
+  };
+  const blob = colabOneDramaFile(project, {
+    photo: "data:image/jpeg;base64,AA==",
+    [subKey]: ttfUrl,
+    [cardKey]: otfUrl,
+  });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const fontFile = {
+    name: "带字体短片.colabone.json",
+    sha256: Array.from(new Uint8Array(digest), (b) =>
+      b.toString(16).padStart(2, "0"),
+    ).join(""),
+    size: bytes.length,
+  };
+  calls.list.mockResolvedValue({ files: [fontFile], skipped: 0 });
+  calls.read.mockImplementation(async (_: string, offset: number) =>
+    btoa(String.fromCharCode(...bytes.subarray(offset, offset + 256))),
+  );
+  const res = await colabOneImportDramaInbox(
+    { scope: "host", share: false },
+    db,
+    desk,
+    photos,
+    () => [],
+    () => false,
+    vi.fn(),
+  );
+  expect(res).toMatchObject({ added: 1, failed: 0 });
+  const imported = desk.projects[0];
+  expect(photos[imported.subtitles!.style.customFontKey!]).toBe(ttfUrl);
+  expect(photos[imported.cardStyle!.customFontKey!]).toBe(otfUrl);
 });

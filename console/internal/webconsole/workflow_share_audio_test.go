@@ -85,6 +85,12 @@ func TestWorkflowShareAudioExtractAndAudioLibraryIsolation(t *testing.T) {
 	if probeRes.Code != http.StatusOK || strings.TrimSpace(seenTaskID) == "" {
 		t.Fatalf("owned media probe expected 200 with taskID, got %d taskID=%q body=%s", probeRes.Code, seenTaskID, probeRes.Body.String())
 	}
+	wc.mu.RLock()
+	probeWF := wc.shareTasks[seenTaskID].WorkflowID
+	wc.mu.RUnlock()
+	if probeWF != "audio-extract-studio" {
+		t.Fatalf("expected audio.extract.probe WorkflowID=%q, got %q", "audio-extract-studio", probeWF)
+	}
 
 	// 6. When share is paused, read-only audio library & capabilities succeed while uploads are blocked
 	pausedRec := wc.workflowShares[shareID]
@@ -107,5 +113,66 @@ func TestWorkflowShareAudioExtractAndAudioLibraryIsolation(t *testing.T) {
 	wc.workflowShares[shareID] = noGPURec
 	if res := colabOneAudioShareCommand(wc, shareID, "audio.extract.upload.init", map[string]any{"filename": "x.mp4", "total_size": 100}); res.Code != http.StatusForbidden {
 		t.Fatalf("upload.init with AllowGPUUse=false expected 403, got %d", res.Code)
+	}
+}
+
+func TestWorkflowShareAudioLibraryCapabilityAndLiveOutputIsolation(t *testing.T) {
+	const fashionShareID = "fashionaudio1"
+	const audioShareID = "dedaudio0123"
+	const driveOutID = "dddddddddddddddddddddddddddddddd"
+	const liveOutID = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	const dedicatedEP = "ep-audio-ded-1"
+
+	var seenImportEndpoint string
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		CallBridge: func(_ context.Context, action string, payload map[string]any) (string, error) {
+			switch action {
+			case "share.runtime.snapshot", "snapshot":
+				return `{"runtime":{"state":"ready","id":"` + dedicatedEP + `","tasks":[]},"comfy_outputs":[{"id":"` + driveOutID + `","storage":"drive"},{"id":"` + liveOutID + `","storage":"runtime"}]}`, nil
+			case "audio.library.import_output":
+				seenImportEndpoint = shareAsString(payload["_share_endpoint"])
+				return `{"ok":true}`, nil
+			default:
+				return `{"ok":true}`, nil
+			}
+		},
+	})
+	defer wc.Close()
+
+	// 1. A fashion-only share (not audio-extract / anime / digital-human) MUST be denied audio.library.* (403).
+	wc.workflowShares[fashionShareID] = colabOneWorkflowShareRecord{
+		ID:          fashionShareID,
+		WorkflowIDs: []string{"fashion-tryon-h3"},
+		AllowGPUUse: true,
+	}
+	for _, action := range []string{"audio.library.list", "audio.library.save", "audio.library.import_output"} {
+		res := colabOneAudioShareCommand(wc, fashionShareID, action, map[string]any{})
+		if res.Code != http.StatusForbidden {
+			t.Fatalf("non-audio share %s expected 403, got %d body=%s", action, res.Code, res.Body.String())
+		}
+	}
+
+	// 2. Dedicated audio share importing a Drive-archived owned output MUST be rejected with 403.
+	wc.workflowShares[audioShareID] = colabOneWorkflowShareRecord{
+		ID:          audioShareID,
+		WorkflowIDs: []string{"audio-extract-studio"},
+		AllowGPUUse: true,
+		GPUMode:     WorkflowShareGPUModeDedicated,
+	}
+	wc.shareGPUOwners[dedicatedEP] = colabOneShareGPUOwner{ShareID: audioShareID}
+	wc.shareOutputOwners[driveOutID] = colabOneShareOutputOwner{ShareID: audioShareID}
+	wc.shareOutputOwners[liveOutID] = colabOneShareOutputOwner{ShareID: audioShareID}
+
+	driveRes := colabOneAudioShareCommand(wc, audioShareID, "audio.library.import_output", map[string]any{"output_id": driveOutID})
+	if driveRes.Code != http.StatusForbidden {
+		t.Fatalf("Drive-archived output import expected 403, got %d body=%s", driveRes.Code, driveRes.Body.String())
+	}
+
+	// 3. Dedicated audio share importing a live owned runtime output succeeds AND attaches _share_endpoint.
+	liveRes := colabOneAudioShareCommand(wc, audioShareID, "audio.library.import_output", map[string]any{"output_id": liveOutID})
+	if liveRes.Code != http.StatusOK || seenImportEndpoint != dedicatedEP {
+		t.Fatalf("live output import expected 200 with endpoint=%q, got %d endpoint=%q body=%s", dedicatedEP, liveRes.Code, seenImportEndpoint, liveRes.Body.String())
 	}
 }

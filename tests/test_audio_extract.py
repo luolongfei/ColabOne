@@ -394,3 +394,544 @@ def test_audio_separator_worker_normalizes_spaced_noreverb_stem_names():
     assert '"dry": "noreverb"' in AUDIO_EXTRACT_SEP_WORKER_BODY
     assert 're.sub(r"[\\s_\\-]+", "", tok)' in AUDIO_EXTRACT_SEP_WORKER_BODY
     assert 'os.environ.get("HF_TOKEN")' in AUDIO_EXTRACT_SEP_WORKER_BODY
+
+
+def test_audio_separator_chained_stem_tags_and_clean_staging(tmp_path: Path):
+    """A09-1: Chained Stage 2/3 separation must classify newest stem tag and stage clean input name."""
+    import sys
+    import types
+    from server.audio_extract_worker_sep import AUDIO_EXTRACT_SEP_WORKER_BODY
+
+    ns: dict = {}
+    exec(compile(AUDIO_EXTRACT_SEP_WORKER_BODY, "audio_extract_worker_sep.py", "exec"), ns)
+    classify = ns["_classify_separator_stem"]
+    run_sep = ns["_run_audio_separator"]
+
+    # Rightmost parenthesized stem tag always wins even if an inherited Stage 1 tag is present.
+    assert classify(Path("source_48k_(Speech)_bandit_(Vocals)_mel_roformer.wav")) == "vocals"
+    assert classify(Path("source_48k_(Speech)_bandit_(Instrumental)_mel_roformer.wav")) == "instrumental"
+    assert classify(Path("source_48k_(Speech)_bandit_(No Reverb)_dereverb.wav")) == "noreverb"
+    assert classify(Path("source_48k_(Vocals)_sw6_(Male)_chorus.wav")) == "male"
+    assert classify(Path("source_48k_(Vocals)_sw6_(Female)_chorus.wav")) == "female"
+    assert classify(Path("source_48k_(Speech)_bandit_(No Crowd)_crowd.wav")) == "other"
+
+    # _run_audio_separator stages a clean _input.wav symlink/link/copy and removes it afterward.
+    stage1_wav = tmp_path / "source_48k_(Speech)_checkpoint-multi_fixed.wav"
+    stage1_wav.write_bytes(b"RIFF" + b"\x00" * 32)
+    out_dir = tmp_path / "stage2_out"
+    seen_inputs: list[Path] = []
+
+    class FakeSeparator:
+        def __init__(self, *, output_dir, **kwargs):
+            self.output_dir = Path(output_dir)
+
+        def load_model(self, model_filename):
+            self.model_filename = model_filename
+
+        def separate(self, inp):
+            inp_p = Path(inp)
+            seen_inputs.append(inp_p)
+            assert "(" not in inp_p.name and ")" not in inp_p.name
+            v = self.output_dir / f"{inp_p.stem}_(Vocals)_roformer.wav"
+            i = self.output_dir / f"{inp_p.stem}_(Instrumental)_roformer.wav"
+            v.write_bytes(b"V")
+            i.write_bytes(b"I")
+            return [str(v), str(i)]
+
+    fake_pkg = types.ModuleType("audio_separator")
+    fake_sub = types.ModuleType("audio_separator.separator")
+    fake_sub.Separator = FakeSeparator
+    fake_pkg.separator = fake_sub
+    with patch.dict(sys.modules, {"audio_separator": fake_pkg, "audio_separator.separator": fake_sub}):
+        stems = run_sep(stage1_wav, "mel_roformer.ckpt", tmp_path / "models", out_dir)
+
+    assert len(seen_inputs) == 1
+    assert not (out_dir / "_input.wav").exists()
+    assert not (out_dir / "_input.wav").is_symlink()
+    assert "vocals" in stems and "instrumental" in stems
+
+
+def test_audio_extract_workers_emit_json_progress_and_runner_parses_dict(tmp_path: Path):
+    """A09-2 & A09-7: All 4 workers emit COLABONE_PROGRESS JSON; run_worker parses dict without KeyError."""
+    import sys
+    from server.audio_extract_engines import ColabOneAudioExtractEnvManager
+    from server.audio_extract_worker_asr import AUDIO_EXTRACT_ASR_WORKER_BODY
+    from server.audio_extract_worker_diar import AUDIO_EXTRACT_DIAR_WORKER_BODY
+    from server.audio_extract_worker_sam import AUDIO_EXTRACT_SAM_WORKER_BODY
+    from server.audio_extract_worker_sep import AUDIO_EXTRACT_SEP_WORKER_BODY
+    from server.avatar_engines import parse_colabone_progress_line
+
+    for body in (
+        AUDIO_EXTRACT_ASR_WORKER_BODY,
+        AUDIO_EXTRACT_DIAR_WORKER_BODY,
+        AUDIO_EXTRACT_SAM_WORKER_BODY,
+        AUDIO_EXTRACT_SEP_WORKER_BODY,
+    ):
+        assert 'COLABONE_PROGRESS:{payload}' in body
+
+    mgr = ColabOneAudioExtractEnvManager(tmp_path)
+    mini_script = tmp_path / "mini_worker.py"
+    mini_script.write_text(
+        "import argparse, json, pathlib\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--job', required=True)\n"
+        "p.add_argument('--result', required=True)\n"
+        "a = p.parse_args()\n"
+        "print('COLABONE_PROGRESS:' + json.dumps({'progress': 42.5, 'message': 'step-1'}), flush=True)\n"
+        "print('COLABONE_PROGRESS:' + json.dumps({'progress': 100.0, 'message': 'done'}), flush=True)\n"
+        "pathlib.Path(a.result).write_text(json.dumps({'ok': True, 'val': 7}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    progress_events: list[tuple[float, str]] = []
+    with patch.object(mgr, "ensure_worker_env", return_value=(Path(sys.executable), mini_script)):
+        res = mgr.run_worker(
+            "audio_sep",
+            {"action": "dummy"},
+            task_id="t_prog",
+            on_progress=lambda pct, msg: progress_events.append((pct, msg)),
+            timeout_seconds=30.0,
+        )
+    assert res == {"ok": True, "val": 7}
+    assert progress_events == [(42.5, "step-1"), (100.0, "done")]
+    assert parse_colabone_progress_line('COLABONE_PROGRESS:{"progress": 12.0, "message": "ok"}') == {
+        "progress": 12.0,
+        "message": "ok",
+    }
+
+
+def test_audio_extract_env_setup_verifies_git_commit_and_torch_constraints(tmp_path: Path):
+    """A09-6: _ensure_git_repo validates rev-parse HEAD and cleans partial clones; ensure_worker_env pins torch."""
+    from server.audio_extract_engines import COLABONE_AUDIO_EXTRACT_REPOS, ColabOneAudioExtractEnvManager
+
+    mgr = ColabOneAudioExtractEnvManager(tmp_path)
+    expected_commit = COLABONE_AUDIO_EXTRACT_REPOS["flowsep"]["commit"]
+
+    # 1. Mismatched HEAD must fail and remove partial clone without writing .colabone_commit.
+    def fake_setup_bad_head(cmd, **kwargs):
+        if cmd[:2] == ["git", "clone"]:
+            Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
+        if "rev-parse" in cmd:
+            return "0000000000000000000000000000000000000000\n"
+        return ""
+
+    with patch.object(mgr, "_run_setup_command", side_effect=fake_setup_bad_head):
+        with pytest.raises(RuntimeError, match="提交校验不一致"):
+            mgr._ensure_git_repo("flowsep")
+    assert not (mgr.repos_root / "flowsep").exists()
+
+    # 2. Matching HEAD writes .colabone_commit cleanly.
+    def fake_setup_good_head(cmd, **kwargs):
+        if cmd[:2] == ["git", "clone"]:
+            Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
+        if "rev-parse" in cmd:
+            return f"{expected_commit}\n"
+        return ""
+
+    with patch.object(mgr, "_run_setup_command", side_effect=fake_setup_good_head):
+        repo_path = mgr._ensure_git_repo("flowsep")
+    assert (repo_path / ".colabone_commit").read_text("utf-8").strip() == expected_commit
+
+    # 3. ensure_worker_env passes -c torch-constraints.txt and cleans up ready marker on editable pip failure.
+    seen_cmds: list[list[str]] = []
+
+    def fake_env_setup(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        if "-m" in cmd and "venv" in cmd:
+            vdir = Path(cmd[-1])
+            (vdir / "bin").mkdir(parents=True, exist_ok=True)
+            (vdir / "bin" / "python").write_text("", encoding="utf-8")
+            (vdir / "lib" / "python3.12" / "site-packages").mkdir(parents=True, exist_ok=True)
+        if "-e" in cmd:
+            raise RuntimeError("editable install failed")
+        return ""
+
+    with (
+        patch("server.audio_extract_engines._collect_installed_torch_constraints", return_value=["torch==2.6.0"]),
+        patch.object(mgr, "_ensure_git_repo", return_value=tmp_path / "fake_repo"),
+        patch.object(mgr, "_run_setup_command", side_effect=fake_env_setup),
+    ):
+        with pytest.raises(RuntimeError, match="editable install failed"):
+            mgr.ensure_worker_env("audio_sam")
+
+    pip_cmds = [c for c in seen_cmds if "pip" in c and "-e" not in c]
+    assert pip_cmds and "-c" in pip_cmds[0]
+    assert not (mgr.venvs_root / "audio_sam" / ".colabone_ready.json").exists()
+    assert not (mgr.venvs_root / "audio_sam").exists()
+
+
+def test_audio_extract_sam3_task_id_flowsep_fallback_and_disk_reclaim(tmp_path: Path):
+    """A09-4, A09-7, A09-8: task_id forwarding, proactive disk reclaim import, and gated FlowSep fallback."""
+    reclaim_calls: list[dict] = []
+    saved_records: list[dict] = []
+
+    class FakeStore:
+        def save_output_file(self, *, src_path, workflow_id, workflow_name, filename, elapsed, task_id, run_config=None):
+            rec = {
+                "id": f"out_{len(saved_records) + 1:04d}",
+                "filename": filename,
+                "run_config": run_config or {},
+            }
+            saved_records.append(rec)
+            return rec
+
+    def fake_reclaim(req_bytes, *, active_keep=None, task=None, usage_path=None):
+        reclaim_calls.append({"req_bytes": req_bytes, "active_keep": active_keep})
+        return 0
+
+    fake_comfy = SimpleNamespace(
+        root=tmp_path,
+        store=FakeStore(),
+        log=lambda *a, **k: None,
+        gpu_vram_mib=lambda: 24576,
+        reclaim_disk_for_workflow=fake_reclaim,
+    )
+    runner = ColabOneAudioExtractRunner(fake_comfy)
+
+    # Seed uploaded video/audio so preview_sam3_mask and run can resolve it.
+    media_file = tmp_path / "clip.mp4"
+    media_file.write_bytes(b"\x00" * 64)
+    mid = "a" * 32
+    runner._completed_uploads[mid] = {
+        "id": mid,
+        "owner_scope": "host",
+        "filename": "clip.mp4",
+        "ext": "mp4",
+        "size": 64,
+        "sha256": "0" * 64,
+        "path": str(media_file),
+        "has_video": True,
+        "created_at": 1.0,
+        "last_used": 1.0,
+    }
+
+    # A09-7: preview_sam3_mask passes explicit task_id even when req.task_id is empty (host call).
+    captured_task_ids: list[str] = []
+
+    def fake_ffmpeg_frame(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        assert "-nostdin" in cmd and "-protocol_whitelist" in cmd
+        assert kwargs.get("stdin") == subprocess.DEVNULL
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def fake_sam_preview(worker_kind, job, *, task_id="", **kwargs):
+        captured_task_ids.append(task_id)
+        return {"ok": True, "mask_png_b64": "AAAA"}
+
+    with (
+        patch.object(runner, "_ffprobe_media", return_value={"duration_sec": 5.0, "has_video": True, "has_audio": True, "width": 640, "height": 360, "fps": 25.0, "sample_rate": 48000, "channels": 2}),
+        patch("server.audio_extract.subprocess.run", side_effect=fake_ffmpeg_frame),
+        patch.object(runner.env_mgr, "run_worker", side_effect=fake_sam_preview),
+    ):
+        runner.preview_sam3_mask(
+            ColabOneAudioExtractSam3PreviewRequest(media_input_id=mid, frame_sec=1.0, text_hint="guitar"),
+            task_id="host_task_xyz",
+        )
+    assert captured_task_ids == ["host_task_xyz"]
+
+    # A09-4 + A09-8: Low disk triggers reclaim_disk_for_workflow (no NameError!) and gated HF token falls back to FlowSep.
+    src_wav = tmp_path / "src.wav"
+    _write_wav_mono_float(src_wav, _make_sine(220.0, 2.0, sr=16000, amp=0.3), 16000)
+    flowsep_calls: list[str] = []
+    worker_tokens: list[str] = []
+
+    def fake_sam_text_worker(worker_kind, job, **kwargs):
+        worker_tokens.append(str(job.get("hf_token") or ""))
+        if job.get("hf_token"):
+            return {"ok": False, "gated_required": True, "repo": "facebook/sam-audio-large", "error": "403 gated"}
+        out_wav = Path(job["output_dir"]) / "flowsep_target.wav"
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_wav, out_wav)
+        return {"ok": True, "engine": "flowsep_fallback", "target_path": str(out_wav), "residual_path": ""}
+
+    task = SimpleNamespace(id="task_flowsep_01", progress=0.0, message="", cancelled=False, check=lambda: None, note=lambda m: None)
+    req = WorkflowRunRequest(
+        workflow_id="audio-extract-studio",
+        hf_token="hf_unapproved_token",
+        overrides={
+            "pipeline.scene_mode": "universal_prompt",
+            "pipeline.extraction_targets": "text_prompt_sound",
+            "pipeline.text_prompt": "acoustic guitar",
+            "pipeline.media_input_id": mid,
+            "pipeline.auto_asr_golden": False,
+        },
+    )
+    low_usage = SimpleNamespace(total=100 * 1024**3, used=99 * 1024**3, free=1 * 1024**3)
+    with (
+        patch("server.audio_extract.shutil.disk_usage", return_value=low_usage),
+        patch.object(runner.env_mgr, "ensure_optional_repo", side_effect=lambda rk, **kw: (flowsep_calls.append(rk), tmp_path / rk)[1]),
+        patch.object(runner.env_mgr, "run_worker", side_effect=fake_sam_text_worker),
+        patch.object(runner, "_ffprobe_media", return_value={"duration_sec": 2.0, "has_video": False, "has_audio": True, "width": 0, "height": 0, "fps": 25.0, "sample_rate": 16000, "channels": 1}),
+        patch.object(runner, "_ffmpeg_extract_audio_and_clip", return_value=(src_wav, None)),
+        patch.object(runner, "_transcode_final_audio", side_effect=lambda s, d, fmt: (d.parent.mkdir(parents=True, exist_ok=True), shutil.copy2(s, d), d)[2]),
+    ):
+        outputs = runner.run(task, {"id": "audio-extract-studio", "name": "AE", "min_disk_mib": 20480}, req, [])
+
+    assert len(reclaim_calls) == 1
+    assert "audio_extract_uploads" not in reclaim_calls[0]["active_keep"].audio_extract_groups
+    assert flowsep_calls == ["flowsep"]
+    assert worker_tokens == ["hf_unapproved_token", ""]
+    assert len(outputs) == 1
+
+
+def test_audio_extract_gender_filter_flac_error_masked_fallback_and_upload_ttl(tmp_path: Path):
+    """A09-9, A09-10, A09-11, A09-12: Unknown gender F0 fallback, FLAC fail-closed, clean WAV fallback, .part sweep/TTL."""
+    import wave
+    from server.audio_extract import (
+        ACTIVE_UPLOAD_IDLE_TTL_SEC,
+        MAX_ACTIVE_AUDIO_EXTRACT_UPLOADS,
+        MAX_TOTAL_AUDIO_EXTRACT_UPLOAD_BYTES,
+    )
+    from server.audio_extract_worker_sam import AUDIO_EXTRACT_SAM_WORKER_BODY
+
+    # A09-12: sam_audio_visual converts box [x1, y1, x2, y2] to [cx, cy, bw, bh] and hardens FlowSep subprocess.
+    assert 'req_prompt["box"] = [cx, cy, bw, bh]' in AUDIO_EXTRACT_SAM_WORKER_BODY
+    assert "stdin=subprocess.DEVNULL" in AUDIO_EXTRACT_SAM_WORKER_BODY
+    assert "timeout=1800" in AUDIO_EXTRACT_SAM_WORKER_BODY
+
+    # A09-11: Orphan .part_* files are swept on startup.
+    uploads_dir = tmp_path / "cache" / "audio-extract" / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    orphan_part = uploads_dir / ".part_deadbeef.wav"
+    orphan_part.write_bytes(b"stale")
+    saved_records: list[dict] = []
+
+    class FakeStore:
+        def save_output_file(self, *, src_path, workflow_id, workflow_name, filename, elapsed, task_id, run_config=None):
+            rec = {"id": f"out_{len(saved_records) + 1}", "filename": filename, "run_config": run_config or {}}
+            saved_records.append(rec)
+            return rec
+
+    fake_comfy = SimpleNamespace(root=tmp_path, store=FakeStore(), log=lambda *a, **k: None, gpu_vram_mib=lambda: 24576)
+    runner = ColabOneAudioExtractRunner(fake_comfy)
+    assert not orphan_part.exists()
+
+    # A09-11: Stale active upload expires after TTL and unlinks its .part file; active bytes count against quota.
+    stale_init = runner.init_chunk_upload(
+        ColabOneAudioExtractUploadInitRequest(filename="abandoned.wav", total_size=1024)
+    )
+    stale_uid = stale_init["upload_id"]
+    stale_part = Path(runner._active_uploads[stale_uid]["part_path"])
+    assert stale_part.is_file()
+    runner._active_uploads[stale_uid]["updated_at"] = 1.0  # far older than ACTIVE_UPLOAD_IDLE_TTL_SEC
+    fresh_init = runner.init_chunk_upload(
+        ColabOneAudioExtractUploadInitRequest(filename="fresh.wav", total_size=1024)
+    )
+    assert stale_uid not in runner._active_uploads
+    assert not stale_part.exists()
+    assert fresh_init["upload_id"] in runner._active_uploads
+
+    # Active uploads count toward 1.5 GiB quota and concurrent cap.
+    runner._active_uploads[fresh_init["upload_id"]]["total_size"] = MAX_TOTAL_AUDIO_EXTRACT_UPLOAD_BYTES - 100
+    with pytest.raises(ValueError, match="1.5 GB"):
+        runner.init_chunk_upload(ColabOneAudioExtractUploadInitRequest(filename="over.wav", total_size=1024))
+    runner._active_uploads.clear()
+    for i in range(MAX_ACTIVE_AUDIO_EXTRACT_UPLOADS):
+        runner._active_uploads[f"{i:032x}"] = {
+            "total_size": 16,
+            "received": 0,
+            "part_path": str(uploads_dir / f".part_{i}.wav"),
+            "updated_at": 9999999999.0,
+        }
+    with pytest.raises(ValueError, match="并发"):
+        runner.init_chunk_upload(ColabOneAudioExtractUploadInitRequest(filename="cap.wav", total_size=16))
+    runner._active_uploads.clear()
+
+    # A09-10a: FLAC transcode failure raises RuntimeError instead of copying WAV to .flac.
+    src_wav = tmp_path / "male_115hz.wav"
+    _write_wav_mono_float(src_wav, _make_sine(115.0, 2.0, sr=16000, amp=0.35), 16000)
+    dst_flac = tmp_path / "out.flac"
+    with patch(
+        "server.audio_extract.subprocess.run",
+        return_value=SimpleNamespace(returncode=1, stdout="", stderr="flac encoder error"),
+    ):
+        with pytest.raises(RuntimeError, match="FLAC"):
+            runner._transcode_final_audio(src_wav, dst_flac, "flac")
+    assert not dst_flac.exists()
+
+    # A09-10b: _render_speaker_masked_track_pcm fallback does not double-write frames after mid-stream failure.
+    dst_masked = tmp_path / "masked.wav"
+    orig_wave_open = wave.open
+    write_count = {"n": 0}
+
+    class FailingFirstWriteWave:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
+
+        def writeframes(self, data):
+            write_count["n"] += 1
+            self._inner.writeframes(data)
+            if write_count["n"] == 1:
+                raise RuntimeError("simulated mid-stream write failure")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def flaky_wave_open(path, mode="rb"):
+        fh = orig_wave_open(path, mode)
+        if mode == "wb" and write_count["n"] == 0:
+            return FailingFirstWriteWave(fh)
+        return fh
+
+    class FakeArr:
+        def __init__(self, n: int):
+            self._n = n
+
+        def astype(self, _dt):
+            return self
+
+        def __truediv__(self, _other):
+            return self
+
+        def __mul__(self, _other):
+            return self
+
+        def __add__(self, _other):
+            return self
+
+        def __rsub__(self, _other):
+            return self
+
+        def __len__(self):
+            return self._n
+
+        def __setitem__(self, _idx, _val):
+            pass
+
+        def __getitem__(self, _idx):
+            return self
+
+        def tobytes(self):
+            return b"\x00\x00" * self._n
+
+    import sys
+    import types
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.float32 = float
+    fake_np.frombuffer = lambda raw, dtype=None: FakeArr(len(raw) // 2)
+    fake_np.zeros = lambda n, dtype=None: FakeArr(n)
+    fake_np.ones = lambda n, dtype=None: FakeArr(n)
+    fake_np.arange = lambda a, b, dtype=None: FakeArr(max(0, b - a))
+    fake_np.minimum = lambda a, b: a
+    fake_np.maximum = lambda a, b: a
+    fake_np.clip = lambda a, lo, hi: a
+    fake_np.round = lambda a: a
+
+    with (
+        patch.dict(sys.modules, {"numpy": fake_np}),
+        patch("server.audio_extract.wave.open", side_effect=flaky_wave_open),
+    ):
+        runner._render_speaker_masked_track_pcm(src_wav, [{"start": 0.0, "end": 2.0}], dst_masked)
+    assert write_count["n"] == 1
+    with orig_wave_open(str(dst_masked), "rb") as wf:
+        assert wf.getnframes() == 32000  # exactly 2.0s @ 16kHz, never doubled to 64000
+
+    # A09-9: male_only filter runs fallback F0 estimator on "unknown" speakers before filtering.
+    female_wav = tmp_path / "female_240hz.wav"
+    _write_wav_mono_float(female_wav, _make_sine(240.0, 2.0, sr=16000, amp=0.35), 16000)
+    combined_wav = tmp_path / "combined.wav"
+    _write_wav_mono_float(
+        combined_wav,
+        _make_sine(115.0, 2.0, sr=16000, amp=0.35) + _make_sine(240.0, 2.0, sr=16000, amp=0.35),
+        16000,
+    )
+    mid_g = "b" * 32
+    runner._completed_uploads[mid_g] = {
+        "id": mid_g,
+        "owner_scope": "host",
+        "filename": "combined.wav",
+        "ext": "wav",
+        "size": combined_wav.stat().st_size,
+        "sha256": "1" * 64,
+        "path": str(combined_wav),
+        "has_video": False,
+        "created_at": 1.0,
+        "last_used": 1.0,
+    }
+
+    def fake_gender_workers(worker_kind, job, **kwargs):
+        act = job.get("action")
+        od = Path(job.get("output_dir") or tmp_path / "gw")
+        od.mkdir(parents=True, exist_ok=True)
+        if worker_kind == "audio_sep":
+            p = od / f"{act}.wav"
+            shutil.copy2(job["input_path"], p)
+            if act == "bandit_3stem":
+                return {"ok": True, "stems": {"speech": str(p)}}
+            if act == "roformer_vocals":
+                return {"ok": True, "stems": {"vocals": str(p)}}
+            if act == "dereverb":
+                return {"ok": True, "stems": {"noreverb": str(p)}}
+            return {"ok": True, "files": [str(p)]}
+        if worker_kind == "audio_diar":
+            return {
+                "ok": True,
+                "segments": [
+                    {"start": 0.0, "end": 2.0, "speaker": "SPK_M", "overlap": False},
+                    {"start": 2.0, "end": 4.0, "speaker": "SPK_F", "overlap": False},
+                ],
+                "speakers": {
+                    "SPK_M": {"speaker": "SPK_M", "duration_sec": 2.0, "embedding": [1.0, 0.0], "gender": "unknown", "f0_median_hz": 0.0},
+                    "SPK_F": {"speaker": "SPK_F", "duration_sec": 2.0, "embedding": [0.0, 1.0], "gender": "unknown", "f0_median_hz": 0.0},
+                },
+            }
+        return {"ok": True}
+
+    task = SimpleNamespace(id="task_gender_01", progress=0.0, message="", cancelled=False, check=lambda: None, note=lambda m: None)
+    req = WorkflowRunRequest(
+        workflow_id="audio-extract-studio",
+        overrides={
+            "pipeline.scene_mode": "cinema_drama",
+            "pipeline.extraction_targets": "speakers_only",
+            "pipeline.gender_filter": "male_only",
+            "pipeline.media_input_id": mid_g,
+            "pipeline.enhance_48k": False,
+            "pipeline.super_res_48k": False,
+            "pipeline.auto_asr_golden": False,
+        },
+    )
+    with (
+        patch.object(runner.env_mgr, "run_worker", side_effect=fake_gender_workers),
+        patch.object(runner, "_ffprobe_media", return_value={"duration_sec": 4.0, "has_video": False, "has_audio": True, "width": 0, "height": 0, "fps": 25.0, "sample_rate": 16000, "channels": 1}),
+        patch.object(runner, "_ffmpeg_extract_audio_and_clip", return_value=(combined_wav, None)),
+        patch.object(runner, "_transcode_final_audio", side_effect=lambda s, d, fmt: (d.parent.mkdir(parents=True, exist_ok=True), shutil.copy2(s, d), d)[2]),
+        patch.object(runner, "_slice_audio", side_effect=lambda s, d, a, b: (shutil.copy2(s, d), d)[1]),
+    ):
+        outs = runner.run(task, {"id": "audio-extract-studio", "name": "AE", "min_disk_mib": 0}, req, [])
+
+    spk_stems = [
+        o["run_config"]["audio_extract_stem"]
+        for o in outs
+        if (o.get("run_config") or {}).get("audio_extract_stem", {}).get("stem_key", "").endswith("_full")
+    ]
+    assert len(spk_stems) == 1
+    assert spk_stems[0]["gender"] == "male"
+
+    # A09-1: Missing vocals stem in Stage 2 roformer_vocals raises RuntimeError instead of silently reusing Stage 1.
+    def fake_missing_vocals(worker_kind, job, **kwargs):
+        act = job.get("action")
+        od = Path(job.get("output_dir") or tmp_path / "mv")
+        od.mkdir(parents=True, exist_ok=True)
+        p = od / f"{act}.wav"
+        shutil.copy2(job["input_path"], p)
+        if act == "bandit_3stem":
+            return {"ok": True, "stems": {"speech": str(p)}}
+        if act == "roformer_vocals":
+            return {"ok": True, "stems": {"speech": str(p)}}  # missing expected 'vocals'
+        return {"ok": True}
+
+    with (
+        patch.object(runner.env_mgr, "run_worker", side_effect=fake_missing_vocals),
+        patch.object(runner, "_ffprobe_media", return_value={"duration_sec": 4.0, "has_video": False, "has_audio": True, "width": 0, "height": 0, "fps": 25.0, "sample_rate": 16000, "channels": 1}),
+        patch.object(runner, "_ffmpeg_extract_audio_and_clip", return_value=(combined_wav, None)),
+    ):
+        with pytest.raises(RuntimeError, match="vocals"):
+            runner.run(task, {"id": "audio-extract-studio", "name": "AE", "min_disk_mib": 0}, req, [])
+

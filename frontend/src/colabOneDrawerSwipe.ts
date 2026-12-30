@@ -51,11 +51,16 @@ export function shouldAllowColabOneDrawerSwipeStart(
 const HORIZONTAL_DRAG_CONTROL_SELECTOR = [
   "input",
   "textarea",
-  "[contenteditable='true']",
+  "[contenteditable]:not([contenteditable='false'])",
+  "[role='slider']",
+  "[role='scrollbar']",
+  "video",
+  "audio",
   ".ant-input",
   ".ant-input-number",
   ".ant-slider",
   ".ant-segmented",
+  ".ant-tabs-nav",
   ".co-pose-queue-scrollbar",
   "canvas",
   "[data-co-no-drawer-swipe='true']",
@@ -184,8 +189,10 @@ export function attachColabOneRightDrawerSwipe(
     options.maxViewportWidth ?? COLABONE_DRAWER_SWIPE_MAX_VIEWPORT_PX;
   let activeEl: HTMLElement | null = null;
   let dismissingEl: HTMLElement | null = null;
+  let settlingResetEl: HTMLElement | null = null;
   let tracking = false;
   let locked = false;
+  let touchMoveBound = false;
   let startX = 0;
   let startY = 0;
   let prevX = 0;
@@ -201,6 +208,18 @@ export function attachColabOneRightDrawerSwipe(
       clearTimeout(settleTimer);
       settleTimer = null;
     }
+  }
+
+  function attachTouchMove() {
+    if (touchMoveBound) return;
+    touchMoveBound = true;
+    document.addEventListener("touchmove", onTouchMove, { passive: false });
+  }
+
+  function detachTouchMove() {
+    if (!touchMoveBound) return;
+    touchMoveBound = false;
+    document.removeEventListener("touchmove", onTouchMove);
   }
 
   function clearInlineStyles(
@@ -262,6 +281,7 @@ export function attachColabOneRightDrawerSwipe(
     if (!allowed) return;
 
     clearSettleTimer();
+    settlingResetEl = null;
     activeEl = drawerEl;
     tracking = true;
     locked = false;
@@ -272,6 +292,7 @@ export function attachColabOneRightDrawerSwipe(
     prevTime = Date.now();
     velocityX = 0;
     currentOffsetX = 0;
+    attachTouchMove();
   }
 
   function onTouchMove(event: TouchEvent) {
@@ -286,11 +307,18 @@ export function attachColabOneRightDrawerSwipe(
     const dy = touch.clientY - startY;
 
     if (!locked) {
+      if (!event.cancelable) {
+        tracking = false;
+        activeEl = null;
+        detachTouchMove();
+        return;
+      }
       const minLockDx = fromEdgeOrHeader ? 12 : 18;
       const ratio = fromEdgeOrHeader ? 1.35 : 1.6;
       if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
         tracking = false;
         activeEl = null;
+        detachTouchMove();
         return;
       }
       if (dx < minLockDx || dx <= Math.abs(dy) * ratio) {
@@ -334,6 +362,7 @@ export function attachColabOneRightDrawerSwipe(
     locked = false;
     currentOffsetX = 0;
     activeEl = null;
+    detachTouchMove();
     if (!el) return;
     if (prefersReducedMotion()) {
       clearInlineStyles(el);
@@ -346,9 +375,11 @@ export function attachColabOneRightDrawerSwipe(
       mask.style.transition = "opacity 180ms ease";
       mask.style.opacity = "1";
     }
+    settlingResetEl = el;
     clearSettleTimer();
     settleTimer = setTimeout(() => {
       settleTimer = null;
+      settlingResetEl = null;
       clearInlineStyles(el);
     }, 190);
   }
@@ -367,6 +398,7 @@ export function attachColabOneRightDrawerSwipe(
     locked = false;
     currentOffsetX = 0;
     activeEl = null;
+    detachTouchMove();
 
     if (!wasLocked || !el) return;
 
@@ -398,23 +430,41 @@ export function attachColabOneRightDrawerSwipe(
       mask.style.opacity = "0";
     }
     dismissingEl = el;
+    settlingResetEl = null;
     clearSettleTimer();
+    let postCloseTimer: ReturnType<typeof setTimeout> | null = null;
+    const flushDismissCleanup = () => {
+      clearSettleTimer();
+      if (postCloseTimer !== null) {
+        clearTimeout(postCloseTimer);
+        postCloseTimer = null;
+      }
+      if (pendingDismissCleanups.get(el) === flushDismissCleanup) {
+        pendingDismissCleanups.delete(el);
+      }
+      if (dismissingEl === el) {
+        dismissingEl = null;
+      }
+      clearInlineStyles(el, mask);
+    };
+    pendingDismissCleanups.set(el, flushDismissCleanup);
     settleTimer = setTimeout(() => {
       settleTimer = null;
-      const postCloseTimer = setTimeout(() => {
-        pendingDismissCleanups.delete(el);
+      postCloseTimer = setTimeout(() => {
+        postCloseTimer = null;
+        if (pendingDismissCleanups.get(el) === flushDismissCleanup) {
+          pendingDismissCleanups.delete(el);
+        }
+        if (dismissingEl === el) {
+          dismissingEl = null;
+        }
         clearInlineStyles(el, mask);
       }, 320);
-      pendingDismissCleanups.set(el, () => {
-        clearTimeout(postCloseTimer);
-        clearInlineStyles(el, mask);
-      });
       options.onClose();
     }, 150);
   }
 
   document.addEventListener("touchstart", onTouchStart, { passive: true });
-  document.addEventListener("touchmove", onTouchMove, { passive: false });
   document.addEventListener("touchend", onTouchEnd, { passive: true });
   document.addEventListener("touchcancel", resetGesture, { passive: true });
 
@@ -423,16 +473,21 @@ export function attachColabOneRightDrawerSwipe(
       window.cancelAnimationFrame(reopenCheckRaf);
       reopenCheckRaf = null;
     }
+    const wasSettlingDismiss = settleTimer !== null && dismissingEl !== null;
     clearSettleTimer();
+    detachTouchMove();
     document.removeEventListener("touchstart", onTouchStart);
-    document.removeEventListener("touchmove", onTouchMove);
     document.removeEventListener("touchend", onTouchEnd);
     document.removeEventListener("touchcancel", resetGesture);
-    const targetEl = activeEl ?? options.getDrawerElement();
+    if (wasSettlingDismiss && dismissingEl) {
+      cancelAndFlushPendingDismissCleanup(dismissingEl);
+    }
+    const targetEl = activeEl ?? settlingResetEl ?? options.getDrawerElement();
     if (targetEl && targetEl !== dismissingEl && !pendingDismissCleanups.has(targetEl)) {
       clearInlineStyles(targetEl);
     }
     activeEl = null;
     dismissingEl = null;
+    settlingResetEl = null;
   };
 }

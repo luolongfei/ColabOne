@@ -351,7 +351,8 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
     assert rec_l4_q5["warnings"] == []
 
     # 2. Qwen4 Q4_K_M / UD-IQ4_XS on L4 (24G sm_89): Seppia + DFlash2 + full VRAM ultra speed tier.
-    for full_spec in (q4, iq4):
+    #    UD-IQ4_XS (18.3 GiB) leaves enough VRAM for 262144 ctx under SealKV 4-bit with zero eviction.
+    for full_spec, expected_rec_ctx in ((q4, 131072), (iq4, 262144)):
         rec_full = recommend_colabone_inference_plan(full_spec, gpu=l4_gpu, host_ram_avail_mib=48000, context_length=16384)
         assert rec_full["effective_engine"] == "seppia"
         assert rec_full["speculative_mode"] == "dflash2"
@@ -359,7 +360,7 @@ def test_advisor_precision_first_matrix_across_gpu_tiers_and_formats():
         assert rec_full["full_vram"] is True
         assert rec_full["speed_tier"] == "ultra"
         assert "180-280" in rec_full["estimated_tps"]
-        assert rec_full["recommended_context_length"] == 131072
+        assert rec_full["recommended_context_length"] == expected_rec_ctx
         assert rec_full["warnings"] == []
 
     # 3. Qwen4 Q8_0 on G4 (96G sm_120): Seppia + DFlash2 + BF16 KV + full VRAM (honest generic Q8_0 band),
@@ -3722,6 +3723,118 @@ def test_proc_maps_unmapped_eviction_memory_details_and_protected_backbone_prewa
         task_strata, _AlivePidProc(), spec, bb_file, plan_strata, eng_rec_healthy
     )
     assert evict_called == []
+
+
+def test_seppia_q4_kv_maps_to_seal4_and_recommended_ctx_is_single_click_idempotent():
+    """Verify A13-5 & A13-6:
+    - Seppia maps requested_kv_cache='q4_0' to 'seal4' (matching adapter _map_kv_quant).
+    - recommended_context_length evaluates each ladder step with _resolve_kv_for_ctx(step)
+      so applying recommended_context_length once is idempotent.
+    """
+    model = {
+        "id": "qwen4-35b-a3b-iq4",
+        "name": "Qwen4-35B-A3B (UD-IQ4_XS)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+        "kind": "chat",
+        "arch_family": "qwen4-35b-a3b",
+        "context_length": 8192,
+        "files": [
+            {
+                "path": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                "size": int(18.3 * 1024**3),
+                "sha256": "a" * 64,
+            },
+            {
+                "path": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+                "size": int(11.4 * 1024**3),
+                "sha256": "b" * 64,
+            },
+        ],
+    }
+    gpu = {
+        "name": "NVIDIA L4",
+        "total_mib": 23034,
+        "used_mib": 300,
+        "compute_cap": "8.9",
+    }
+
+    # A13-5: q4_0 requested on Seppia resolves to seal4.
+    q4_plan = recommend_colabone_inference_plan(
+        model,
+        gpu=gpu,
+        host_ram_avail_mib=48000,
+        requested_engine="seppia",
+        requested_kv_cache="q4_0",
+        context_length=65536,
+    )
+    assert q4_plan["effective_engine"] == "seppia"
+    assert q4_plan["kv_cache_mode"] == "seal4"
+
+    # A13-6: Starting from 16K auto KV, recommended_context_length must be idempotent on reapply.
+    plan_16k = recommend_colabone_inference_plan(
+        model,
+        gpu=gpu,
+        host_ram_avail_mib=48000,
+        requested_engine="seppia",
+        requested_kv_cache="auto",
+        context_length=16384,
+    )
+    rec_ctx = plan_16k["recommended_context_length"]
+    assert rec_ctx == 262144
+    plan_applied = recommend_colabone_inference_plan(
+        model,
+        gpu=gpu,
+        host_ram_avail_mib=48000,
+        requested_engine="seppia",
+        requested_kv_cache="auto",
+        context_length=rec_ctx,
+    )
+    assert plan_applied["recommended_context_length"] == rec_ctx
+    assert plan_applied["warnings"] == []
+
+
+def test_sglang_prepare_sanitizes_subprocess_env(tmp_path, monkeypatch):
+    """Verify A07-7: SGLang prepare passes sanitized env to venv/pip/import subprocesses."""
+    from types import SimpleNamespace
+    import server.tts_environment as tts_env
+
+    monkeypatch.setenv("COLABONE_REMOTE_CONFIG", "/content/colabone-boot.json")
+    monkeypatch.setenv("TBE_RUNTIME_ADDR", "127.0.0.1:9999")
+    monkeypatch.setenv("PIP_EXTRA_INDEX_URL", "https://evil.example/simple")
+    monkeypatch.setenv("HF_TOKEN", "hf_secret_should_not_leak")
+
+    captured_envs: list[dict[str, str] | None] = []
+
+    def _fake_run(cmd, **kwargs):
+        captured_envs.append(kwargs.get("env"))
+        # Create fake venv site-packages & python binary so prepare proceeds.
+        env_dir = Path(cmd[-1])
+        (env_dir / "bin").mkdir(parents=True, exist_ok=True)
+        (env_dir / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+        (env_dir / "lib" / "python3.12" / "site-packages").mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def _fake_cancellable(cmd, *, task, timeout, timeout_error, env=None):
+        captured_envs.append(dict(env) if env is not None else None)
+        return 0, "0.5.0\n"
+
+    monkeypatch.setattr("server.inference_engines.subprocess.run", _fake_run)
+    monkeypatch.setattr("server.inference_engines._run_cancellable_subprocess", _fake_cancellable)
+    monkeypatch.setattr(tts_env, "colabone_collect_shared_torch", lambda required=False: [])
+    monkeypatch.setattr(tts_env, "colabone_seed_pip", lambda _site: None)
+
+    rt = SimpleNamespace(root=tmp_path, catalog=ROOT / "catalog")
+    task = ColabOneTask("load", "demo")
+    py_bin, ver = ColabOneSGLangAdapter.prepare(rt, task)
+    assert py_bin.name == "python"
+    assert ver
+    assert len(captured_envs) == 3
+    for env_dict in captured_envs:
+        assert isinstance(env_dict, dict)
+        assert "COLABONE_REMOTE_CONFIG" not in env_dict
+        assert "TBE_RUNTIME_ADDR" not in env_dict
+        assert "PIP_EXTRA_INDEX_URL" not in env_dict
+        assert "HF_TOKEN" not in env_dict
 
 
 

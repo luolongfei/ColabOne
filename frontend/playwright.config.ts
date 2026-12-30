@@ -1,12 +1,33 @@
 import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "@playwright/test";
 
-const hasSystemChrome =
-  !process.env.CI &&
-  (process.platform === "darwin" ||
-    process.platform === "win32" ||
-    fs.existsSync("/opt/google/chrome/chrome"));
+function findSystemChrome(): boolean {
+  if (process.env.CI) {
+    return false;
+  }
+  if (process.platform === "darwin") {
+    return fs.existsSync(
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    );
+  }
+  if (process.platform === "win32") {
+    const roots = [
+      process.env.PROGRAMFILES,
+      process.env["PROGRAMFILES(X86)"],
+      process.env.LOCALAPPDATA,
+    ].filter((dir): dir is string => Boolean(dir && dir.trim()));
+    return roots.some((root) =>
+      fs.existsSync(
+        path.join(root, "Google", "Chrome", "Application", "chrome.exe"),
+      ),
+    );
+  }
+  return fs.existsSync("/opt/google/chrome/chrome");
+}
+
+const hasSystemChrome = findSystemChrome();
 
 const distIndexPath = fileURLToPath(
   new URL("./dist/index.html", import.meta.url),

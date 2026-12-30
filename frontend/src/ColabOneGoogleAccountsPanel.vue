@@ -55,7 +55,13 @@ const emit = defineEmits<{
   add: [];
   switch: [accountId: string];
   remove: [accountId: string];
-  saveNote: [payload: { accountId: string; note: string }];
+  saveNote: [
+    payload: {
+      accountId: string;
+      note: string;
+      done?: (saved: boolean) => void;
+    },
+  ];
 }>();
 
 const effectiveMax = computed(() =>
@@ -80,6 +86,7 @@ const addButtonTooltip = computed(() => {
 });
 
 const editingAccountId = ref<string | null>(null);
+const savingNote = ref(false);
 const noteDraft = ref("");
 const noteError = ref("");
 const noteInputRef = ref<
@@ -110,12 +117,26 @@ function startEditNote(account: ColabOneSavedAccount) {
 }
 
 function cancelEditNote() {
+  savingNote.value = false;
   editingAccountId.value = null;
   noteDraft.value = "";
   noteError.value = "";
 }
 
-function submitEditNote(account: ColabOneSavedAccount) {
+function onEditNoteEscape(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.stopPropagation();
+  event.preventDefault();
+  if (props.busy || savingNote.value) return;
+  cancelEditNote();
+}
+
+function submitEditNote(
+  account: ColabOneSavedAccount,
+  event?: KeyboardEvent,
+) {
+  if (event && (event.isComposing || event.keyCode === 229)) return;
+  if (props.busy || savingNote.value) return;
   const checked = validateColabOneAccountNote(noteDraft.value);
   if (!checked.valid) {
     noteError.value =
@@ -127,11 +148,24 @@ function submitEditNote(account: ColabOneSavedAccount) {
     return;
   }
   noteError.value = "";
-  editingAccountId.value = null;
   if (checked.value === String(account.note || "").trim()) {
+    editingAccountId.value = null;
     return;
   }
-  emit("saveNote", { accountId: account.id, note: checked.value });
+  const targetAccountId = account.id;
+  savingNote.value = true;
+  emit("saveNote", {
+    accountId: targetAccountId,
+    note: checked.value,
+    done: (saved: boolean) => {
+      savingNote.value = false;
+      if (saved && editingAccountId.value === targetAccountId) {
+        editingAccountId.value = null;
+        noteDraft.value = "";
+        noteError.value = "";
+      }
+    },
+  });
 }
 
 function removeConfirmTitle(account: ColabOneSavedAccount): string {
@@ -302,18 +336,20 @@ function removeButtonTooltip(account: ColabOneSavedAccount): string {
               ref="noteInputRef"
               v-model:value="noteDraft"
               size="small"
+              :disabled="busy || savingNote"
               :maxlength="COLABONE_ACCOUNT_NOTE_MAX_LENGTH"
               :placeholder="t('settings.accountNotePlaceholder')"
               :aria-label="t('settings.accountNoteAria')"
               class="co-account-note-input"
               data-testid="saved-account-note-input"
-              @press-enter="submitEditNote(item)"
-              @keydown.esc.stop.prevent="cancelEditNote"
+              @press-enter="submitEditNote(item, $event)"
+              @keydown.esc="onEditNoteEscape($event)"
             />
             <AButton
               type="primary"
               size="small"
-              :disabled="busy"
+              :loading="savingNote"
+              :disabled="busy || savingNote"
               data-testid="saved-account-note-save"
               @click="submitEditNote(item)"
             >
@@ -324,6 +360,7 @@ function removeButtonTooltip(account: ColabOneSavedAccount): string {
             </AButton>
             <AButton
               size="small"
+              :disabled="busy || savingNote"
               data-testid="saved-account-note-cancel"
               @click="cancelEditNote"
             >

@@ -5,6 +5,7 @@ import {
   Button as AButton,
   Input as AInput,
   Modal as AModal,
+  Popconfirm as APopconfirm,
   Select as ASelect,
   SelectOption as ASelectOption,
   Switch as ASwitch,
@@ -275,6 +276,10 @@ watch(
     openaiKey.value = "";
     volcKey.value = "";
     loading.value = false;
+    saving.value = false;
+    testing.value = false;
+    clearing.value = false;
+    savingSharePolicy.value = false;
     if (!isOpen) {
       cancelBannerScroll?.();
       cancelBannerScroll = null;
@@ -324,7 +329,8 @@ watch(
   { immediate: true },
 );
 
-function closeModal() {
+function closeModal(force = false) {
+  if (!force && busy.value) return;
   emit("update:open", false);
 }
 
@@ -388,7 +394,7 @@ async function handleSave() {
     localProviders.value = res.providers;
     hydrateFormFromSummary(res.providers, provider);
     emit("notify", t("comfy.aiProviderSavedSuccess"), "success");
-    closeModal();
+    closeModal(true);
   } catch (err: unknown) {
     if (disposed || currentSession !== session) return;
     statusBanner.value = {
@@ -396,7 +402,9 @@ async function handleSave() {
       text: err instanceof Error ? err.message : String(err),
     };
   } finally {
-    saving.value = false;
+    if (currentSession === session) {
+      saving.value = false;
+    }
   }
 }
 
@@ -428,7 +436,9 @@ async function handleToggleAllowShareHostKeys(next: boolean) {
       text: err instanceof Error ? err.message : String(err),
     };
   } finally {
-    savingSharePolicy.value = false;
+    if (currentSession === session) {
+      savingSharePolicy.value = false;
+    }
   }
 }
 
@@ -471,7 +481,9 @@ async function handleTest() {
       text: err instanceof Error ? err.message : String(err),
     };
   } finally {
-    testing.value = false;
+    if (currentSession === session) {
+      testing.value = false;
+    }
   }
 }
 
@@ -512,7 +524,9 @@ async function handleClear() {
       text: err instanceof Error ? err.message : String(err),
     };
   } finally {
-    clearing.value = false;
+    if (currentSession === session) {
+      clearing.value = false;
+    }
   }
 }
 </script>
@@ -523,11 +537,13 @@ async function handleClear() {
     :width="640"
     :centered="true"
     :footer="null"
-    :mask-closable="true"
+    :closable="!busy"
+    :mask-closable="!busy"
+    :keyboard="!busy"
     :z-index="1105"
     destroy-on-close
     wrap-class-name="co-ai-provider-modal-wrap"
-    @cancel="closeModal"
+    @cancel="closeModal()"
   >
     <template #title>
       <div class="co-aip-head">
@@ -887,12 +903,32 @@ async function handleClear() {
       </div>
 
       <div class="co-aip-actions">
+        <APopconfirm
+          v-if="canClearActiveProvider && !busy && !loading && !webRuntime"
+          placement="topLeft"
+          :title="t('comfy.aiProviderClearBtn')"
+          :ok-text="t('common.clear')"
+          :cancel-text="t('common.cancel')"
+          :ok-button-props="{ danger: true }"
+          @confirm="handleClear"
+        >
+          <AButton
+            danger
+            type="text"
+            :loading="clearing"
+          >
+            <template #icon>
+              <PhTrash :size="14" />
+            </template>
+            {{ t("comfy.aiProviderClearBtn") }}
+          </AButton>
+        </APopconfirm>
         <AButton
+          v-else
           danger
           type="text"
           :loading="clearing"
-          :disabled="busy || loading || webRuntime || !canClearActiveProvider"
-          @click="handleClear"
+          disabled
         >
           <template #icon>
             <PhTrash :size="14" />

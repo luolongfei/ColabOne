@@ -1721,11 +1721,14 @@ def test_webconsole_command_body_size_limits_and_upload_allowlist():
     assert "normalLimit, mediaLimit := w.commandBodyLimits()" in share_body, (
         "handleShareCommand must reuse w.commandBodyLimits()"
     )
-    assert "if isShareMediaUploadCommand(peekCommandAction(prefix))" in share_body, (
-        "handleShareCommand must raise bodyLimit only for shareMediaUploadCommands"
+    assert "bodyLimit, requiresUploadSlot := shareCommandBodyLimit(peekAction, normalLimit, mediaLimit)" in share_body, (
+        "handleShareCommand must compute bodyLimit via shareCommandBodyLimit"
     )
-    assert "if cr.n > normalLimit && !isShareMediaUploadCommand(action)" in share_body, (
-        "handleShareCommand must enforce normalLimit for non-upload guest commands"
+    assert "allowedLimit, _ := shareCommandBodyLimit(action, normalLimit, mediaLimit)" in share_body, (
+        "handleShareCommand must re-check final decoded action body limit via shareCommandBodyLimit"
+    )
+    assert "if cr.n > allowedLimit {" in share_body, (
+        "handleShareCommand must enforce allowedLimit for guest commands"
     )
 
 
@@ -2515,6 +2518,72 @@ def test_provider_build_rpc_code_python_token_cache_and_401_refresh(tmp_path):
         srv.shutdown()
         th.join()
         srv.server_close()
+
+
+def test_workflow_share_episode_json_input_id_ownership_parity():
+    workflow_share_go = (
+        ROOT / "console" / "internal" / "webconsole" / "workflow_share.go"
+    ).read_text(encoding="utf-8")
+    for token in (
+        "MotionSheets",
+        "CustomFont",
+        "ownsAnimeEpisodeReferences",
+        "ownsEpisodeJSONInputIDTokens",
+        "LocationImage",
+        "BGMAudio",
+        "CustomSFXAudio",
+        "VoiceRefAudio",
+        "EmotionRefAudio",
+    ):
+        assert token in workflow_share_go, (
+            f"workflow_share.go missing cross-tenant episode_json input_id guard token: {token}"
+        )
+
+
+def test_colabone_method_timeout_headroom_for_sync_rpcs():
+    backend_go = (ROOT / "console" / "backend.go").read_text(encoding="utf-8")
+    for cmd in (
+        '"audio.extract.sam3_preview"',
+        '"audio.extract.probe"',
+        '"audio.extract.upload.init"',
+        '"fashion.output.refine_hands"',
+        '"short_drama.create"',
+        '"ai.prompts.generate"',
+        '"anime.director.breakdown"',
+    ):
+        assert cmd in backend_go, (
+            f"console/backend.go colabOneMethodTimeout must explicitly cover {cmd}"
+        )
+
+
+def test_short_drama_subtitle_hydration_and_css_token_hygiene():
+    drama_vue = (
+        ROOT / "frontend" / "src" / "ColabOneShortDramaStudio.vue"
+    ).read_text(encoding="utf-8")
+    assert "outputAssetText" in drama_vue, (
+        "ColabOneShortDramaStudio.vue must hydrate .ass timelines via outputAssetText"
+    )
+    assert "data_b64" not in drama_vue and "next_offset" not in drama_vue, (
+        "ColabOneShortDramaStudio.vue must not regress to dead data_b64/next_offset asset contract"
+    )
+
+    forbidden_css_vars = (
+        "var(--co-primary",
+        "var(--co-surface-1",
+        "var(--co-surface-2",
+        "var(--co-text-secondary",
+        "var(--co-ink-muted",
+    )
+    offenders = []
+    for path in sorted((ROOT / "frontend" / "src").rglob("*")):
+        if path.suffix not in {".vue", ".css", ".ts"} or path.name.endswith(".test.ts"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        for needle in forbidden_css_vars:
+            if needle in text:
+                offenders.append(f"{path.relative_to(ROOT)}:{needle}")
+    assert offenders == [], f"Undefined --co-* CSS variables found: {offenders}"
+
 
 
 

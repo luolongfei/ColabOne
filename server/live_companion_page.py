@@ -1398,10 +1398,11 @@ _COMPANION_HTML_TEMPLATE = r"""<!doctype html>
     src.buffer = audioBuf;
     src.connect(audioOutGain);
     const now = ctx.currentTime;
-    if (nextPlayTime > now + 2.0) {
-      interruptOutAudio();
-      nextPlayTime = now + 0.025;
-    } else if (nextPlayTime < now + 0.015) {
+    if (nextPlayTime > now + 12.0) {
+      // Cap extreme runaway backlog without cutting off currently playing speech.
+      return;
+    }
+    if (nextPlayTime <= now) {
       nextPlayTime = now + 0.025;
     }
     src.start(nextPlayTime);

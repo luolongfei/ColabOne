@@ -50,6 +50,7 @@ import { colabOneCommand, colabOneOpenURL } from "./api";
 import { formatCountdownClock } from "./billing";
 import { attachColabOneRightDrawerSwipe } from "./colabOneDrawerSwipe";
 import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
+import { isColabOneReducedMotion } from "./colabOneMotion";
 import {
   computeColabOneModelDrawerWidth,
   type ColabOneToastKind,
@@ -57,6 +58,7 @@ import {
 import {
   describeModelRemoteStatus,
   filterCommonModels,
+  findColabOneModelLifecycleTask,
   repoRemoteSummary,
   type ModelLibraryTab,
 } from "./modelLibrary";
@@ -154,10 +156,22 @@ const pendingModel = ref<{
   parallel_slots: number;
   taskId: string;
   accepted: boolean;
+  seenRemoteTask: boolean;
+  unseenPolls: number;
 } | null>(null);
 const modelFeedback = ref("");
 const modelFeedbackType = ref<"info" | "success" | "warning" | "error">("info");
-const isBusy = computed(() => localBusy.value || repoInstalling.value || !!props.busy || !!pendingModel.value);
+const isSubmittingModel = computed(() =>
+  Boolean(pendingModel.value && !pendingModel.value.accepted),
+);
+const hasPendingModelAction = computed(() => Boolean(pendingModel.value));
+const isBusy = computed(
+  () =>
+    localBusy.value ||
+    repoInstalling.value ||
+    !!props.busy ||
+    isSubmittingModel.value,
+);
 
 const viewportWidth = ref(
   typeof window !== "undefined" ? window.innerWidth : 1280,
@@ -187,41 +201,98 @@ function setModelFeedback(message: string, type: "info" | "success" | "warning" 
   emit("model-status", message);
 }
 
-function updateModelFeedback() {
+function updateModelFeedback(fromWatcher = false) {
   const pending = pendingModel.value;
   if (!pending?.accepted) return;
-  const remote = props.state.runtime.tasks?.find((task) => task.id === pending.taskId);
-  if (remote?.state === "failed" || remote?.state === "cancelled") {
-    setModelFeedback(remote.error ? tb(remote.error) : t(remote.state === "cancelled" ? "models.switchCancelled" : "status.failed"), "error");
+  if (props.state.runtime.state !== "ready") {
     pendingModel.value = null;
-  } else if (remote?.state === "completed" || (
-    !pending.taskId && props.state.runtime.loaded_model === pending.id &&
-    props.state.runtime.active_options?.context_length === pending.context_length &&
-    props.state.runtime.active_options?.temperature === pending.temperature &&
-    (props.state.runtime.active_options?.engine || "auto") === pending.engine &&
-    (props.state.runtime.active_options?.speculative_mode || "auto") === pending.speculative_mode &&
-    (props.state.runtime.active_options?.kv_cache_mode || "auto") === pending.kv_cache_mode &&
-    (!props.state.runtime.capabilities?.includes("llm_multi_concurrency") ||
-      (props.state.runtime.active_options?.parallel_slots ?? 0) === pending.parallel_slots)
-  )) {
+    return;
+  }
+  const remote = pending.taskId
+    ? props.state.runtime.tasks?.find((task) => task.id === pending.taskId)
+    : undefined;
+  if (remote) {
+    pending.seenRemoteTask = true;
+    pending.unseenPolls = 0;
+  }
+  const finalizeSuccess = () => {
     const actual = props.state.runtime.active_options;
-    const adjusted = actual?.context_length && actual.context_length !== pending.context_length;
+    const adjusted =
+      actual?.context_length &&
+      actual.context_length !== pending.context_length;
+    if (!adjusted) {
+      delete modelOptions.value[pending.id];
+    }
     const summary = t("models.paramContextTempSummary", {
       ctx: Math.round((actual?.context_length || pending.context_length) / 1024),
       temp: (actual?.temperature ?? pending.temperature).toFixed(1),
     });
     setModelFeedback(
-      t(adjusted ? "models.switchAdjusted" : "models.switchComplete", { name: pending.name }) + " · " + summary,
+      t(adjusted ? "models.switchAdjusted" : "models.switchComplete", {
+        name: pending.name,
+      }) +
+        " · " +
+        summary,
       adjusted ? "warning" : "success",
     );
     pendingModel.value = null;
     emit("notify", modelFeedback.value);
+  };
+  if (remote?.state === "failed" || remote?.state === "cancelled") {
+    setModelFeedback(
+      remote.error
+        ? tb(remote.error)
+        : t(
+            remote.state === "cancelled"
+              ? "models.switchCancelled"
+              : "status.failed",
+          ),
+      "error",
+    );
+    pendingModel.value = null;
+  } else if (
+    remote?.state === "completed" ||
+    (!pending.taskId &&
+      props.state.runtime.loaded_model === pending.id &&
+      props.state.runtime.active_options?.context_length ===
+        pending.context_length &&
+      props.state.runtime.active_options?.temperature === pending.temperature &&
+      (props.state.runtime.active_options?.engine || "auto") ===
+        pending.engine &&
+      (props.state.runtime.active_options?.speculative_mode || "auto") ===
+        pending.speculative_mode &&
+      (props.state.runtime.active_options?.kv_cache_mode || "auto") ===
+        pending.kv_cache_mode &&
+      (!props.state.runtime.capabilities?.includes("llm_multi_concurrency") ||
+        (props.state.runtime.active_options?.parallel_slots ?? 0) ===
+          pending.parallel_slots))
+  ) {
+    finalizeSuccess();
   } else if (remote?.message) {
     setModelFeedback(tb(remote.message));
+  } else if (fromWatcher && pending.taskId && !remote) {
+    if (pending.seenRemoteTask) {
+      if (props.state.runtime.loaded_model === pending.id) {
+        finalizeSuccess();
+      } else {
+        pendingModel.value = null;
+      }
+    } else {
+      pending.unseenPolls += 1;
+      if (pending.unseenPolls >= 3) {
+        if (props.state.runtime.loaded_model === pending.id) {
+          finalizeSuccess();
+        } else {
+          pendingModel.value = null;
+        }
+      }
+    }
   }
 }
 
-watch(() => props.state.runtime, updateModelFeedback, { deep: true });
+watch(() => props.state.runtime, () => updateModelFeedback(true), { deep: true });
+
+const hubBrowserRef = ref<InstanceType<typeof HubBrowser> | null>(null);
 
 const search = ref("");
 const mySort = ref<ColabOneMyModelsSort>("default");
@@ -318,6 +389,7 @@ watch(
     } else {
       ++repoMetaReqGen;
       loadingRepoKeys.value = {};
+      search.value = "";
       modelOptions.value = {};
       configModelId.value = "";
       lastDeployConfigOpen.value = false;
@@ -417,9 +489,7 @@ const activeTemp = computed(() =>
 const modelRunningTask = (model: ModelSpec) =>
   props.state.runtime.state === "stopped"
     ? undefined
-    : props.state.runtime.tasks?.find(
-        (t) => t.state === "running" && t.model_id === model.id,
-      );
+    : findColabOneModelLifecycleTask(props.state.runtime.tasks, model.id);
 
 const lastDeployed = computed(() =>
   resolveColabOneLastDeployedModel(props.state),
@@ -856,10 +926,14 @@ function modelSavedSummary(model: ModelSpec): string {
   );
 }
 
+function savedModelOptsBaseline(model: ModelSpec): ColabOneModelDeployOptions {
+  return resolveColabOneModelDeployOptions(model, null);
+}
+
 function modelDraftDirty(model: ModelSpec): boolean {
   const draft = modelOptions.value[model.id];
   if (!draft) return false;
-  return !areColabOneDeployOptionsEqual(draft, baselineModelOpts(model));
+  return !areColabOneDeployOptionsEqual(draft, savedModelOptsBaseline(model));
 }
 
 function formatCtxLabel(ctx: number): string {
@@ -1247,6 +1321,13 @@ function loadedModelForRepo(repo: string): ModelSpec | undefined {
   );
 }
 
+function loadedFilenameForRepo(repo: string): string | undefined {
+  return loadedModelForRepo(repo)?.files?.find((file) => {
+    const low = file.path.toLowerCase();
+    return low.endsWith(".gguf") || low.endsWith(".safetensors");
+  })?.path;
+}
+
 function repoFileSavedTag(repo: string, fileName: string): string {
   const summary = repoRemoteSummary(repo, props.state.models, props.state.runtime);
   const matches = summary.savedModels.filter((m) =>
@@ -1273,7 +1354,9 @@ function repoFileSavedTag(repo: string, fileName: string): string {
 const downloadDisabledReason = computed(() => {
   if (!ready.value) return t("models.disabledStartGpu");
   if (props.state.operation) return tb(props.state.operation.title);
-  if (blockingTask.value) return t("models.disabledWaitTask");
+  if (blockingTask.value || hasPendingModelAction.value) {
+    return t("models.disabledWaitTask");
+  }
   if (!props.state.runtime.protocol) return t("models.disabledSyncingRemote");
   return "";
 });
@@ -1281,7 +1364,21 @@ const downloadDisabledReason = computed(() => {
 const loadDisabledReason = computed(() => {
   if (!ready.value) return t("models.disabledStartGpu");
   if (props.state.operation) return tb(props.state.operation.title);
-  if (blockingTask.value) return t("models.disabledWaitTask");
+  if (blockingTask.value || hasPendingModelAction.value) {
+    return t("models.disabledWaitTask");
+  }
+  return "";
+});
+
+const unloadDisabledReason = computed(() => {
+  if (!ready.value) {
+    return gpuStarting.value
+      ? t("api.gpuStartingTooltip")
+      : t("models.disabledStartGpu");
+  }
+  if (props.state.operation) return tb(props.state.operation.title);
+  if (task.value) return t("models.disabledWaitTask");
+  if (isBusy.value) return t("common.submitting");
   return "";
 });
 
@@ -1315,6 +1412,14 @@ function onDrawerOpenChange(next: boolean) {
   emit("update:open", next);
 }
 
+function scrollDrawerBodyToTop() {
+  if (typeof document === "undefined") return;
+  const body = document.querySelector<HTMLElement>(
+    ".co-model-drawer-root .ant-drawer-body",
+  );
+  if (body) body.scrollTop = 0;
+}
+
 function onModelTabChange(raw: unknown) {
   hubTargetQuery.value = "";
   const nextTab: ModelLibraryTab = raw === "hub" ? "hub" : "common";
@@ -1323,11 +1428,13 @@ function onModelTabChange(raw: unknown) {
     configModelId.value = "";
     resetRepoPicker();
   }
+  void nextTick(scrollDrawerBodyToTop);
 }
 
 function searchInCommunity(keyword: string) {
   hubTargetQuery.value = keyword;
   modelTab.value = "hub";
+  void nextTick(scrollDrawerBodyToTop);
 }
 
 async function toggleRepoVersions(repo: string, forceOpen = false) {
@@ -1420,7 +1527,11 @@ async function installFromMyRepo(mode: "load" | "download" | "save") {
           : t("models.toastSavedVersionMine"),
     );
   } catch (e) {
-    if (gen === repoFileGen) repoInstallError.value = String(e);
+    if (gen === repoFileGen) {
+      repoInstallError.value = String(e);
+    } else {
+      emit("error", String(e));
+    }
   } finally {
     repoInstalling.value = false;
     repoInstallingMode.value = "";
@@ -1565,7 +1676,15 @@ async function loadModel(
   };
   if (download) payload.load = true;
   const requestId = ++modelRequestId;
-  pendingModel.value = { id: model.id, name: model.name, ...opts, taskId: "", accepted: false };
+  pendingModel.value = {
+    id: model.id,
+    name: model.name,
+    ...opts,
+    taskId: "",
+    accepted: false,
+    seenRemoteTask: false,
+    unseenPolls: 0,
+  };
   setModelFeedback(t("models.switchSubmitting", { name: model.name, ctx: Math.round(opts.context_length / 1024), temp: opts.temperature.toFixed(1) }));
   try {
     const res = await colabOneCommand(download ? "model.download" : "model.load", payload);
@@ -1574,7 +1693,7 @@ async function loadModel(
     pendingModel.value.accepted = true;
     if (res?.message) setModelFeedback(tb(res.message));
     emit("sync");
-    updateModelFeedback();
+    updateModelFeedback(false);
   } catch (error) {
     if (requestId !== modelRequestId) return;
     pendingModel.value = null;
@@ -1652,7 +1771,10 @@ async function editLastDeployParams() {
     const el = document.querySelector<HTMLElement>(
       `[data-co-model-id="${safeId}"]`,
     );
-    el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    el?.scrollIntoView({
+      behavior: isColabOneReducedMotion() ? "auto" : "smooth",
+      block: "nearest",
+    });
   }
 }
 
@@ -1678,6 +1800,7 @@ function onHubInstalled(mode: "save" | "download" | "load") {
   if (mode !== "save") setModelFeedback("");
   hubTargetQuery.value = "";
   modelTab.value = "common";
+  void nextTick(scrollDrawerBodyToTop);
   emit("sync");
   emit(
     "notify",
@@ -1731,7 +1854,7 @@ const hasVisibleForegroundModal = (): boolean => {
 function handleDrawerKeydown(e: KeyboardEvent) {
   if (!props.open) return;
   if (e.key === "Escape") {
-    if (e.defaultPrevented || e.isComposing) {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) {
       return;
     }
     if (hasVisiblePopupOverlay()) {
@@ -1739,6 +1862,17 @@ function handleDrawerKeydown(e: KeyboardEvent) {
     }
     if (!deleteTarget.value && hasVisibleForegroundModal()) {
       return;
+    }
+    if (typeof document !== "undefined") {
+      const activeEl = document.activeElement;
+      if (
+        activeEl instanceof HTMLInputElement &&
+        activeEl.type === "search" &&
+        activeEl.closest(".co-model-drawer-root") &&
+        activeEl.value.length > 0
+      ) {
+        return;
+      }
     }
     e.stopImmediatePropagation();
     if (deleteTarget.value) {
@@ -1886,13 +2020,15 @@ onUnmounted(() => {
             <template #icon><PhCheck :size="13" /></template>
             {{ t(modelOptionsChanged(activeVramModel) ? "models.applyAndReload" : "models.useThisModel") }}
           </AButton>
-          <AButton
-            size="small"
-            :disabled="!!task || isBusy"
-            @click="unloadModel"
-          >
-            {{ t("models.unload") }}
-          </AButton>
+          <ColabOneTooltip :title="unloadDisabledReason">
+            <AButton
+              size="small"
+              :disabled="!ready || !!task || isBusy || !!state.operation"
+              @click="unloadModel"
+            >
+              {{ t("models.unload") }}
+            </AButton>
+          </ColabOneTooltip>
         </ASpace>
       </div>
 
@@ -2125,33 +2261,43 @@ onUnmounted(() => {
               <template #icon><PhFloppyDisk :size="13" /></template>
               {{ t("models.saveParamsBtn") }}
             </AButton>
-            <AButton
+            <ColabOneTooltip
               v-if="lastDeployed.model.downloaded"
-              type="primary"
-              size="small"
-              :disabled="!canColabOneLoadModel(lastDeployed.model, state) || isBusy"
-              :loading="pendingModel?.id === lastDeployed.model.id"
-              @click="loadModel(lastDeployed.model)"
+              :title="loadDisabledReason"
             >
-              <template #icon><PhPlay :size="13" weight="fill" /></template>
-              {{ t("models.loadVram") }}
-            </AButton>
-            <AButton
-              v-else
-              type="primary"
-              size="small"
-              :loading="pendingModel?.id === lastDeployed.model.id"
-              :disabled="
-                !ready ||
-                !!blockingTask ||
-                isBusy ||
-                !!state.operation ||
-                !state.runtime.protocol
-              "
-              @click="downloadModel(lastDeployed.model, true)"
-            >
-              {{ t("models.downloadAndLoadWithParams") }}
-            </AButton>
+              <AButton
+                type="primary"
+                size="small"
+                :disabled="
+                  !canColabOneLoadModel(lastDeployed.model, state) ||
+                  isBusy ||
+                  hasPendingModelAction
+                "
+                :loading="pendingModel?.id === lastDeployed.model.id"
+                @click="loadModel(lastDeployed.model)"
+              >
+                <template #icon><PhPlay :size="13" weight="fill" /></template>
+                {{ t("models.loadVram") }}
+              </AButton>
+            </ColabOneTooltip>
+            <ColabOneTooltip v-else :title="downloadDisabledReason">
+              <AButton
+                type="primary"
+                size="small"
+                :loading="pendingModel?.id === lastDeployed.model.id"
+                :disabled="
+                  !ready ||
+                  !!blockingTask ||
+                  hasPendingModelAction ||
+                  isBusy ||
+                  !!state.operation ||
+                  !state.runtime.protocol
+                "
+                @click="downloadModel(lastDeployed.model, true)"
+              >
+                {{ t("models.downloadAndLoadWithParams") }}
+              </AButton>
+            </ColabOneTooltip>
           </div>
         </div>
       </div>
@@ -2242,9 +2388,14 @@ onUnmounted(() => {
       <!-- Entry 2: Community -->
       <HubBrowser
         v-if="modelTab === 'hub'"
+        ref="hubBrowserRef"
         :ready="ready"
         :disabled="
-          !!blockingTask || isBusy || !!state.operation || !state.runtime.protocol
+          !!blockingTask ||
+          hasPendingModelAction ||
+          isBusy ||
+          !!state.operation ||
+          !state.runtime.protocol
         "
         :download-disabled-reason="downloadDisabledReason"
         :common-repos="state.common_repos"
@@ -2260,6 +2411,7 @@ onUnmounted(() => {
         @switch-gpu="onGpuTargetChange"
         @clear-only-runnable="onlyRunnable = false"
         @go-comfyui="goComfyui"
+        @error="(msg) => emit('error', msg)"
       />
 
       <!-- Entry 1: Mine -->
@@ -2678,13 +2830,15 @@ onUnmounted(() => {
                     <template #icon><PhCheck :size="13" /></template>
                     {{ t(modelOptionsChanged(model) ? "models.applyAndReload" : "models.useThisModel") }}
                   </AButton>
-                  <AButton
-                    size="small"
-                    :disabled="!!task || isBusy"
-                    @click="unloadModel"
-                  >
-                    {{ t("models.unload") }}
-                  </AButton>
+                  <ColabOneTooltip :title="unloadDisabledReason">
+                    <AButton
+                      size="small"
+                      :disabled="!ready || !!task || isBusy || !!state.operation"
+                      @click="unloadModel"
+                    >
+                      {{ t("models.unload") }}
+                    </AButton>
+                  </ColabOneTooltip>
                 </template>
 
                 <template
@@ -2713,6 +2867,7 @@ onUnmounted(() => {
                       :disabled="
                         modelAuxInfo(model).isAuxiliary ||
                         !canColabOneLoadModel(model, state) ||
+                        hasPendingModelAction ||
                         isBusy
                       "
                       :loading="pendingModel?.id === model.id"
@@ -2734,6 +2889,7 @@ onUnmounted(() => {
                         modelAuxInfo(model).isAuxiliary ||
                         !ready ||
                         !!blockingTask ||
+                        hasPendingModelAction ||
                         isBusy ||
                         !!state.operation ||
                         !state.runtime.protocol
@@ -2797,7 +2953,11 @@ onUnmounted(() => {
 
                 <ColabOneTooltip
                   v-if="model.downloaded && !isModelLoaded(model)"
-                  :title="t('models.deleteRemoteTooltip')"
+                  :title="
+                    task
+                      ? t('models.disabledWaitTask')
+                      : t('models.deleteRemoteTooltip')
+                  "
                 >
                   <AButton
                     type="text"
@@ -3089,43 +3249,61 @@ onUnmounted(() => {
                   <template #icon><PhFloppyDisk :size="13" /></template>
                   {{ t("models.saveParamsBtn") }}
                 </AButton>
-                <AButton
+                <ColabOneTooltip
                   v-if="isModelLoaded(model)"
-                  type="primary"
-                  size="small"
-                  :disabled="!canColabOneLoadModel(model, state) || isBusy"
-                  :loading="pendingModel?.id === model.id"
-                  @click="loadModel(model)"
+                  :title="loadDisabledReason"
                 >
-                  {{ t("models.applyAndReload") }}
-                </AButton>
-                <AButton
+                  <AButton
+                    type="primary"
+                    size="small"
+                    :disabled="
+                      !canColabOneLoadModel(model, state) ||
+                      hasPendingModelAction ||
+                      isBusy
+                    "
+                    :loading="pendingModel?.id === model.id"
+                    @click="loadModel(model)"
+                  >
+                    {{ t("models.applyAndReload") }}
+                  </AButton>
+                </ColabOneTooltip>
+                <ColabOneTooltip
                   v-else-if="model.downloaded"
-                  type="primary"
-                  size="small"
-                  :disabled="!canColabOneLoadModel(model, state) || isBusy"
-                  :loading="pendingModel?.id === model.id"
-                  @click="loadModel(model)"
+                  :title="loadDisabledReason"
                 >
-                  <template #icon><PhPlay :size="13" weight="fill" /></template>
-                  {{ t("models.loadVram") }}
-                </AButton>
-                <AButton
-                  v-else
-                  type="primary"
-                  size="small"
-                  :loading="pendingModel?.id === model.id"
-                  :disabled="
-                    !ready ||
-                    !!blockingTask ||
-                    isBusy ||
-                    !!state.operation ||
-                    !state.runtime.protocol
-                  "
-                  @click="downloadModel(model, true)"
-                >
-                  {{ t("models.downloadAndLoadWithParams") }}
-                </AButton>
+                  <AButton
+                    type="primary"
+                    size="small"
+                    :disabled="
+                      !canColabOneLoadModel(model, state) ||
+                      hasPendingModelAction ||
+                      isBusy
+                    "
+                    :loading="pendingModel?.id === model.id"
+                    @click="loadModel(model)"
+                  >
+                    <template #icon><PhPlay :size="13" weight="fill" /></template>
+                    {{ t("models.loadVram") }}
+                  </AButton>
+                </ColabOneTooltip>
+                <ColabOneTooltip v-else :title="downloadDisabledReason">
+                  <AButton
+                    type="primary"
+                    size="small"
+                    :loading="pendingModel?.id === model.id"
+                    :disabled="
+                      !ready ||
+                      !!blockingTask ||
+                      hasPendingModelAction ||
+                      isBusy ||
+                      !!state.operation ||
+                      !state.runtime.protocol
+                    "
+                    @click="downloadModel(model, true)"
+                  >
+                    {{ t("models.downloadAndLoadWithParams") }}
+                  </AButton>
+                </ColabOneTooltip>
               </div>
             </div>
           </div>
@@ -3317,7 +3495,11 @@ onUnmounted(() => {
                 :runtime="state.runtime"
                 :ready="ready"
                 :disabled="
-                  !!blockingTask || isBusy || !!state.operation || !state.runtime.protocol
+                  !!blockingTask ||
+                  hasPendingModelAction ||
+                  isBusy ||
+                  !!state.operation ||
+                  !state.runtime.protocol
                 "
                 :installing="repoInstalling"
                 :installing-mode="repoInstallingMode"
@@ -3331,7 +3513,7 @@ onUnmounted(() => {
                 :parallel-slots="repoParallelSlots"
                 :show-save-button="false"
                 :show-use-loaded="!!loadedModelForRepo(bm.repo)"
-                :loaded-filename="loadedModelForRepo(bm.repo)?.files?.find((file) => file.path.endsWith('.gguf') || file.path.endsWith('.safetensors'))?.path"
+                :loaded-filename="loadedFilenameForRepo(bm.repo)"
                 :saved-tag-for-file="(fn) => repoFileSavedTag(bm.repo, fn)"
                 :file-disk-state="(fn) => repoFileDiskState(bm.repo, fn)"
                 :download-disabled-reason="downloadDisabledReason"

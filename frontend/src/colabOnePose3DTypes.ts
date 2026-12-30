@@ -1138,13 +1138,62 @@ function rotateVecByEulerXYZ(v: ColabOnePose3DVec3, e: ColabOnePose3DVec3): Cola
 }
 
 /**
+ * Convert a live viewport camera into the viewport-independent effective camera captured
+ * at `targetAspect`. When the live stage is narrower than the export frame (`viewAspect < targetAspect`),
+ * the cropped export narrows vertical FOV by `heightFraction = viewAspect / targetAspect`; if that falls
+ * below the canonical 20-degree minimum FOV clamp, fold the remaining magnification into `distance` so
+ * saved `poseData.camera`, `poseSummary`, `inferColabOnePose3DView`, and offscreen re-renders match 1:1.
+ */
+export function normalizeColabOnePose3DExportCamera(
+  camera: ColabOnePose3DCameraState,
+  viewAspect: number,
+  targetAspect: number,
+): ColabOnePose3DCameraState {
+  const baseFov = clampNum(camera.fov || 34, 20, 60, 34);
+  const baseDistance = clampNum(camera.distance || 3.1, 0.28, 9.0, 3.1);
+  const out: ColabOnePose3DCameraState = {
+    azimuth: roundRad(camera.azimuth),
+    polar: roundRad(camera.polar),
+    distance: roundRad(baseDistance),
+    target: [roundRad(camera.target[0]), roundRad(camera.target[1]), roundRad(camera.target[2])],
+    fov: roundRad(baseFov),
+  };
+  if (
+    !Number.isFinite(viewAspect) ||
+    !Number.isFinite(targetAspect) ||
+    viewAspect <= 0 ||
+    targetAspect <= 0
+  ) {
+    return out;
+  }
+  const heightFraction = Math.min(1, viewAspect / targetAspect);
+  if (heightFraction >= 0.9999) {
+    return out;
+  }
+  const targetTanHalfV = Math.tan((baseFov * Math.PI) / 360) * heightFraction;
+  const rawExportFov = (2 * Math.atan(targetTanHalfV) * 180) / Math.PI;
+  const clampedFov = clampNum(rawExportFov, 20, 60, 20);
+  const clampedTanHalfV = Math.tan((clampedFov * Math.PI) / 360);
+  const residualScale =
+    clampedTanHalfV > 1e-4 ? targetTanHalfV / clampedTanHalfV : 1;
+  out.fov = roundRad(clampedFov);
+  out.distance = roundRad(clampNum(baseDistance * residualScale, 0.28, 9.0, baseDistance));
+  return out;
+}
+
+/**
  * Infer fashion lookbook view ("front" | "side" | "back" | "detail") from 3D mannequin torso orientation
- * relative to the active camera direction and framing distance.
+ * relative to the active camera direction and FOV-normalized framing distance.
  */
 export function inferColabOnePose3DView(state: ColabOnePose3DState): ColabOnePose3DView {
   const props = COLABONE_POSE_3D_BODY_PROPORTIONS[state.bodyType];
-  // Check close-up framing first: camera distance smaller than ~1.18x body height indicates upper/detail shot.
-  if (state.camera.distance < props.height * 1.18) {
+  // Normalize camera distance by vertical FOV so narrow-FOV telephoto/mobile-cropped shots
+  // trigger close-up detail detection identically to describeColabOnePose3DState().
+  const tanHalfV = Math.tan(((state.camera.fov || 34) * Math.PI) / 360);
+  const defaultTanHalfV = Math.tan((34 * Math.PI) / 360);
+  const effDist = state.camera.distance * (tanHalfV / Math.max(defaultTanHalfV, 1e-4));
+  // Check close-up framing first: effective distance smaller than ~1.18x body height indicates upper/detail shot.
+  if (effDist < props.height * 1.18) {
     return "detail";
   }
 

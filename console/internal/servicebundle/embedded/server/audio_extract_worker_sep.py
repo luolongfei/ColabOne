@@ -26,8 +26,9 @@ from typing import Any
 
 
 def emit_progress(pct: float, msg: str) -> None:
-    clamped = max(0.0, min(100.0, float(pct)))
-    print(f"COLABONE_PROGRESS {clamped:.1f} {msg}", flush=True)
+    clamped = round(max(0.0, min(100.0, float(pct))), 1)
+    payload = json.dumps({"progress": clamped, "message": str(msg or "")}, ensure_ascii=False)
+    print(f"COLABONE_PROGRESS:{payload}", flush=True)
 
 
 def release_cuda() -> None:
@@ -141,6 +142,75 @@ def _ensure_hf_checkpoint(
     return out
 
 
+def _classify_separator_stem(path: Path) -> str:
+    """Classify an audio-separator output stem, preferring the rightmost (newest) stem tag."""
+    stem_lower = path.stem.lower()
+    paren_matches = re.findall(r"\(([^)]+)\)", stem_lower)
+    norm_tokens = [re.sub(r"[\s_\-]+", "", tok) for tok in paren_matches]
+    compact_stem = re.sub(r"[\s_\-]+", "", stem_lower)
+    alias_map = {
+        "noreverb": "noreverb",
+        "dry": "noreverb",
+        "reverb": "reverb",
+        "wet": "reverb",
+        "speech": "speech",
+        "dialogue": "dialogue",
+        "music": "music",
+        "effects": "effects",
+        "sfx": "sfx",
+        "vocals": "vocals",
+        "vocal": "vocals",
+        "instrumental": "instrumental",
+        "male": "male",
+        "female": "female",
+        "drums": "drums",
+        "bass": "bass",
+        "guitar": "guitar",
+        "piano": "piano",
+        "crowd": "crowd",
+        "nocrowd": "other",
+        "other": "other",
+    }
+    for nt in reversed(norm_tokens):
+        if nt in alias_map:
+            return alias_map[nt]
+    best_pos = -1
+    best_tag = "other"
+    for cand in (
+        "noreverb",
+        "reverb",
+        "speech",
+        "dialogue",
+        "music",
+        "effects",
+        "sfx",
+        "vocals",
+        "instrumental",
+        "male",
+        "female",
+        "drums",
+        "bass",
+        "guitar",
+        "piano",
+        "crowd",
+        "other",
+    ):
+        pos = compact_stem.rfind(f"({cand})")
+        if pos > best_pos:
+            best_pos = pos
+            best_tag = cand
+        if stem_lower.endswith(f"_{cand}"):
+            pos_end = len(stem_lower) - len(cand) - 1
+            if pos_end > best_pos:
+                best_pos = pos_end
+                best_tag = cand
+        pos_mid = stem_lower.rfind(f"_{cand}_")
+        if pos_mid > best_pos:
+            best_pos = pos_mid
+            best_tag = cand
+    return best_tag
+
+
 def _run_audio_separator(
     input_path: Path,
     model_filename: str,
@@ -171,75 +241,36 @@ def _run_audio_separator(
         use_autocast=True,
     )
     sep.load_model(model_filename=model_filename)
-    produced = sep.separate(str(input_path))
+    ext = input_path.suffix or ".wav"
+    staged_input = output_dir / f"_input{ext}"
+    staged_created = False
+    try:
+        if staged_input.exists() or staged_input.is_symlink():
+            staged_input.unlink()
+        src_resolved = input_path.resolve()
+        try:
+            os.symlink(str(src_resolved), str(staged_input))
+        except OSError:
+            try:
+                os.link(str(src_resolved), str(staged_input))
+            except OSError:
+                shutil.copy2(str(src_resolved), str(staged_input))
+        staged_created = True
+        produced = sep.separate(str(staged_input))
+    finally:
+        if staged_created:
+            try:
+                staged_input.unlink(missing_ok=True)
+            except OSError:
+                pass
     stems: dict[str, str] = {}
     for raw_p in produced:
         p = Path(raw_p)
         if not p.is_absolute():
             p = output_dir / p
-        if not p.is_file():
+        if not p.is_file() or p.name == staged_input.name:
             continue
-        stem_lower = p.stem.lower()
-        paren_matches = re.findall(r"\(([^)]+)\)", stem_lower)
-        norm_tokens = [re.sub(r"[\s_\-]+", "", tok) for tok in paren_matches]
-        compact_stem = re.sub(r"[\s_\-]+", "", stem_lower)
-        alias_map = {
-            "noreverb": "noreverb",
-            "dry": "noreverb",
-            "reverb": "reverb",
-            "wet": "reverb",
-            "speech": "speech",
-            "dialogue": "dialogue",
-            "music": "music",
-            "effects": "effects",
-            "sfx": "sfx",
-            "vocals": "vocals",
-            "vocal": "vocals",
-            "instrumental": "instrumental",
-            "male": "male",
-            "female": "female",
-            "drums": "drums",
-            "bass": "bass",
-            "guitar": "guitar",
-            "piano": "piano",
-            "crowd": "crowd",
-            "nocrowd": "other",
-            "other": "other",
-        }
-        tag = "other"
-        matched = False
-        for nt in norm_tokens:
-            if nt in alias_map:
-                tag = alias_map[nt]
-                matched = True
-                break
-        if not matched:
-            for cand in (
-                "noreverb",
-                "reverb",
-                "speech",
-                "dialogue",
-                "music",
-                "effects",
-                "sfx",
-                "vocals",
-                "instrumental",
-                "male",
-                "female",
-                "drums",
-                "bass",
-                "guitar",
-                "piano",
-                "crowd",
-                "other",
-            ):
-                if (
-                    f"({cand})" in compact_stem
-                    or stem_lower.endswith(f"_{cand}")
-                    or f"_{cand}_" in stem_lower
-                ):
-                    tag = cand
-                    break
+        tag = _classify_separator_stem(p)
         if tag in stems:
             idx = 2
             while f"{tag}_{idx}" in stems:
@@ -401,6 +432,10 @@ def execute_job(job: dict[str, Any]) -> dict[str, Any]:
             out_stems["instrumental"] = str(out_i.resolve())
         elif ia or ib:
             out_stems["instrumental"] = str(ia or ib)
+        if not out_stems.get("vocals"):
+            raise RuntimeError(
+                f"RoFormer 双模型融合未能识别 vocals 音轨（模型A={sorted(stems_a.keys())}，模型B={sorted(stems_b.keys())}）"
+            )
         emit_progress(100, "Mel-Band + BS-RoFormer 双模型融合人声提取完成")
         return {"ok": True, "stems": out_stems, "engine": "roformer_ceiling_ensemble"}
 

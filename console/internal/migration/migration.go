@@ -84,7 +84,7 @@ func (c ColabOneMigrationCredentialsData) String() string {
 		len(c.PublicAPI) > 0,
 		len(c.ComfyUICanvas) > 0,
 		len(c.LiveExternalLLM) > 0,
-		hasNonEmptyStringValue(c.AIProviders),
+		hasConfiguredAIProviders(c.AIProviders),
 		hasNonEmptyStringValue(c.Notifications),
 	)
 }
@@ -264,6 +264,7 @@ type ColabOneMigrationCredentialsSummary struct {
 	HasComfyCanvas     bool   `json:"has_comfy_canvas"`
 	ComfyCanvasDomain  string `json:"comfy_canvas_domain"`
 	HasLiveExternalLLM bool   `json:"has_live_external_llm"`
+	HasAIProviders     bool   `json:"has_ai_providers"`
 	HasNotifications   bool   `json:"has_notifications"`
 	ConfiguredCount    int    `json:"configured_count"`
 }
@@ -349,7 +350,7 @@ func BuildModuleSummaries(p *ColabOneMigrationPayload) []ColabOneMigrationModule
 		case ModuleCUUsage:
 			s := summarizeCUUsage(p.CUUsage)
 			item.CUUsage = s
-			item.HasData = s.BucketCount > 0
+			item.HasData = s.BucketCount > 0 || s.AccountCount > 0
 		case ModuleWorkflowDrafts:
 			s := summarizeWorkflowDrafts(p.WorkflowDrafts)
 			item.WorkflowDrafts = s
@@ -433,11 +434,33 @@ func summarizeCredentials(c *ColabOneMigrationCredentialsData) *ColabOneMigratio
 		s.ConfiguredCount++
 	}
 	for _, profile := range c.AIProviders {
-		if entry, ok := profile.(map[string]any); ok && hasNonEmptyStringValue(entry) {
+		if entry, ok := profile.(map[string]any); ok && hasConfiguredAIProviderProfile(entry) {
+			s.HasAIProviders = true
 			s.ConfiguredCount++
 		}
 	}
 	return s
+}
+
+func hasConfiguredAIProviderProfile(entry map[string]any) bool {
+	for key, val := range entry {
+		if key == "provider_id" {
+			continue
+		}
+		if s, ok := val.(string); ok && strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasConfiguredAIProviders(providers map[string]any) bool {
+	for _, profile := range providers {
+		if entry, ok := profile.(map[string]any); ok && hasConfiguredAIProviderProfile(entry) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasNonEmptyStringValue(m map[string]any) bool {

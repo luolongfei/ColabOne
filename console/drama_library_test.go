@@ -14,7 +14,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func colabOneDramaTestPNG(t *testing.T, width int) []byte {
@@ -329,4 +332,102 @@ func TestColabOneDramaLibraryDeleteRejectsRootSymlinkAndChangedProfile(t *testin
 	if _, err := os.Stat(filepath.Join(outside, "profile.json")); err != nil {
 		t.Fatalf("outside symlink target was modified: %v", err)
 	}
+}
+
+func TestColabOneDramaLibraryPickDoesNotBlockListOrStackPickers(t *testing.T) {
+	d, root := colabOneDramaTestSource(t)
+	ctx := t.Context()
+	colabOneDramaTestWrite(t, filepath.Join(root, "actor.png"), colabOneDramaTestPNG(t, 8))
+	colabOneDramaTestWrite(t, filepath.Join(root, "profile.json"), []byte(`{"name":"Alex","photos":[{"path":"actor.png"}]}`))
+
+	inPicker := make(chan struct{})
+	releasePicker := make(chan struct{})
+	var pickCalls atomic.Int32
+	d.dramaLibrary.pick = func(context.Context) (string, error) {
+		pickCalls.Add(1)
+		close(inPicker)
+		<-releasePicker
+		return root, nil
+	}
+
+	pickDone := make(chan struct{})
+	var (
+		pickCat ColabOneDramaCatalog
+		pickErr error
+	)
+	go func() {
+		pickCat, pickErr = d.DramaLibrary(ctx, "pick")
+		close(pickDone)
+	}()
+
+	select {
+	case <-inPicker:
+	case <-time.After(2 * time.Second):
+		t.Fatal("picker callback was not entered")
+	}
+
+	// While OS folder picker is open, list must NOT block on l.refresh.Lock().
+	listDone := make(chan error, 1)
+	go func() {
+		_, err := d.DramaLibrary(ctx, "list")
+		listDone <- err
+	}()
+	select {
+	case err := <-listDone:
+		if err != nil {
+			t.Fatalf("concurrent list failed while picker open: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("DramaLibrary(list) blocked while DramaLibrary(pick) waited on OS dialog")
+	}
+
+	// Duplicate concurrent pick must return Cancelled without stacking a second picker.
+	dupCat, dupErr := d.DramaLibrary(ctx, "pick")
+	if dupErr != nil || !dupCat.Cancelled {
+		t.Fatalf("duplicate concurrent pick = (%+v, %v), want Cancelled=true, err=nil", dupCat, dupErr)
+	}
+	if got := pickCalls.Load(); got != 1 {
+		t.Fatalf("picker invoked %d times, want 1", got)
+	}
+
+	close(releasePicker)
+	select {
+	case <-pickDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first DramaLibrary(pick) did not finish after picker released")
+	}
+	if pickErr != nil || !pickCat.Linked || len(pickCat.Roles) != 1 {
+		t.Fatalf("first pick result = (%+v, %v), want linked catalog with 1 role", pickCat, pickErr)
+	}
+}
+
+func TestColabOneDesktopClosePrevisCancelsAndWaits(t *testing.T) {
+	d := &ColabOneDesktop{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	d.previs.Lock()
+	d.previs.id = "shot-1"
+	d.previs.cancel = cancel
+	d.previs.done = done
+	d.previs.Unlock()
+
+	var cleanedUp atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-ctx.Done()
+		time.Sleep(25 * time.Millisecond)
+		cleanedUp.Store(true)
+		close(done)
+	}()
+
+	d.closePrevis(2 * time.Second)
+	wg.Wait()
+	if !cleanedUp.Load() {
+		t.Fatal("expected closePrevis to cancel active job and wait for cleanup completion")
+	}
+	// Closing with no active job returns immediately.
+	d2 := &ColabOneDesktop{}
+	d2.closePrevis(2 * time.Second)
 }

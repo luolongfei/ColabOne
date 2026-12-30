@@ -677,4 +677,61 @@ describe("ColabOne CU series aggregation and chart layout", () => {
     expect(rateLayout.secondaryLinePath).toBeTruthy();
     expect(rateLayout.points[21].value).toBeCloseTo(12.0, 4);
   });
+
+  it("preserves negative balance bounds without clamping yMin to zero", () => {
+    const now = new Date(2026, 10, 23, 16, 10, 0, 0).getTime();
+    const win = resolveColabOneCuUsageWindow({ mode: "24h", nowMs: now });
+    const resp: ColabOneCuUsageResponse = {
+      logged_in: true,
+      bucket_seconds: 1800,
+      retention_days: 365,
+      start: win.queryStartSec,
+      end: win.queryEndSec,
+      initial_balance: -0.05,
+      current_balance: -3.95,
+      available_dates: [formatColabOneDateKey(new Date(now))],
+      active_dates: [formatColabOneDateKey(new Date(now))],
+      buckets: [
+        {
+          ts: win.slots[19].startSec,
+          duration: 1800,
+          consumed: 1.9,
+          topup: 0,
+          balance_start: -0.05,
+          balance_end: -1.95,
+          has_balance: true,
+          rate_avg: 3.8,
+          rate_max: 3.8,
+          active_seconds: 1800,
+          max_instances: 1,
+          samples: 60,
+          estimated: false,
+        },
+        {
+          ts: win.slots[21].startSec,
+          duration: 1800,
+          consumed: 2.0,
+          topup: 0,
+          balance_start: -1.95,
+          balance_end: -3.95,
+          has_balance: true,
+          rate_avg: 4.0,
+          rate_max: 4.0,
+          active_seconds: 1800,
+          max_instances: 1,
+          samples: 60,
+          estimated: false,
+        },
+      ],
+    };
+    const { points } = aggregateColabOneCuSeries(win, resp, now);
+    const layout = buildColabOneCuChartLayout({
+      points,
+      metric: "balance",
+      width: 280,
+      height: 210,
+    });
+    expect(layout.yMin).toBeLessThan(-3.95);
+    expect(layout.yTicks[0].value).toBeLessThan(0);
+  });
 });

@@ -576,3 +576,140 @@ def test_prepare_release_rejects_forbidden_arrow_and_double_dash_typography(tmp_
         check=False,
     )
     assert ok_note.returncode == 0, ok_note.stderr
+
+
+def test_colabone_subprocess_env_strips_release_secrets(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("MYGO_UPDATER_PRIVATE_KEY", "secret-ed25519-key")
+    monkeypatch.setenv("GH_TOKEN", "ghp_secret_token")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret_token")
+    monkeypatch.setenv("COLABONE_NON_SECRET_TEST", "keep-me")
+
+    env = preflight.colabone_subprocess_env()
+    assert "MYGO_UPDATER_PRIVATE_KEY" not in env
+    assert "GH_TOKEN" not in env
+    assert "GITHUB_TOKEN" not in env
+    assert env.get("COLABONE_NON_SECRET_TEST") == "keep-me"
+
+
+def test_prepare_worktree_node_modules_verifies_installed_lockfile(tmp_path: Path):
+    repo_root = tmp_path / "main"
+    wt_root = tmp_path / "wt"
+    (repo_root / "frontend/node_modules/pkg-a").mkdir(parents=True)
+    (wt_root / "frontend").mkdir(parents=True)
+
+    lock_payload = {
+        "name": "colabone-ui",
+        "version": "0.1.0",
+        "lockfileVersion": 3,
+        "packages": {
+            "": {"name": "colabone-ui", "version": "0.1.0"},
+            "node_modules/pkg-a": {
+                "version": "1.2.3",
+                "integrity": "sha512-aaa",
+                "resolved": "https://registry.npmjs.org/pkg-a/-/pkg-a-1.2.3.tgz",
+            },
+            "node_modules/pkg-opt": {
+                "version": "1.0.0",
+                "optional": True,
+            },
+        },
+    }
+    installed_payload = {
+        "name": "colabone-ui",
+        "lockfileVersion": 3,
+        "packages": {
+            "node_modules/pkg-a": {
+                "version": "1.2.3",
+                "integrity": "sha512-aaa",
+                "resolved": "https://registry.npmjs.org/pkg-a/-/pkg-a-1.2.3.tgz",
+            }
+        },
+    }
+
+    lock_text = json.dumps(lock_payload, indent=2) + "\n"
+    (repo_root / "frontend/package-lock.json").write_text(lock_text, encoding="utf-8")
+    (wt_root / "frontend/package-lock.json").write_text(lock_text, encoding="utf-8")
+    inst_lock = repo_root / "frontend/node_modules/.package-lock.json"
+
+    # 1. Missing node_modules/.package-lock.json triggers npm ci fallback.
+    ran_steps: list[list[str]] = []
+    with patch.object(
+        preflight, "_run_step", side_effect=lambda cmd, **_kw: ran_steps.append(list(cmd)) or 0.1
+    ):
+        preflight._prepare_worktree_node_modules(repo_root, wt_root, {})
+    assert len(ran_steps) == 1 and ran_steps[0][-1] == "ci"
+
+    # 2. Drifted version in node_modules/.package-lock.json triggers npm ci fallback.
+    drifted = {
+        "name": "colabone-ui",
+        "lockfileVersion": 3,
+        "packages": {
+            "node_modules/pkg-a": {
+                "version": "1.2.2",
+                "integrity": "sha512-old",
+                "resolved": "https://registry.npmjs.org/pkg-a/-/pkg-a-1.2.2.tgz",
+            }
+        },
+    }
+    inst_lock.write_text(json.dumps(drifted, indent=2) + "\n", encoding="utf-8")
+    ran_steps.clear()
+    with patch.object(
+        preflight, "_run_step", side_effect=lambda cmd, **_kw: ran_steps.append(list(cmd)) or 0.1
+    ):
+        preflight._prepare_worktree_node_modules(repo_root, wt_root, {})
+    assert len(ran_steps) == 1 and ran_steps[0][-1] == "ci"
+
+    # 3. Extraneous installed package triggers npm ci fallback.
+    (repo_root / "frontend/node_modules/pkg-extra").mkdir()
+    extraneous = {
+        "name": "colabone-ui",
+        "lockfileVersion": 3,
+        "packages": {
+            **installed_payload["packages"],
+            "node_modules/pkg-extra": {"version": "9.9.9"},
+        },
+    }
+    inst_lock.write_text(json.dumps(extraneous, indent=2) + "\n", encoding="utf-8")
+    ran_steps.clear()
+    with patch.object(
+        preflight, "_run_step", side_effect=lambda cmd, **_kw: ran_steps.append(list(cmd)) or 0.1
+    ):
+        preflight._prepare_worktree_node_modules(repo_root, wt_root, {})
+    assert len(ran_steps) == 1 and ran_steps[0][-1] == "ci"
+    (repo_root / "frontend/node_modules/pkg-extra").rmdir()
+
+    # 4. Matching node_modules/.package-lock.json reuses main node_modules (no npm ci).
+    inst_lock.write_text(json.dumps(installed_payload, indent=2) + "\n", encoding="utf-8")
+    ran_steps.clear()
+    with patch.object(
+        preflight, "_run_step", side_effect=lambda cmd, **_kw: ran_steps.append(list(cmd)) or 0.1
+    ):
+        preflight._prepare_worktree_node_modules(repo_root, wt_root, {})
+    if (wt_root / "frontend/node_modules").is_symlink():
+        assert ran_steps == []
+        (wt_root / "frontend/node_modules").unlink()
+
+
+def test_resolve_wsl_windows_temp_dir_handles_utf16le_non_ascii_and_decode_errors(tmp_path: Path):
+    target_dir = tmp_path / "win-temp-张三"
+    target_dir.mkdir()
+    utf16_bytes = ("\ufeffC:\\Users\\张三\\AppData\\Local\\Temp\r\n").encode("utf-16-le")
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0].endswith("cmd.exe"):
+            assert cmd[1:4] == ["/u", "/c", "echo %TEMP%"]
+            return subprocess.CompletedProcess(cmd, 0, stdout=utf16_bytes, stderr=b"")
+        assert cmd == ["wslpath", "-u", "C:\\Users\\张三\\AppData\\Local\\Temp"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(target_dir) + "\n", stderr="")
+
+    with patch.object(preflight.subprocess, "run", side_effect=fake_run):
+        resolved = preflight._resolve_wsl_windows_temp_dir("/run/WSL/1_interop")
+    assert resolved == target_dir
+
+    # Malformed odd-length UTF-16LE bytes must raise ColabOnePreflightError, not bare UnicodeDecodeError.
+    def fake_bad_utf16(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"\xff", stderr=b"")
+
+    with patch.object(preflight.subprocess, "run", side_effect=fake_bad_utf16):
+        with pytest.raises(preflight.ColabOnePreflightError, match="failed to query Windows %TEMP%"):
+            preflight._resolve_wsl_windows_temp_dir("/run/WSL/1_interop")

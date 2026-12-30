@@ -41,7 +41,10 @@ import type {
   ModelSpec,
   RuntimeStatus,
 } from "./types";
-import { repoRemoteSummary } from "./modelLibrary";
+import {
+  findColabOneModelLifecycleTask,
+  repoRemoteSummary,
+} from "./modelLibrary";
 import {
   recommendColabOneInferencePlan,
   scoreColabOneInferencePlanForVersionPicker,
@@ -86,6 +89,7 @@ const emit = defineEmits<{
   switchGpu: [ColabOneGpuTargetId];
   clearOnlyRunnable: [];
   goComfyui: [];
+  error: [string];
 }>();
 
 type Repo = {
@@ -223,6 +227,13 @@ function loadedModelFor(repoName: string): ModelSpec | undefined {
   );
 }
 
+function loadedFilenameFor(repoName: string): string | undefined {
+  return loadedModelFor(repoName)?.files?.find((file) => {
+    const low = file.path.toLowerCase();
+    return low.endsWith(".gguf") || low.endsWith(".safetensors");
+  })?.path;
+}
+
 const isRepoMarked = (repoName: string) =>
   isCommonRepo(repoName) || summaryFor(repoName).common;
 
@@ -266,8 +277,9 @@ function modelDiskStateFor(saved: ModelSpec): ColabOneFileDiskState {
   if (effectiveRuntime.value.state === "stopped") {
     return {};
   }
-  const running = effectiveRuntime.value.tasks?.find(
-    (item) => item.state === "running" && item.model_id === saved.id,
+  const running = findColabOneModelLifecycleTask(
+    effectiveRuntime.value.tasks,
+    saved.id,
   );
   if (
     saved.downloaded ||
@@ -435,7 +447,7 @@ async function openExternalURL(url: string) {
   try {
     await colabOneOpenURL(url);
   } catch (e) {
-    if (!isUnmounted) error.value = String(e);
+    if (!isUnmounted) emit("error", String(e));
   }
 }
 
@@ -586,12 +598,17 @@ function resetChosenState() {
   installError.value = "";
 }
 
+function onSearchPressEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  submitSearch();
+}
+
 function submitSearch() {
   clearTimeout(timer);
   const trimmed = query.value.trim();
   const parsed = parseColabOneHubQuery(trimmed);
+  resetChosenState();
   if (parsed.kind === "collection") {
-    resetChosenState();
     if (trimmed !== parsed.canonicalQuery) {
       suppressQueryWatch = true;
       query.value = parsed.canonicalQuery;
@@ -656,6 +673,7 @@ watch(
     if (parsed.kind === "repo" && parsed.fromUrl) {
       clearTimeout(timer);
       initialSearchDone = true;
+      resetChosenState();
       suppressQueryWatch = true;
       query.value = parsed.repo;
       void search(false).then((ok) => {
@@ -710,6 +728,7 @@ watch(
   ([repo, q]) => {
     if (repo) {
       clearTimeout(timer);
+      resetChosenState();
       if (query.value !== repo) {
         suppressQueryWatch = true;
         query.value = repo;
@@ -721,9 +740,9 @@ watch(
     }
     if (q) {
       clearTimeout(timer);
+      resetChosenState();
       const parsed = parseColabOneHubQuery(q);
       if (parsed.kind === "collection") {
-        resetChosenState();
         if (query.value !== parsed.canonicalQuery) {
           suppressQueryWatch = true;
           query.value = parsed.canonicalQuery;
@@ -856,7 +875,7 @@ async function toggleCommonRepo(repo: Repo) {
         : t("models.toastRemovedFromMine", { name: repo.repo }),
     );
   } catch (e) {
-    if (!isUnmounted) error.value = String(e);
+    if (!isUnmounted) emit("error", String(e));
   } finally {
     if (!isUnmounted) togglingRepo.value = "";
   }
@@ -895,8 +914,12 @@ async function install(mode: "save" | "download" | "load" = "load") {
       emit("installed", mode);
     }
   } catch (e) {
-    if (!isUnmounted && gen === fileGeneration && chosen.value === targetRepo) {
-      installError.value = String(e);
+    if (!isUnmounted) {
+      if (gen === fileGeneration && chosen.value === targetRepo) {
+        installError.value = String(e);
+      } else {
+        emit("error", String(e));
+      }
     }
   } finally {
     if (!isUnmounted) {
@@ -924,6 +947,11 @@ onUnmounted(() => {
   ++fileGeneration;
   clearTimeout(timer);
 });
+
+defineExpose({
+  hasExpandedSelection: () => Boolean(chosen.value),
+  collapseSelection: resetChosenState,
+});
 </script>
 
 <template>
@@ -936,7 +964,7 @@ onUnmounted(() => {
         :aria-label="t('models.hubSearchAria')"
         :placeholder="t('models.hubSearchPlaceholder')"
         class="co-hub-search-input"
-        @press-enter="submitSearch"
+        @press-enter="onSearchPressEnter"
       >
         <template #prefix>
           <PhMagnifyingGlass :size="15" class="co-search-prefix-icon" />
@@ -1190,7 +1218,7 @@ onUnmounted(() => {
         :allow-custom-name="true"
         :show-save-button="true"
         :show-use-loaded="!!loadedModelFor(chosen)"
-        :loaded-filename="loadedModelFor(chosen)?.files?.find((file) => file.path.endsWith('.gguf') || file.path.endsWith('.safetensors'))?.path"
+        :loaded-filename="loadedFilenameFor(chosen)"
         :saved-tag-for-file="fileSavedTag"
         :file-disk-state="fileDiskState"
         :download-disabled-reason="downloadDisabledReason"
@@ -1534,7 +1562,7 @@ onUnmounted(() => {
             :allow-custom-name="true"
             :show-save-button="true"
             :show-use-loaded="!!loadedModelFor(repo.repo)"
-            :loaded-filename="loadedModelFor(repo.repo)?.files?.find((file) => file.path.endsWith('.gguf') || file.path.endsWith('.safetensors'))?.path"
+            :loaded-filename="loadedFilenameFor(repo.repo)"
             :saved-tag-for-file="fileSavedTag"
             :file-disk-state="fileDiskState"
             :download-disabled-reason="downloadDisabledReason"

@@ -793,7 +793,7 @@ export function stripColabOneErrorPrefixes(raw: unknown): string {
   return String(raw ?? "")
     .trim()
     .replace(
-      /^(?:(?:Error|CallError|RuntimeError|TypeError|ValueError):\s*)+/i,
+      /^(?:(?:Error|CallError|RuntimeError|TypeError|ValueError|SyntaxError):\s*)+/i,
       "",
     )
     .trim();

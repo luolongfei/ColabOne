@@ -1,11 +1,22 @@
 import dayjs from "dayjs";
 import localeData from "dayjs/plugin/localeData";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { createRenderer, h, reactive, ssrContextKey, type Component } from "vue";
+import ColabOneDatePicker from "./ColabOneDatePicker.vue";
 import {
   isColabOneDateDisabled,
   isValidColabOneDateString,
   normalizeColabOneIsoDate,
 } from "./colabOneDatePicker";
+
+vi.mock("ant-design-vue", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("ant-design-vue")>();
+  return {
+    ...actual,
+    DatePicker: {},
+  };
+});
+vi.mock("@phosphor-icons/vue", () => ({ PhCalendarBlank: {} }));
 import { buildColabOneTheme, COLABONE_Z_INDEX_POPUP } from "./colabOneTheme";
 import {
   COLABONE_DAYJS_LOCALES,
@@ -124,5 +135,41 @@ describe("colabOneDatePicker helpers", () => {
     expect(dayjs().locale("en").localeData().weekdaysMin()[0]).toBe("Su");
     expect(dayjs().locale("ja").localeData().weekdaysMin()[1]).toBe("月");
     expect(dayjs().locale("ko").localeData().weekdaysMin()[0]).toBe("일");
+  });
+
+  it("emits valueFormat from handleChange matching handleUpdateValue when format differs from valueFormat", () => {
+    const renderer = createRenderer<object, object>({
+      patchProp() {},
+      insert() {},
+      remove() {},
+      createElement: () => ({}),
+      createText: () => ({}),
+      createComment: () => ({}),
+      setText() {},
+      setElementText() {},
+      parentNode: () => null,
+      nextSibling: () => null,
+    });
+    const emittedUpdate: string[] = [];
+    const emittedChange: string[] = [];
+    const props = reactive({
+      format: "YYYY/MM/DD",
+      valueFormat: "YYYY-MM-DD",
+      "onUpdate:value": (v: string) => emittedUpdate.push(v),
+      onChange: (v: string) => emittedChange.push(v),
+    });
+    const bare: Component = { ...ColabOneDatePicker, render: () => null };
+    const app = renderer.createApp({ render: () => h(bare, props) });
+    app.provide(ssrContextKey, { modules: new Set() });
+    app.mount({});
+    const setupState = (app as any)._instance.subTree.component.setupState;
+
+    const sample = dayjs("2026-11-29");
+    setupState.handleUpdateValue(sample);
+    setupState.handleChange(sample, "2026/11/29");
+
+    expect(emittedUpdate).toEqual(["2026-11-29"]);
+    expect(emittedChange).toEqual(["2026-11-29"]);
+    app.unmount();
   });
 });

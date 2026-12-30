@@ -130,6 +130,10 @@ type ColabOneOutputMediaOptions struct {
 	Endpoint string
 }
 
+func (o ColabOneOutputMediaOptions) allowsLocalAPI() bool {
+	return !o.RuntimeOnly || o.AllowLocalAPI
+}
+
 // ColabOneOutputMediaMeta describes a resolved workflow output ready for HTTP
 // Range streaming from either Google Drive API v3 or the active remote runtime.
 type ColabOneOutputMediaMeta struct {
@@ -426,7 +430,7 @@ func (c *ColabOneController) ResolveOutputMediaMetaWithOptions(
 
 	// 0) Local official-API output stored directly on local disk (allowed in host/gallery mode,
 	//    and in workflow share mode when AllowLocalAPI is explicitly enabled after ownership checks).
-	if !opts.RuntimeOnly || opts.AllowLocalAPI {
+	if opts.allowsLocalAPI() {
 		if localMeta := c.resolveLocalAPIOutputMediaMeta(cleanID); localMeta != nil {
 			return localMeta, nil
 		}
@@ -731,8 +735,8 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 
 	if r.Method == http.MethodHead {
 		if isRange {
-			useLocalWindow := meta.Source == "local_api" && !opts.RuntimeOnly
-			if !useLocalWindow {
+			useLocalWindow := meta.Source == "local_api" && opts.allowsLocalAPI()
+			if !useLocalWindow && !opts.RuntimeOnly {
 				if f, _, hit := c.openLocalOutputCacheFileChecked(meta.ID, meta.Size, meta.SHA256); hit {
 					_ = f.Close()
 					useLocalWindow = true
@@ -787,7 +791,7 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 	}
 
 	// Fast path 0: serve directly from local official-API output file on disk (<1ms).
-	if meta.Source == "local_api" && !opts.RuntimeOnly {
+	if meta.Source == "local_api" && opts.allowsLocalAPI() {
 		if f, actualSize, ok := c.openLocalAPIOutputFile(meta.ID); ok {
 			defer f.Close()
 			if actualSize > 0 {
@@ -801,10 +805,13 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 	}
 
 	// Fast path: serve directly from verified local persistent LRU disk cache (<1ms).
-	if f, _, hit := c.openLocalOutputCacheFileChecked(meta.ID, meta.Size, meta.SHA256); hit {
-		defer f.Close()
-		c.serveOutputMediaFromFile(rw, r, meta, f, rawRange, start, end, isRange)
-		return
+	// Guest RuntimeOnly requests never read or populate host disk output-cache.
+	if !opts.RuntimeOnly {
+		if f, _, hit := c.openLocalOutputCacheFileChecked(meta.ID, meta.Size, meta.SHA256); hit {
+			defer f.Close()
+			c.serveOutputMediaFromFile(rw, r, meta, f, rawRange, start, end, isRange)
+			return
+		}
 	}
 
 	if meta.Source == "drive" && !opts.RuntimeOnly {
@@ -897,7 +904,7 @@ func (c *ColabOneController) ServeOutputMediaHTTPWithOptions(
 	if !opts.RuntimeOnly {
 		smallSyncRangeCacheThreshold = c.outputRangeCacheMinFileSize()
 	}
-	if c.canCacheOutputSize(meta.Size) && (!isRange || meta.Size <= smallSyncRangeCacheThreshold) {
+	if !opts.RuntimeOnly && c.canCacheOutputSize(meta.Size) && (!isRange || meta.Size <= smallSyncRangeCacheThreshold) {
 		f, _, hit, cacheErr := c.ensureOutputCached(ctx, meta, "runtime")
 		if hit {
 			defer f.Close()
@@ -1235,7 +1242,7 @@ func (c *ColabOneController) StreamOutputMediaToWriter(
 	}
 
 	// Fast path 0: stream directly from local official-API output file on disk.
-	if meta.Source == "local_api" && !opts.RuntimeOnly {
+	if meta.Source == "local_api" && opts.allowsLocalAPI() {
 		f, actualSize, ok := c.openLocalAPIOutputFile(meta.ID)
 		if !ok {
 			return meta, sanitizeOutputMediaError(ErrNotFound, opts)
@@ -1253,17 +1260,20 @@ func (c *ColabOneController) StreamOutputMediaToWriter(
 	}
 
 	// Fast path: stream directly from verified local persistent LRU disk cache.
-	if f, entry, hit := c.openLocalOutputCacheFileChecked(meta.ID, meta.Size, meta.SHA256); hit {
-		defer f.Close()
-		if entry != nil && entry.Size > 0 {
-			meta.Size = entry.Size
+	// Guest RuntimeOnly requests never read or populate host disk output-cache.
+	if !opts.RuntimeOnly {
+		if f, entry, hit := c.openLocalOutputCacheFileChecked(meta.ID, meta.Size, meta.SHA256); hit {
+			defer f.Close()
+			if entry != nil && entry.Size > 0 {
+				meta.Size = entry.Size
+			}
+			if destErr, readErr := copyCacheFileToWriter(ctx, f, w, meta, meta.Size); destErr != nil {
+				return meta, destErr
+			} else if readErr != nil {
+				return meta, sanitizeOutputMediaError(readErr, opts)
+			}
+			return meta, nil
 		}
-		if destErr, readErr := copyCacheFileToWriter(ctx, f, w, meta, meta.Size); destErr != nil {
-			return meta, destErr
-		} else if readErr != nil {
-			return meta, sanitizeOutputMediaError(readErr, opts)
-		}
-		return meta, nil
 	}
 
 	if meta.Source == "drive" && !opts.RuntimeOnly {
@@ -1334,7 +1344,7 @@ func (c *ColabOneController) StreamOutputMediaToWriter(
 		return meta, sanitizeOutputMediaError(streamErr, opts)
 	}
 
-	if c.canCacheOutputSize(meta.Size) {
+	if !opts.RuntimeOnly && c.canCacheOutputSize(meta.Size) {
 		f, entry, hit, cacheErr := c.ensureOutputCached(ctx, meta, "runtime")
 		if hit {
 			defer f.Close()

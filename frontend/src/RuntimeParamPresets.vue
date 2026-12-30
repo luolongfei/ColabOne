@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, watch } from "vue";
 import { t } from "./i18n";
 import {
   Alert as AAlert,
@@ -38,6 +38,8 @@ import type {
   RuntimeStatus,
 } from "./types";
 
+let runtimeParamPresetsUid = 0;
+
 const props = defineProps<{
   contextLength: number;
   temperature: number;
@@ -63,6 +65,8 @@ const emit = defineEmits<{
   "update:kvCacheMode": [ColabOneKvCacheChoice];
   "update:parallelSlots": [number];
 }>();
+
+const fieldIdPrefix = `co-rpm-${++runtimeParamPresetsUid}`;
 
 const engineRecommendation = computed(() => {
   if (!props.modelInput) return null;
@@ -273,8 +277,12 @@ const specOptions = computed(() => {
   const rec = engineRecommendation.value;
   const eff = rec?.effective_engine;
   const autoMode = rec?.speculative_mode || "off";
-  const dflashDisabled = eff === "llama_cpp" || eff === "strata";
-  const mtpDisabled = eff === "strata";
+  const dflashUnsupportedByEngine = eff === "llama_cpp" || eff === "strata";
+  const dflashUnsupportedByModel = Boolean(rec && !rec.model_profile.has_dflash2_drafter);
+  const dflashDisabled = dflashUnsupportedByEngine || dflashUnsupportedByModel;
+  const mtpUnsupportedByEngine = eff === "strata";
+  const mtpUnsupportedByModel = Boolean(rec && !rec.model_profile.has_native_mtp);
+  const mtpDisabled = mtpUnsupportedByEngine || mtpUnsupportedByModel;
   return [
     {
       value: "auto" as ColabOneSpeculativeChoice,
@@ -287,17 +295,21 @@ const specOptions = computed(() => {
     {
       value: "dflash2" as ColabOneSpeculativeChoice,
       label: t("models.specOptionDflash2"),
-      subtitle: dflashDisabled
+      subtitle: dflashUnsupportedByEngine
         ? t("models.specOptDflash2UnavailableSub")
-        : t("models.specOptDflash2Sub"),
+        : dflashUnsupportedByModel
+          ? t("models.pickerUnavailable")
+          : t("models.specOptDflash2Sub"),
       disabled: dflashDisabled,
     },
     {
       value: "mtp" as ColabOneSpeculativeChoice,
       label: t("models.specOptionMtp"),
-      subtitle: mtpDisabled
+      subtitle: mtpUnsupportedByEngine
         ? t("models.specOptMtpUnavailableSub")
-        : t("models.specOptMtpSub"),
+        : mtpUnsupportedByModel
+          ? t("models.pickerUnavailable")
+          : t("models.specOptMtpSub"),
       disabled: mtpDisabled,
     },
     {
@@ -424,10 +436,29 @@ function formatCtxKLabel(ctx: number): string {
 }
 
 function sanitizeOptionsForEngine(nextEngine: ColabOneEngineChoice) {
-  if (nextEngine === "llama_cpp") {
-    if (props.speculativeMode === "dflash2") {
-      emit("update:speculativeMode", "auto");
-    }
+  const rec = engineRecommendation.value;
+  const resolvedEngine =
+    nextEngine === "auto"
+      ? autoEngineRecommendation.value?.recommended_engine ??
+        rec?.effective_engine
+      : nextEngine;
+  if (!resolvedEngine) return;
+
+  if (
+    props.speculativeMode === "dflash2" &&
+    (resolvedEngine === "llama_cpp" ||
+      resolvedEngine === "strata" ||
+      (rec && !rec.model_profile.has_dflash2_drafter))
+  ) {
+    emit("update:speculativeMode", "auto");
+  } else if (
+    props.speculativeMode === "mtp" &&
+    (resolvedEngine === "strata" || (rec && !rec.model_profile.has_native_mtp))
+  ) {
+    emit("update:speculativeMode", "auto");
+  }
+
+  if (resolvedEngine === "llama_cpp" || resolvedEngine === "strata") {
     if (
       props.kvCacheMode === "seal4" ||
       props.kvCacheMode === "seal3" ||
@@ -435,22 +466,11 @@ function sanitizeOptionsForEngine(nextEngine: ColabOneEngineChoice) {
     ) {
       emit("update:kvCacheMode", "auto");
     }
-  } else if (nextEngine === "strata") {
-    if (props.speculativeMode === "dflash2" || props.speculativeMode === "mtp") {
-      emit("update:speculativeMode", "auto");
-    }
-    if (
-      props.kvCacheMode === "seal4" ||
-      props.kvCacheMode === "seal3" ||
-      props.kvCacheMode === "seal2"
-    ) {
-      emit("update:kvCacheMode", "auto");
-    }
-  } else if (nextEngine === "seppia") {
+  } else if (resolvedEngine === "seppia") {
     if (props.kvCacheMode === "q4_0") {
       emit("update:kvCacheMode", "auto");
     }
-  } else if (nextEngine === "sglang") {
+  } else if (resolvedEngine === "sglang") {
     if (
       props.kvCacheMode === "seal4" ||
       props.kvCacheMode === "seal3" ||
@@ -460,12 +480,13 @@ function sanitizeOptionsForEngine(nextEngine: ColabOneEngineChoice) {
       emit("update:kvCacheMode", "auto");
     }
   }
+
   const curParallel = Number(props.parallelSlots ?? 0);
   if (curParallel > 0) {
     const nextMax =
-      nextEngine === "strata"
+      resolvedEngine === "strata"
         ? 1
-        : nextEngine === "llama_cpp"
+        : resolvedEngine === "llama_cpp"
           ? 32
           : 64;
     if (curParallel > nextMax) {
@@ -473,6 +494,19 @@ function sanitizeOptionsForEngine(nextEngine: ColabOneEngineChoice) {
     }
   }
 }
+
+watch(
+  () => [
+    engineRecommendation.value?.effective_engine,
+    engineRecommendation.value?.model_profile.has_native_mtp,
+    engineRecommendation.value?.model_profile.has_dflash2_drafter,
+  ] as const,
+  ([eff]) => {
+    if (eff && props.engine !== undefined) {
+      sanitizeOptionsForEngine(eff);
+    }
+  },
+);
 
 function onEngineChange(raw: unknown) {
   const val = String(raw || "auto") as ColabOneEngineChoice;
@@ -645,8 +679,9 @@ function setTemp(raw: unknown) {
 <template>
   <div class="co-param-presets-panel" :aria-label="t('models.paramPanelAria')">
     <div v-if="allowCustomName" class="co-param-name-row">
-      <label class="co-param-field-label">{{ t("models.paramDisplayName") }}</label>
+      <label class="co-param-field-label" :for="`${fieldIdPrefix}-name`">{{ t("models.paramDisplayName") }}</label>
       <AInput
+        :id="`${fieldIdPrefix}-name`"
         :value="customName || ''"
         size="small"
         :placeholder="customNamePlaceholder || t('models.paramDisplayNamePlaceholder')"
@@ -863,7 +898,7 @@ function setTemp(raw: unknown) {
       <div v-if="engine !== undefined" class="co-engine-controls-grid">
         <div class="co-engine-control-item">
           <div class="co-engine-control-label-row">
-            <label class="co-engine-control-label">{{ t("models.engineFieldLabel") }}</label>
+            <label class="co-engine-control-label" :for="`${fieldIdPrefix}-engine`">{{ t("models.engineFieldLabel") }}</label>
             <ColabOneHelpBadge
               :title="t('models.engineHelpTitle')"
               :content="t('models.engineHelpContent')"
@@ -874,7 +909,9 @@ function setTemp(raw: unknown) {
             />
           </div>
           <ASelect
+            :id="`${fieldIdPrefix}-engine`"
             :value="engineSelectValue"
+            :aria-label="t('models.engineFieldLabel')"
             size="small"
             class="co-engine-select"
             option-label-prop="label"
@@ -911,7 +948,7 @@ function setTemp(raw: unknown) {
 
         <div class="co-engine-control-item">
           <div class="co-engine-control-label-row">
-            <label class="co-engine-control-label">{{ t("models.specFieldLabel") }}</label>
+            <label class="co-engine-control-label" :for="`${fieldIdPrefix}-spec`">{{ t("models.specFieldLabel") }}</label>
             <ColabOneHelpBadge
               :title="t('models.specHelpTitle')"
               :content="t('models.specHelpContent')"
@@ -922,7 +959,9 @@ function setTemp(raw: unknown) {
             />
           </div>
           <ASelect
+            :id="`${fieldIdPrefix}-spec`"
             :value="specSelectValue"
+            :aria-label="t('models.specFieldLabel')"
             size="small"
             class="co-engine-select"
             option-label-prop="label"
@@ -950,7 +989,7 @@ function setTemp(raw: unknown) {
 
         <div class="co-engine-control-item">
           <div class="co-engine-control-label-row">
-            <label class="co-engine-control-label">{{ t("models.kvFieldLabel") }}</label>
+            <label class="co-engine-control-label" :for="`${fieldIdPrefix}-kv`">{{ t("models.kvFieldLabel") }}</label>
             <ColabOneHelpBadge
               :title="t('models.kvHelpTitle')"
               :content="t('models.kvHelpContent')"
@@ -961,7 +1000,9 @@ function setTemp(raw: unknown) {
             />
           </div>
           <ASelect
+            :id="`${fieldIdPrefix}-kv`"
             :value="kvSelectValue"
+            :aria-label="t('models.kvFieldLabel')"
             size="small"
             class="co-engine-select"
             option-label-prop="label"
@@ -988,7 +1029,7 @@ function setTemp(raw: unknown) {
 
         <div class="co-engine-control-item">
           <div class="co-engine-control-label-row">
-            <label class="co-engine-control-label">{{ t("models.parallelFieldLabel") }}</label>
+            <label class="co-engine-control-label" :for="`${fieldIdPrefix}-parallel`">{{ t("models.parallelFieldLabel") }}</label>
             <ColabOneHelpBadge
               :title="t('models.parallelHelpTitle')"
               :content="t('models.parallelHelpContent')"
@@ -999,7 +1040,9 @@ function setTemp(raw: unknown) {
             />
           </div>
           <ASelect
+            :id="`${fieldIdPrefix}-parallel`"
             :value="parallelSelectValue"
+            :aria-label="t('models.parallelFieldLabel')"
             size="small"
             class="co-engine-select"
             option-label-prop="label"
@@ -1124,6 +1167,7 @@ function setTemp(raw: unknown) {
         :min="0"
         :max="2"
         :step="0.1"
+        :aria-label="t('models.paramTemperature')"
         @update:value="setTemp"
       />
       <div class="co-temp-scale">
@@ -1245,9 +1289,18 @@ function setTemp(raw: unknown) {
   background: var(--co-soft-hover);
 }
 
+.co-preset-card:focus-visible {
+  outline: 2px solid var(--co-focus);
+  outline-offset: 2px;
+}
+
 .co-preset-card.active {
   border-color: var(--co-accent);
   background: var(--co-selected);
+}
+
+.co-preset-card.active .co-preset-summary {
+  color: var(--co-secondary-text);
 }
 
 .co-preset-card.active :deep(.ant-tag-blue) {

@@ -167,7 +167,7 @@ def test_real_catalog_longcat_native_flagship_and_infinitetalk_p0_contract():
     assert longcat.pipeline.kind == "digital_human"
     assert longcat.pipeline.video_backend == "longcat_avatar_native"
     assert longcat.commercial_ok is False
-    assert longcat.license == "MIT / Apache-2.0"
+    assert longcat.license == "Multi-Model Non-Commercial / MIT / Apache-2.0"
     assert longcat.license_notice.strip() != ""
     assert "非商用" in longcat.license_notice
     assert longcat.min_vram_mib == 49152
@@ -8097,6 +8097,77 @@ def test_longcat_optional_onnxruntime_vsr_pins_dynamic_timeout_and_weight_reclam
     assert (wdir / "seedvr2" / "seedvr2_ema_7b_sharp_fp16.safetensors").exists()
     assert not (wdir / "seedvr2" / "seedvr2_ema_7b_fp16.safetensors").exists()
     assert not (wdir / "flashvsr_plus").exists()
+
+
+def test_reclaim_unused_seedvr2_variant_keeps_weights_marker_valid(tmp_path: Path, monkeypatch):
+    """A09-5: Evicting one SeedVR2 DiT updates .colabone-weights.json so the kept variant remains valid."""
+    import shutil
+    import types
+    from server.avatar_engines import (
+        COLABONE_SEEDVR2_HF_REPO,
+        COLABONE_SEEDVR2_HF_REV,
+        vsr_engine_allow_patterns,
+    )
+
+    mgr = ColabOneAvatarEngineManager(tmp_path / "remote")
+    seedvr2_dir = mgr.weights_dir / "seedvr2"
+    seedvr2_dir.mkdir(parents=True, exist_ok=True)
+    vae_file = seedvr2_dir / "ema_vae_fp16.safetensors"
+    dit_std = seedvr2_dir / "seedvr2_ema_7b_fp16.safetensors"
+    dit_sharp = seedvr2_dir / "seedvr2_ema_7b_sharp_fp16.safetensors"
+    vae_file.write_bytes(b"V" * 2048)
+    dit_std.write_bytes(b"S" * 4096)
+    dit_sharp.write_bytes(b"H" * 4096)
+
+    _, _, std_patterns = vsr_engine_allow_patterns("seedvr2_7b")
+    _, _, sharp_patterns = vsr_engine_allow_patterns("seedvr2_7b_sharp")
+    combined_patterns = sorted(set(std_patterns) | set(sharp_patterns))
+    marker = seedvr2_dir / ".colabone-weights.json"
+    marker.write_text(
+        json.dumps(
+            {
+                "repo_id": COLABONE_SEEDVR2_HF_REPO,
+                "revision": COLABONE_SEEDVR2_HF_REV,
+                "downloaded_patterns": combined_patterns,
+                "file_sizes": {
+                    "ema_vae_fp16.safetensors": 2048,
+                    "seedvr2_ema_7b_fp16.safetensors": 4096,
+                    "seedvr2_ema_7b_sharp_fp16.safetensors": 4096,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    calls = {"n": 0}
+
+    def _low_then_ok(_path):
+        calls["n"] += 1
+        free = 1 * 1024**3 if calls["n"] <= 1 else 100 * 1024**3
+        return types.SimpleNamespace(total=200 * 1024**3, used=200 * 1024**3 - free, free=free)
+
+    monkeypatch.setattr(shutil, "disk_usage", _low_then_ok)
+    freed = mgr.reclaim_unused_weights(
+        required_free_bytes=50 * 1024**3,
+        keep_longcat=True,
+        keep_upscale_mode="seedvr2_7b_sharp",
+    )
+    assert freed > 0
+    assert not dit_std.exists()
+    assert dit_sharp.exists()
+    assert mgr._weights_marker_valid(
+        seedvr2_dir,
+        repo_id=COLABONE_SEEDVR2_HF_REPO,
+        revision=COLABONE_SEEDVR2_HF_REV,
+        required_patterns=sharp_patterns,
+    ) is True
+    assert mgr._weights_marker_valid(
+        seedvr2_dir,
+        repo_id=COLABONE_SEEDVR2_HF_REPO,
+        revision=COLABONE_SEEDVR2_HF_REV,
+        required_patterns=std_patterns,
+    ) is False
+
 
 
 

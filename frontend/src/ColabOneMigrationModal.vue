@@ -513,6 +513,18 @@ function libraryCompactText(mod: ColabOneMigrationModuleSummary): string {
   }
   return parts.join(" · ");
 }
+
+function cuUsageCompactText(mod: ColabOneMigrationModuleSummary): string {
+  const days = mod.cu_usage?.day_count || 0;
+  if (days > 0) {
+    return t("migration.summaryCuDays", { days });
+  }
+  const accounts = mod.cu_usage?.account_count || 0;
+  if (accounts > 0) {
+    return t("migration.summaryConfiguredCount", { count: accounts });
+  }
+  return t("migration.summaryEmpty");
+}
 </script>
 
 <template>
@@ -681,13 +693,7 @@ function libraryCompactText(mod: ColabOneMigrationModuleSummary): string {
                 <!-- CU Usage summary -->
                 <template v-else-if="mod.id === 'cu_usage'">
                   <span class="co-mig-meta-text">
-                    {{
-                      (mod.cu_usage?.day_count || 0) > 0
-                        ? t("migration.summaryCuDays", {
-                            days: mod.cu_usage?.day_count || 0,
-                          })
-                        : t("migration.summaryEmpty")
-                    }}
+                    {{ cuUsageCompactText(mod) }}
                   </span>
                 </template>
                 <!-- Workflow drafts summary -->
@@ -971,13 +977,7 @@ function libraryCompactText(mod: ColabOneMigrationModuleSummary): string {
                 </template>
                 <template v-else-if="mod.id === 'cu_usage'">
                   <span class="co-mig-meta-text">
-                    {{
-                      (mod.cu_usage?.day_count || 0) > 0
-                        ? t("migration.summaryCuDays", {
-                            days: mod.cu_usage?.day_count || 0,
-                          })
-                        : t("migration.summaryEmpty")
-                    }}
+                    {{ cuUsageCompactText(mod) }}
                   </span>
                 </template>
                 <template v-else-if="mod.id === 'workflow_drafts'">

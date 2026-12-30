@@ -913,3 +913,167 @@ def test_aligner_handles_heavy_cjk_punctuation_and_silent_cutaway_emits_no_empty
     )
     assert len(recs) == 1
     assert recs[0]["kind"] == "video"
+
+
+def _sim_ffmpeg_av_get_token(text: str, stop_chars: str) -> tuple[str, str]:
+    """Faithful simulation of FFmpeg av_get_token (Level 1 / Level 2 parser)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n and text[i] not in stop_chars:
+        ch = text[i]
+        if ch == "'":
+            i += 1
+            while i < n and text[i] != "'":
+                out.append(text[i])
+                i += 1
+            if i < n and text[i] == "'":
+                i += 1
+        elif ch == "\\":
+            i += 1
+            if i < n:
+                out.append(text[i])
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), text[i:]
+
+
+def test_ffmpeg_ass_filter_escaping_handles_apostrophe_equals_and_delimiters():
+    from server.short_drama_subtitles import _escape_ffmpeg_filter_path, build_colabone_ass_burn_vf
+
+    tricky_ass = Path(r"/Users/o'neil/ep=1,take;2[final]:v1/sub.ass")
+    tricky_fonts = Path(r"/Users/o'neil/fonts=a,b;c[0]:d")
+    vf = build_colabone_ass_burn_vf(tricky_ass, tricky_fonts)
+    assert vf.startswith("ass=filename=")
+    assert ":fontsdir=" in vf
+    # Must NOT wrap values in single quotes containing backslash-escaped apostrophes.
+    assert "ass='" not in vf and "fontsdir='" not in vf
+
+    # Simulate FFmpeg Level-1 (graphparser) then Level-2 (av_opt_set_from_string).
+    filter_name, rest = _sim_ffmpeg_av_get_token(vf, "=,;[\n")
+    assert filter_name == "ass" and rest.startswith("=")
+    l1_args, trailing = _sim_ffmpeg_av_get_token(rest[1:], ",;[\n")
+    assert trailing == ""
+
+    key1, rem = _sim_ffmpeg_av_get_token(l1_args, "=:")
+    assert key1 == "filename" and rem.startswith("=")
+    val1, rem = _sim_ffmpeg_av_get_token(rem[1:], ":")
+    assert rem.startswith(":")
+    key2, rem = _sim_ffmpeg_av_get_token(rem[1:], "=:")
+    assert key2 == "fontsdir" and rem.startswith("=")
+    val2, rem = _sim_ffmpeg_av_get_token(rem[1:], ":")
+    assert rem == ""
+
+    assert val1 == str(tricky_ass).replace("\\", "/")
+    assert val2 == str(tricky_fonts).replace("\\", "/")
+    assert _escape_ffmpeg_filter_path(Path("C:\\o'neil\\a=b\\sub.ass")).startswith("C\\\\:/")
+
+
+def test_karaoke_fill_cumulative_centisecond_tracking_prevents_drift():
+    import re
+
+    # 20 consecutive 44 ms words = 880 ms total; independent per-word rounding would emit 20*4 = 80 cs (-80 ms drift).
+    words_44 = [
+        ColabOneDramaSubtitleWord(text="字", start_ms=i * 44, end_ms=(i + 1) * 44)
+        for i in range(20)
+    ]
+    cue_44 = ColabOneDramaSubtitleCue(
+        id="c44", shot_id="s1", speaker="甲", text="字" * 20, start_ms=0, end_ms=880, language="zh", words=words_44,
+    )
+    ass_44 = colabone_build_drama_ass(
+        [cue_44], ColabOneDramaSubtitleStyle(highlight_mode="karaoke_fill"),
+        width=1920, height=1080, font_family="Studio",
+    )
+    ev_44 = next(ln for ln in ass_44.splitlines() if ln.startswith("Dialogue:"))
+    kf_44 = [int(v) for v in re.findall(r"\\kf(\d+)", ev_44)]
+    assert len(kf_44) == 20
+    assert sum(kf_44) == 88
+
+    # 20 consecutive 45 ms words = 900 ms total; independent rounding would emit 20*5 = 100 cs (+100 ms drift).
+    words_45 = [
+        ColabOneDramaSubtitleWord(text="词", start_ms=i * 45, end_ms=(i + 1) * 45)
+        for i in range(20)
+    ]
+    cue_45 = ColabOneDramaSubtitleCue(
+        id="c45", shot_id="s1", speaker="甲", text="词" * 20, start_ms=0, end_ms=900, language="zh", words=words_45,
+    )
+    ass_45 = colabone_build_drama_ass(
+        [cue_45], ColabOneDramaSubtitleStyle(highlight_mode="karaoke_fill"),
+        width=1920, height=1080, font_family="Studio",
+    )
+    ev_45 = next(ln for ln in ass_45.splitlines() if ln.startswith("Dialogue:"))
+    kf_45 = [int(v) for v in re.findall(r"\\kf(\d+)", ev_45)]
+    assert len(kf_45) == 20
+    assert sum(kf_45) == 90
+
+
+def test_dense_fallback_and_near_end_cues_never_invert_or_bleed_across_shots(tmp_path, monkeypatch):
+    from server.short_drama_align import colabone_drama_estimate_shot_words
+
+    # 1. Dense 60-char speech in a 2-second shot must never saturate w_cursor or invert/drop trailing cues.
+    dense_text = "这是一段语速非常快的密集台词需要切分成多个字幕块并且绝对不能在镜头末尾发生反转丢弃或者越界溢出到下一镜"
+    ep = _base_episode(
+        subtitles={"mode": "auto", "style": {"max_chars_per_line": 10}},
+        dialogues=[{"speaker_name": "林岚", "text_primary": dense_text, "language": "zh", "emotion_prompt": ""}],
+    )
+    ep["shots"][0]["duration_seconds"] = 2
+    ep["shots"].append({
+        **ep["shots"][0],
+        "shot_id": "s2",
+        "dialogues": [{"speaker_name": "周延", "text_primary": "第二镜紧接着开口不能重叠", "language": "zh", "emotion_prompt": ""}],
+    })
+    spec, _ = colabone_short_drama_request(
+        WorkflowRunRequest(
+            workflow_id="short-drama-h3",
+            overrides={"pipeline.episode_json": json.dumps(ep, ensure_ascii=False)},
+        )
+    )
+    groups = colabone_drama_estimate_shot_words(spec.shots[0])
+    cues = colabone_drama_segment_shot_cues("s1", 0, 2000, groups, max_chars_per_line=10)
+    assert len(cues) >= 5
+    for idx, cue in enumerate(cues):
+        assert 0 <= cue.start_ms < cue.end_ms <= 2000
+        if idx > 0:
+            assert cue.start_ms >= cues[idx - 1].end_ms
+    # Zero dropped cues when building SRT.
+    srt = colabone_build_drama_srt(cues)
+    assert srt.count("-->") == len(cues)
+
+    # 2. Multi-shot alignment with overlapping near-EOF timestamps keeps strict cross-shot monotonicity.
+    clip1, clip2 = tmp_path / "c1.mp4", tmp_path / "c2.mp4"
+    clip1.write_bytes(b"clip1")
+    clip2.write_bytes(b"clip2")
+    monkeypatch.setattr(
+        "server.short_drama_align._extract_shot_wav",
+        lambda _t, _f, _c, dst: dst.write_bytes(b"RIFF") and dst,
+    )
+
+    def near_end_runner(_task, _model_dir, jobs, _work):
+        out = {}
+        for j in jobs:
+            chars = [c for c in j["text"] if c.isalnum()]
+            # Deliberately pile every token into the last 30 ms of the 2000 ms shot.
+            out[j["key"]] = [{"text": c, "start_ms": 1975, "end_ms": 1995} for c in chars]
+        return out
+
+    work_dir = tmp_path / "work_dense"
+    work_dir.mkdir()
+    all_cues, _ = colabone_drama_align_shots(
+        None,
+        "ffmpeg",
+        spec,
+        [clip1, clip2],
+        cache_dir=tmp_path / "cache_dense",
+        models_dir=tmp_path / "models_dense",
+        work=work_dir,
+        align_runner=near_end_runner,
+    )
+    assert all_cues
+    for idx, cue in enumerate(all_cues):
+        assert 0 <= cue.start_ms < cue.end_ms <= 4000
+        if idx > 0:
+            assert cue.start_ms >= all_cues[idx - 1].end_ms
+    assert all(c.end_ms <= 2000 for c in all_cues if c.shot_id == "s1")
+    assert all(c.start_ms >= 2000 for c in all_cues if c.shot_id == "s2")

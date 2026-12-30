@@ -1,4 +1,5 @@
 import { t, tb } from "./i18n";
+import { findColabOneModelLifecycleTask } from "./modelLibrary";
 import {
   COLABONE_DEFAULT_GPU,
   type ModelSpec,
@@ -201,7 +202,7 @@ export const COLABONE_STATIC_GPU_TARGETS: readonly ColabOneGpuTarget[] = [
       return `${t("models.compatGpuG4Sub")} · ${t("models.compatGpuDiskApprox", { gb: 195 })}`;
     },
     vramGb: 96,
-    vramMib: 96 * 1024,
+    vramMib: 97887,
     hostRamGb: 170,
     diskFreeGb: 195,
     diskTotalGb: 235,
@@ -214,7 +215,7 @@ export const COLABONE_STATIC_GPU_TARGETS: readonly ColabOneGpuTarget[] = [
       return `${t("models.compatGpuH100Sub")} · ${t("models.compatGpuDiskApprox", { gb: 195 })}`;
     },
     vramGb: 80,
-    vramMib: 80 * 1024,
+    vramMib: 81559,
     hostRamGb: 165,
     diskFreeGb: 195,
     diskTotalGb: 235,
@@ -253,7 +254,7 @@ export const COLABONE_STATIC_GPU_TARGETS: readonly ColabOneGpuTarget[] = [
       return `${t("models.compatGpuL4Sub")} · ${t("models.compatGpuDiskApprox", { gb: 195 })}`;
     },
     vramGb: 24,
-    vramMib: 24 * 1024,
+    vramMib: 23034,
     hostRamGb: 53,
     diskFreeGb: 195,
     diskTotalGb: 235,
@@ -266,7 +267,7 @@ export const COLABONE_STATIC_GPU_TARGETS: readonly ColabOneGpuTarget[] = [
       return `${t("models.compatGpuT4Sub")} · ${t("models.compatGpuDiskApprox", { gb: 75 })}`;
     },
     vramGb: 16,
-    vramMib: 16 * 1024,
+    vramMib: 15360,
     hostRamGb: 13,
     diskFreeGb: 75,
     diskTotalGb: 112,
@@ -784,11 +785,11 @@ export function recommendColabOneMinGpu(
     label: string;
     maxMib: number;
   }[] = [
-    { id: "T4", label: "T4 16G", maxMib: 16 * 1024 * 0.98 },
-    { id: "L4", label: "L4 24G", maxMib: 24 * 1024 * 0.98 },
-    { id: "A100_40", label: "A100 40G", maxMib: 40 * 1024 * 0.98 },
-    { id: "A100_80", label: "H100 / A100 80G", maxMib: 80 * 1024 * 0.98 },
-    { id: "G4", label: "G4 96G", maxMib: 96 * 1024 * 0.98 },
+    { id: "T4", label: "T4 16G", maxMib: 15360 * 0.98 },
+    { id: "L4", label: "L4 24G", maxMib: 23034 * 0.98 },
+    { id: "A100_40", label: "A100 40G", maxMib: 40960 * 0.98 },
+    { id: "A100_80", label: "H100 / A100 80G", maxMib: 81559 * 0.98 },
+    { id: "G4", label: "G4 96G", maxMib: 97887 * 0.98 },
   ];
   for (const tier of tiers) {
     if (estimatedVramMib <= tier.maxMib) {
@@ -870,7 +871,8 @@ export function evaluateColabOneVramFit(
     };
   }
 
-  const rawOverflowGb = estimatedVramGb - targetGpu.vramGb;
+  const usableVramGb = targetGpu.vramMib / 1024;
+  const rawOverflowGb = estimatedVramGb - usableVramGb;
   const overflowGb = rawOverflowGb > 0.1 ? Math.max(0.5, rawOverflowGb) : 0;
   const overflowMinGpuLabel =
     minGpu.id === "OVER_96G" && targetGpu.vramGb > 96
@@ -905,7 +907,7 @@ export function evaluateColabOneVramFit(
     Number.isFinite(hostTableGb) && hostTableGb > 0 ? hostTableGb : 0;
   const usableRamGb = Math.max(8, targetGpu.hostRamGb * 0.85);
   const fitsHybridRam =
-    estimatedVramGb <= targetGpu.vramGb + usableRamGb &&
+    estimatedVramGb <= usableVramGb + usableRamGb &&
     overflowGb + safeHostTableGb <= usableRamGb;
   if (fitsHybridRam) {
     const heavyRatioOverflow = overflowGb > targetGpu.vramGb * 0.5;
@@ -2155,9 +2157,7 @@ export function evaluateColabOneModelDiskFit(
   const runningTask =
     runtime.state === "stopped"
       ? undefined
-      : runtime.tasks?.find(
-          (item) => item.state === "running" && item.model_id === model.id,
-        );
+      : findColabOneModelLifecycleTask(runtime.tasks, model.id);
   const downloadTask =
     runningTask?.kind === "download" ? runningTask : undefined;
   const taskTotal =

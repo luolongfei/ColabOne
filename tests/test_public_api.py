@@ -6014,6 +6014,541 @@ def test_public_api_dedicated_per_slot_kv_disables_shared_pool_budget_queueing(g
         gateway._release_slot_ticket(u1)
 
 
+def test_reasoning_content_compaction_tokenize_and_chat_normalization():
+    from server.openai_compat import (
+        estimate_messages_tokens,
+        normalize_chat_request,
+        prune_older_tool_outputs_with_stats,
+        truncate_messages_to_budget,
+    )
+    from server.public_api import _serialize_payload_for_tokenize
+
+    # 1. normalize_chat_request preserves reasoning_content (and fallback reasoning)
+    #    as well as assistant name even when tool_calls are present.
+    _, _, payload_tc = normalize_chat_request(
+        {
+            "model": "test-model",
+            "messages": [
+                {"role": "user", "content": "Inspect main.py"},
+                {
+                    "role": "assistant",
+                    "name": "planner",
+                    "content": None,
+                    "reasoning_content": "Let me inspect main.py first.",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "read_file", "arguments": '{"path":"main.py"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "print(1)"},
+                {
+                    "role": "assistant",
+                    "name": "planner",
+                    "content": "Done.",
+                    "reasoning": "Fallback reasoning field.",
+                },
+            ],
+        }
+    )
+    a1 = payload_tc["messages"][1]
+    assert a1["reasoning_content"] == "Let me inspect main.py first."
+    assert a1["name"] == "planner"
+    a2 = payload_tc["messages"][3]
+    assert a2["reasoning_content"] == "Fallback reasoning field."
+    assert a2["name"] == "planner"
+
+    # 2. _serialize_payload_for_tokenize includes reasoning_content.
+    big_reasoning = "thinking-step " * 6000
+    serialized, _ = _serialize_payload_for_tokenize(
+        [{"role": "assistant", "content": "ok", "reasoning_content": big_reasoning}],
+        None,
+    )
+    assert big_reasoning in serialized
+
+    # 3. Stage 1 strips reasoning_content from older turns (including turns with tool_calls)
+    #    while preserving reasoning_content on the newest turn.
+    msgs_stage1 = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "turn 1"},
+        {
+            "role": "assistant",
+            "content": "ans 1",
+            "reasoning_content": "old-thought " * 200,
+            "tool_calls": [
+                {
+                    "id": "call_old",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_old", "content": "file content"},
+        {"role": "user", "content": "turn 2"},
+        {"role": "assistant", "content": "ans 2", "reasoning_content": "recent-thought"},
+    ]
+    pruned_s1, changed_s1, _ = prune_older_tool_outputs_with_stats(
+        msgs_stage1, None, target_tokens=120
+    )
+    assert changed_s1 is True
+    assert "reasoning_content" not in pruned_s1[2]
+    assert pruned_s1[-1]["reasoning_content"] == "recent-thought"
+
+    # 4. Stage 3 safety clamp drops huge reasoning_content first and preserves content intact.
+    msgs_stage3 = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "latest user prompt"},
+        {
+            "role": "assistant",
+            "content": "concise final answer",
+            "reasoning_content": big_reasoning,
+        },
+    ]
+    assert estimate_messages_tokens(msgs_stage3, None) > 10000
+    clamped, changed_s3 = truncate_messages_to_budget(msgs_stage3, None, target_tokens=1000)
+    assert changed_s3 is True
+    assert estimate_messages_tokens(clamped, None) <= 1000
+    assert all("reasoning_content" not in m for m in clamped)
+    assert any(m.get("content") == "concise final answer" for m in clamped)
+
+
+def test_responses_stream_translator_interleaved_phases_and_call_id_lock():
+    from server.openai_compat import ColabOneResponsesStreamTranslator
+
+    def _parse_sse(raw_events: list[bytes]) -> list[tuple[str, dict]]:
+        out: list[tuple[str, dict]] = []
+        for raw in raw_events:
+            text = raw.decode("utf-8")
+            ev_name = ""
+            ev_data = {}
+            for ln in text.splitlines():
+                if ln.startswith("event:"):
+                    ev_name = ln[6:].strip()
+                elif ln.startswith("data:"):
+                    ev_data = json.loads(ln[5:].strip())
+            out.append((ev_name, ev_data))
+        return out
+
+    spec = {"model": "test-model", "include": [], "custom_tool_names": set(), "tool_map": {}}
+    tr = ColabOneResponsesStreamTranslator(spec)
+    raw: list[bytes] = []
+    raw.extend(tr.start())
+    # Interleaved: text then reasoning must close the open message first.
+    raw.extend(tr.feed_chunk({"choices": [{"delta": {"content": "hello"}}]}))
+    raw.extend(tr.feed_chunk({"choices": [{"delta": {"reasoning_content": "hmm"}}]}))
+    # Tool call with initial id, then late conflicting id after output_item.added, then text.
+    raw.extend(
+        tr.feed_chunk(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_orig",
+                                    "function": {"name": "read_file", "arguments": '{"a":'},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    raw.extend(
+        tr.feed_chunk(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_mutated_late",
+                                    "function": {"arguments": "1}"},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    # Text arriving after tool call must close open tool call before starting new message.
+    raw.extend(
+        tr.feed_chunk(
+            {"choices": [{"delta": {"content": "after tool"}, "finish_reason": "stop"}]}
+        )
+    )
+    raw.extend(tr.finish())
+
+    parsed = _parse_sse(raw)
+    names = [n for n, _ in parsed]
+    # Message 1 closed before reasoning item added.
+    first_msg_done = next(
+        i
+        for i, (n, d) in enumerate(parsed)
+        if n == "response.output_item.done" and d["item"]["type"] == "message"
+    )
+    rs_added = next(
+        i
+        for i, (n, d) in enumerate(parsed)
+        if n == "response.output_item.added" and d["item"]["type"] == "reasoning"
+    )
+    assert first_msg_done < rs_added
+
+    # Function call closed before second message added, and call_id is consistent.
+    fc_added_ev = next(
+        d
+        for n, d in parsed
+        if n == "response.output_item.added" and d["item"]["type"] == "function_call"
+    )
+    fc_done_idx, fc_done_ev = next(
+        (i, d)
+        for i, (n, d) in enumerate(parsed)
+        if n == "response.output_item.done" and d["item"]["type"] == "function_call"
+    )
+    msg_added_indices = [
+        i
+        for i, (n, d) in enumerate(parsed)
+        if n == "response.output_item.added" and d["item"]["type"] == "message"
+    ]
+    assert len(msg_added_indices) == 2
+    assert fc_done_idx < msg_added_indices[1]
+    assert fc_added_ev["item"]["call_id"] == "call_orig"
+    assert fc_done_ev["item"]["call_id"] == "call_orig"
+    assert names[-1] == "response.completed"
+
+
+def test_anthropic_stream_translator_parallel_and_interleaved_tool_calls():
+    from server.anthropic_compat import ColabOneAnthropicStreamTranslator
+
+    def _parse_anthropic_sse(raw_events: list[bytes]) -> list[tuple[str, dict]]:
+        out: list[tuple[str, dict]] = []
+        for raw in raw_events:
+            text = raw.decode("utf-8")
+            ev_name = ""
+            ev_data = {}
+            for ln in text.splitlines():
+                if ln.startswith("event:"):
+                    ev_name = ln[6:].strip()
+                elif ln.startswith("data:"):
+                    ev_data = json.loads(ln[5:].strip())
+            out.append((ev_name, ev_data))
+        return out
+
+    # 1. Multi-header + interleaved parallel tool calls preserve all arguments in monotonic blocks.
+    tr = ColabOneAnthropicStreamTranslator({"model": "claude-test"}, fallback_input_tokens=10)
+    raw: list[bytes] = []
+    raw.extend(tr.start())
+    raw.extend(
+        tr.feed_chunk(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "t0", "function": {"name": "read_file", "arguments": ""}},
+                                {"index": 1, "id": "t1", "function": {"name": "list_dir", "arguments": ""}},
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    raw.extend(
+        tr.feed_chunk(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "function": {"arguments": '{"path":'}},
+                                {"index": 1, "function": {"arguments": '{"dir":'}},
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    raw.extend(
+        tr.feed_chunk(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "function": {"arguments": '"foo.py"}'}},
+                                {"index": 1, "function": {"arguments": '"src"}'}},
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        )
+    )
+    raw.extend(tr.finish())
+
+    parsed = _parse_anthropic_sse(raw)
+    starts = [(d["index"], d["content_block"]) for n, d in parsed if n == "content_block_start"]
+    stops = [d["index"] for n, d in parsed if n == "content_block_stop"]
+    assert [idx for idx, _ in starts] == [0, 1]
+    assert stops == [0, 1]
+    assert starts[0][1]["name"] == "read_file"
+    assert starts[1][1]["name"] == "list_dir"
+
+    args_by_idx: dict[int, str] = {}
+    for n, d in parsed:
+        if n == "content_block_delta" and d["delta"]["type"] == "input_json_delta":
+            args_by_idx[d["index"]] = args_by_idx.get(d["index"], "") + d["delta"]["partial_json"]
+    assert json.loads(args_by_idx[0]) == {"path": "foo.py"}
+    assert json.loads(args_by_idx[1]) == {"dir": "src"}
+
+    # Verify strict sequential block lifecycle (block 0 stops before block 1 starts).
+    stop0_pos = next(
+        i for i, (n, d) in enumerate(parsed) if n == "content_block_stop" and d["index"] == 0
+    )
+    start1_pos = next(
+        i for i, (n, d) in enumerate(parsed) if n == "content_block_start" and d["index"] == 1
+    )
+    assert stop0_pos < start1_pos
+
+    # 2. Phase transition (parallel tools then text) flushes buffered tool calls before text,
+    #    and bool index is rejected (normalized to 0).
+    tr2 = ColabOneAnthropicStreamTranslator({"model": "claude-test"}, fallback_input_tokens=5)
+    raw2: list[bytes] = []
+    raw2.extend(tr2.start())
+    raw2.extend(
+        tr2.feed_chunk(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {"index": True, "id": "t_bool", "function": {"name": "a_tool", "arguments": '{"k":1}'}},
+                                {"index": 2, "id": "t_two", "function": {"name": "b_tool", "arguments": '{"m":2}'}},
+                            ]
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    raw2.extend(tr2.feed_chunk({"choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}]}))
+    raw2.extend(tr2.finish())
+
+    parsed2 = _parse_anthropic_sse(raw2)
+    starts2 = [(d["index"], d["content_block"]["type"]) for n, d in parsed2 if n == "content_block_start"]
+    assert starts2 == [(0, "tool_use"), (1, "tool_use"), (2, "text")]
+
+
+def test_anthropic_error_type_429_and_case_insensitive_bearer_auth(gateway):
+    from server.public_api import (
+        _anthropic_error_type,
+        _matches_colabone_api_key,
+        create_colabone_public_app,
+    )
+
+    assert _anthropic_error_type(429, "rate_limit_error") == "rate_limit_error"
+    assert _anthropic_error_type(429) == "rate_limit_error"
+    assert _anthropic_error_type(409) == "overloaded_error"
+    assert _anthropic_error_type(503) == "overloaded_error"
+    assert _anthropic_error_type(529) == "overloaded_error"
+
+    key = "co-secret-case-key"
+    assert _matches_colabone_api_key(key, authorization=f"Bearer {key}") is True
+    assert _matches_colabone_api_key(key, authorization=f"bearer {key}") is True
+    assert _matches_colabone_api_key(key, authorization=f"BEARER {key}") is True
+    assert _matches_colabone_api_key(key, authorization=f"Bearer  {key}") is False
+    assert _matches_colabone_api_key(key, authorization=f"Basic {key}") is False
+    assert _matches_colabone_api_key(key, authorization=f"bearer {key}", x_api_key="wrong") is False
+    assert _matches_colabone_api_key(key, authorization=f"bearer {key}", x_api_key=key) is True
+
+    gateway.key = key
+    gateway.enabled = True
+    app = create_colabone_public_app(gateway)
+    client = TestClient(app)
+    ok_resp = client.get("/v1/models", headers={"Authorization": f"bearer {key}"})
+    assert ok_resp.status_code == 200
+    conflict_resp = client.get(
+        "/v1/models",
+        headers={"Authorization": f"bearer {key}", "x-api-key": "wrong-key"},
+    )
+    assert conflict_resp.status_code == 401
+
+
+def test_tier2_streaming_messages_records_context_exhaustion_pressure(gateway, monkeypatch):
+    from types import SimpleNamespace
+    from server.public_api import create_colabone_public_app
+
+    gateway.key = "co-stream-pressure-key"
+    gateway.enabled = True
+    gateway.runtime.active_options = {"context_length": 4096}
+    # Force Tier 2 translation path.
+    gateway._mark_native_dialect_unsupported("messages")
+
+    class _FakeStreamResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aiter_bytes(self):
+            yield (
+                b'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n'
+                b'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":3900,"completion_tokens":196}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, **kwargs):
+            return _FakeStreamResp()
+
+        async def post(self, url, **kwargs):
+            return SimpleNamespace(status_code=404, content=b"{}", json=lambda: {})
+
+        async def get(self, url, **kwargs):
+            return SimpleNamespace(status_code=404, content=b"{}", json=lambda: {})
+
+    monkeypatch.setattr("server.public_api.httpx.AsyncClient", _FakeAsyncClient)
+    cal_key = gateway._calibration_key("test-model", 4096)
+    before_boost = gateway._get_output_reserve_boost(cal_key)
+
+    client = TestClient(create_colabone_public_app(gateway))
+    resp = client.post(
+        "/v1/messages",
+        headers={
+            "x-api-key": gateway.key,
+            "anthropic-version": "2023-06-01",
+        },
+        json={
+            "model": "test-model",
+            "max_tokens": 1024,
+            "stream": True,
+            "messages": [{"role": "user", "content": "write a long essay"}],
+        },
+    )
+    assert resp.status_code == 200
+    assert "message_stop" in resp.text
+    after_boost = gateway._get_output_reserve_boost(cal_key)
+    assert after_boost > before_boost
+
+
+def test_public_api_serve_socket_cleanup_and_wait_reraises_cancelled(gateway, monkeypatch):
+    import asyncio
+    import socket
+    from types import SimpleNamespace
+    from server.public_api import create_colabone_public_app
+
+    # 1. serve() closes the newly created socket when bind fails.
+    closed_sockets: list[bool] = []
+    real_socket = socket.socket
+
+    class _SpySocket:
+        def __init__(self):
+            self._closed = False
+
+        def setsockopt(self, *args, **kwargs):
+            pass
+
+        def bind(self, addr):
+            raise OSError("address already in use")
+
+        def close(self):
+            self._closed = True
+            closed_sockets.append(True)
+
+    monkeypatch.setattr(socket, "socket", lambda *a, **kw: _SpySocket())
+    with pytest.raises(OSError, match="address already in use"):
+        gateway.serve(port=7861)
+    assert closed_sockets == [True]
+    monkeypatch.setattr(socket, "socket", real_socket)
+
+    # 2. serve(port=0) passes actual bound_port to uvicorn.Config instead of hardcoded 7861.
+    captured_ports: list[int] = []
+
+    class _FakeServer:
+        def __init__(self, config):
+            self.config = config
+            self.started = False
+            self.should_exit = False
+            captured_ports.append(config.port)
+
+        def run(self, sockets=None):
+            self.started = True
+            if sockets:
+                for s in sockets:
+                    s.close()
+
+    import uvicorn
+
+    monkeypatch.setattr(uvicorn, "Server", _FakeServer)
+    gateway.serve(port=0)
+    assert gateway.port > 0
+    assert captured_ports == [gateway.port]
+
+    # 3. Non-streaming wait() cancels task and re-raises asyncio.CancelledError cleanly
+    #    instead of converting cancellation to HTTPException(504).
+    from server.runtime import ColabOneTask
+
+    app = create_colabone_public_app(gateway)
+    chat_endpoint = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", None) == "/v1/chat/completions"
+    )
+    cancel_called = {"flag": False}
+    task = ColabOneTask("public_chat", "test-model", initial_state="running")
+    orig_cancel = task.request_cancel
+
+    def _spy_cancel():
+        cancel_called["flag"] = True
+        orig_cancel()
+
+    task.request_cancel = _spy_cancel
+    slot = {"task": task, "result": None, "active_handlers": 1}
+    monkeypatch.setattr(gateway, "chat", lambda *a, **kw: ("id", slot))
+
+    class _DummyReq:
+        headers = {}
+        state = SimpleNamespace()
+
+        async def is_disconnected(self):
+            return False
+
+        async def body(self):
+            return b'{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
+
+    async def _run_and_cancel():
+        coro_task = asyncio.create_task(chat_endpoint(_DummyReq()))
+        await asyncio.sleep(0.08)
+        coro_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await coro_task
+
+    asyncio.run(_run_and_cancel())
+    assert cancel_called["flag"] is True
+
+
+
 
 
 

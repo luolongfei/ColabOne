@@ -2313,6 +2313,11 @@ async function toggleMic() {
       }
       reportError(err.message);
     },
+    onEnded: () => {
+      if (gen !== micOpGen || isUnmounted) return;
+      stopMicCapture();
+      notify(t("live.errNoLocalMic"), "warning");
+    },
   });
   micCapture = capture;
   try {

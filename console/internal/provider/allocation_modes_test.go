@@ -99,7 +99,7 @@ func (c *fakePublicAPIClient) GetPublicRuntime(ctx context.Context, runtimeName,
 	if c.getPublicFn != nil {
 		return c.getPublicFn(ctx, runtimeName, quotaProject)
 	}
-	return nil, errors.New("not found")
+	return nil, &colabclient.ColabOneRequestError{StatusCode: http.StatusNotFound, Reason: "Not Found"}
 }
 func (c *fakePublicAPIClient) CreatePublicRuntime(ctx context.Context, runtimeID, requestID, variant, accel, shape, quotaProject string) (*Assignment, error) {
 	if c.createPublicFn != nil {
@@ -1055,4 +1055,370 @@ func TestAllocatePublicAPI_RotatesRequestIDOnCompletedLROUnavailableAndRetries42
 			t.Fatalf("expected direct Unassign on canonical gpu-g4-s-*, got err=%v unassignEP=%q", err, unassignEP)
 		}
 	})
+}
+
+func TestPublicRuntimeExistsNon404ErrorsDoNotConfirmStoppedOrDropSession(t *testing.T) {
+	err503 := &colabclient.ColabOneRequestError{StatusCode: http.StatusServiceUnavailable, Reason: "Service Unavailable"}
+	err404 := &colabclient.ColabOneRequestError{StatusCode: http.StatusNotFound, Reason: "Not Found"}
+
+	newSession := func() *ColabOneSessionState {
+		exp := time.Now().Add(time.Hour)
+		return &ColabOneSessionState{
+			Name:               "colabone",
+			Endpoint:           "r-pub-err-1",
+			RuntimeName:        "runtimes/r-pub-err-1",
+			Token:              "tok-pub",
+			URL:                "https://8080-m-s-puberr.prod.colab.dev",
+			TokenExpiresAt:     &exp,
+			Variant:            "GPU",
+			Accelerator:        "L4",
+			MachineShape:       "STANDARD",
+			ServiceSupervision: true,
+		}
+	}
+
+	t.Run("Release_Non404_503_DoesNotConfirmStopped", func(t *testing.T) {
+		vault := newMemoryVault()
+		_ = vault.Set("colab", map[string]any{"token": "tok"})
+		getCalls := 0
+		client := &fakePublicAPIClient{
+			getPublicFn: func(ctx context.Context, runtimeName, quotaProject string) (*Assignment, error) {
+				getCalls++
+				return nil, err503
+			},
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          &fakePublicQuotaAuth{},
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			SleepFn:       func(ctx context.Context, d time.Duration) error { return nil },
+		})
+		_ = p.SaveSession(newSession(), true)
+
+		if _, err := p.Release(context.Background(), "r-pub-err-1", nil); err == nil {
+			t.Fatal("Release must not confirm stopped when GetPublicRuntime returns HTTP 503")
+		}
+		if getCalls < 15 {
+			t.Fatalf("expected Release to retry transient 503 across confirmation loop, got %d get calls", getCalls)
+		}
+		if len(p.ManagedEndpoints()) != 1 {
+			t.Fatalf("Release must not clear local session on unconfirmed 503, managed=%v", p.ManagedEndpoints())
+		}
+	})
+
+	t.Run("ReleaseAll_Non404_QuotaError_DoesNotConfirmStopped", func(t *testing.T) {
+		vault := newMemoryVault()
+		_ = vault.Set("colab", map[string]any{"token": "tok"})
+		client := &fakePublicAPIClient{}
+		auth := &fakePublicQuotaAuth{
+			ensureFn: func(ctx context.Context, onLog LogFn, forceRefresh bool) (string, string) {
+				return "", "network_error"
+			},
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          auth,
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			SleepFn:       func(ctx context.Context, d time.Duration) error { return nil },
+		})
+		_ = p.SaveSession(newSession(), true)
+
+		if _, err := p.ReleaseAll(context.Background(), []string{"r-pub-err-1"}, nil); err == nil {
+			t.Fatal("ReleaseAll must fail instead of declaring stopped when quota project lookup fails")
+		}
+		if len(p.ManagedEndpoints()) != 1 {
+			t.Fatalf("ReleaseAll must preserve local session on quota project error, managed=%v", p.ManagedEndpoints())
+		}
+	})
+
+	t.Run("SessionRefresh_Non404_503_PreservesSession", func(t *testing.T) {
+		vault := newMemoryVault()
+		_ = vault.Set("colab", map[string]any{"token": "tok"})
+		client := &fakePublicAPIClient{
+			getPublicFn: func(ctx context.Context, runtimeName, quotaProject string) (*Assignment, error) {
+				return nil, err503
+			},
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          &fakePublicQuotaAuth{},
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+		})
+		_ = p.SaveSession(newSession(), true)
+
+		if _, err := p.Session(context.Background(), true, "r-pub-err-1", false); err == nil {
+			t.Fatal("Session(refresh=true) must return error on HTTP 503 instead of clearing session")
+		}
+		if len(p.ManagedEndpoints()) != 1 {
+			t.Fatalf("Session(refresh=true) must not drop ownership on 503, managed=%v", p.ManagedEndpoints())
+		}
+	})
+
+	t.Run("ConfirmMissingAssignment_Non404_503_PropagatesError", func(t *testing.T) {
+		vault := newMemoryVault()
+		client := &fakePublicAPIClient{
+			getPublicFn: func(ctx context.Context, runtimeName, quotaProject string) (*Assignment, error) {
+				return nil, err503
+			},
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          &fakePublicQuotaAuth{},
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+		})
+		sess := newSession()
+		_ = p.SaveSession(sess, true)
+
+		matched, missing, err := p.confirmColabOneMissingAssignment(context.Background(), client, sess, nil)
+		if err == nil || missing || matched != nil {
+			t.Fatalf("expected confirmation error without false absence, got matched=%v missing=%v err=%v", matched, missing, err)
+		}
+	})
+
+	t.Run("Account_Non404_PreservesSession_404_DropsIt", func(t *testing.T) {
+		vault := newMemoryVault()
+		_ = vault.Set("colab", map[string]any{"token": "tok"})
+		var getErr error = err503
+		client := &fakePublicAPIClient{
+			getPublicFn: func(ctx context.Context, runtimeName, quotaProject string) (*Assignment, error) {
+				return nil, getErr
+			},
+		}
+		p := NewColabOneProvider(ColabOneProviderConfig{
+			Auth:          &fakePublicQuotaAuth{fakeAuth: fakeAuth{profile: map[string]string{"email": "u@example.com"}}},
+			Vault:         vault,
+			ClientFactory: func(string) (ColabClient, error) { return client, nil },
+			Location:      fakeLocationInferer{},
+		})
+		_ = p.SaveSession(newSession(), true)
+
+		acct503, err := p.Account(context.Background())
+		if err != nil {
+			t.Fatalf("Account on 503 failed unexpectedly: %v", err)
+		}
+		if insts, _ := acct503["instances"].([]map[string]any); len(insts) != 1 || insts[0]["id"] != "r-pub-err-1" {
+			t.Fatalf("expected managed session kept visible on 503, got %#v", insts)
+		}
+
+		getErr = err404
+		acct404, err := p.Account(context.Background())
+		if err != nil {
+			t.Fatalf("Account on 404 failed unexpectedly: %v", err)
+		}
+		if insts, _ := acct404["instances"].([]map[string]any); len(insts) != 0 {
+			t.Fatalf("expected confirmed 404 session omitted from Account(), got %#v", insts)
+		}
+	})
+}
+
+func TestReleaseCanonicalPublicAPIRuntimeChecksPublicRuntimeExists(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", map[string]any{"token": "tok"})
+
+	publicAlive := true
+	deleteCalls := 0
+	getCalls := 0
+	client := &fakePublicAPIClient{
+		unassignFn: func(ctx context.Context, endpoint string) error {
+			return &colabclient.ColabOneRequestError{StatusCode: http.StatusServiceUnavailable, Reason: "Unavailable"}
+		},
+		deletePublicFn: func(ctx context.Context, runtimeName, quotaProject string) error {
+			deleteCalls++
+			if deleteCalls == 1 {
+				return &colabclient.ColabOneRequestError{StatusCode: http.StatusServiceUnavailable, Reason: "Unavailable"}
+			}
+			publicAlive = false
+			return nil
+		},
+		getPublicFn: func(ctx context.Context, runtimeName, quotaProject string) (*Assignment, error) {
+			getCalls++
+			if publicAlive {
+				return &Assignment{
+					Endpoint:    "gpu-g4-s-use5a3-canon1",
+					RuntimeName: runtimeName,
+					Variant:     "GPU",
+					Accelerator: "G4",
+				}, nil
+			}
+			return nil, &colabclient.ColabOneRequestError{StatusCode: http.StatusNotFound, Reason: "Not Found"}
+		},
+	}
+
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Auth:          &fakePublicQuotaAuth{},
+		Vault:         vault,
+		ClientFactory: func(string) (ColabClient, error) { return client, nil },
+		SleepFn:       func(ctx context.Context, d time.Duration) error { return nil },
+	})
+	_ = p.SaveSession(&ColabOneSessionState{
+		Name:        "colabone",
+		Endpoint:    "gpu-g4-s-use5a3-canon1",
+		RuntimeName: "runtimes/r-canon-1",
+		Token:       "tok-g4",
+		URL:         "https://8080-gpu-g4-s-use5a3-canon1.prod.colab.dev",
+		Variant:     "GPU",
+		Accelerator: "G4",
+	}, true)
+
+	if _, err := p.Release(context.Background(), "gpu-g4-s-use5a3-canon1", nil); err != nil {
+		t.Fatalf("Release failed: %v", err)
+	}
+	if deleteCalls != 2 {
+		t.Fatalf("expected initial DeletePublicRuntime + retry at attempt 2, got %d delete calls", deleteCalls)
+	}
+	if getCalls < 4 {
+		t.Fatalf("expected canonical Public API runtime to be polled via GetPublicRuntime, got %d calls", getCalls)
+	}
+	if len(p.ManagedEndpoints()) != 0 {
+		t.Fatalf("expected managed session cleared after confirmed 404, got %v", p.ManagedEndpoints())
+	}
+}
+
+func TestAllocatePublicAPI_IncompleteAssignmentTriggersCleanup(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", map[string]any{"token": "tok"})
+
+	var createdRuntimeName string
+	client := &fakePublicAPIClient{
+		createPublicFn: func(ctx context.Context, runtimeID, requestID, variant, accel, shape, quotaProject string) (*Assignment, error) {
+			createdRuntimeName = "runtimes/" + runtimeID
+			return &Assignment{
+				Endpoint:    runtimeID,
+				RuntimeName: createdRuntimeName,
+				Variant:     "GPU",
+				Accelerator: "L4",
+				RuntimeProxyInfo: &RuntimeProxyInfo{
+					URL:   "https://8080-m-s-notoken.prod.colab.dev",
+					Token: "", // missing proxy token
+				},
+			}, nil
+		},
+		getPublicFn: func(ctx context.Context, runtimeName, quotaProject string) (*Assignment, error) {
+			if runtimeName == createdRuntimeName {
+				return &Assignment{Endpoint: strings.TrimPrefix(runtimeName, "runtimes/"), RuntimeName: runtimeName}, nil
+			}
+			return nil, &colabclient.ColabOneRequestError{StatusCode: http.StatusNotFound}
+		},
+	}
+
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Auth:          &fakePublicQuotaAuth{},
+		Vault:         vault,
+		ClientFactory: func(string) (ColabClient, error) { return client, nil },
+		SleepFn:       func(ctx context.Context, d time.Duration) error { return nil },
+	})
+
+	if _, err := p.Allocate(context.Background(), "L4", AllocateOptions{
+		AssignMode: COLABONE_ASSIGN_MODE_PUBLIC_API,
+	}); err == nil {
+		t.Fatal("expected Allocate to fail when CreatePublicRuntime returns missing proxy Token")
+	}
+	client.mu.Lock()
+	deleted := append([]string(nil), client.deletedPublic...)
+	client.mu.Unlock()
+	if len(deleted) != 1 || deleted[0] != createdRuntimeName {
+		t.Fatalf("expected incomplete Public API runtime %q to be deleted via reconciliation, deleted=%v", createdRuntimeName, deleted)
+	}
+}
+
+func TestWebTakeoverAndAdoptExternalDeduplicateByProxyURL(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", map[string]any{"token": "tok"})
+
+	sharedURL := "https://8080-m-s-shared99.prod.colab.dev"
+	freshURL := "https://8080-m-s-fresh100.prod.colab.dev"
+
+	poll := 0
+	client := &fakePublicAPIClient{
+		listFn: func(ctx context.Context) ([]ListedAssignment, error) {
+			poll++
+			switch poll {
+			case 1:
+				// adoptExternalEndpoint check: canonical alias with same proxy URL as managed r-pub-1.
+				return []ListedAssignment{{
+					Endpoint:    "m-s-shared99",
+					Variant:     "GPU",
+					Accelerator: "G4",
+					RuntimeProxyInfo: &RuntimeProxyInfo{
+						URL:                   sharedURL + "/",
+						Token:                 "tok-shared",
+						TokenExpiresInSeconds: 3600,
+					},
+				}}, nil
+			case 2:
+				// web takeover baseline snapshot (empty before canonical alias appears)
+				return nil, nil
+			case 3:
+				// web takeover poll 1: only canonical alias of already-managed r-pub-1 appears
+				return []ListedAssignment{{
+					Endpoint:    "m-s-shared99",
+					Variant:     "GPU",
+					Accelerator: "G4",
+					RuntimeProxyInfo: &RuntimeProxyInfo{
+						URL:                   sharedURL + "/",
+						Token:                 "tok-shared",
+						TokenExpiresInSeconds: 3600,
+					},
+				}}, nil
+			default:
+				// web takeover poll 2: truly new GPU appears alongside the alias
+				return []ListedAssignment{
+					{
+						Endpoint:    "m-s-shared99",
+						Variant:     "GPU",
+						Accelerator: "G4",
+						RuntimeProxyInfo: &RuntimeProxyInfo{
+							URL:                   sharedURL + "/",
+							Token:                 "tok-shared",
+							TokenExpiresInSeconds: 3600,
+						},
+					},
+					{
+						Endpoint:    "m-s-fresh100",
+						Variant:     "GPU",
+						Accelerator: "L4",
+						RuntimeProxyInfo: &RuntimeProxyInfo{
+							URL:                   freshURL,
+							Token:                 "tok-fresh",
+							TokenExpiresInSeconds: 3600,
+						},
+					},
+				}, nil
+			}
+		},
+	}
+
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Auth:                    &fakeAuth{},
+		Vault:                   vault,
+		ClientFactory:           func(string) (ColabClient, error) { return client, nil },
+		WebTakeoverPollInterval: time.Millisecond,
+		SleepFn:                 func(ctx context.Context, d time.Duration) error { return nil },
+	})
+	_ = p.SaveSession(&ColabOneSessionState{
+		Name:        "colabone",
+		Endpoint:    "r-pub-1",
+		RuntimeName: "runtimes/r-pub-1",
+		URL:         sharedURL,
+		Token:       "tok-shared",
+		Variant:     "GPU",
+		Accelerator: "G4",
+	}, true)
+
+	// 1) adoptExternalEndpoint must reject m-s-shared99 because its proxy URL matches managed r-pub-1.
+	if _, err := p.adoptExternalEndpoint(context.Background(), "m-s-shared99", true, nil); err == nil || !strings.Contains(err.Error(), "已由本机 ColabOne 接管") {
+		t.Fatalf("expected URL-alias adoption to be rejected, got %v", err)
+	}
+
+	// 2) allocateViaWebTakeover must skip m-s-shared99 and adopt only m-s-fresh100.
+	sess, err := p.allocateViaWebTakeover(context.Background(), AllocateOptions{
+		AssignMode: COLABONE_ASSIGN_MODE_WEB_TAKEOVER,
+		KeepActive: true,
+	})
+	if err != nil {
+		t.Fatalf("allocateViaWebTakeover failed: %v", err)
+	}
+	if sess.Endpoint != "m-s-fresh100" {
+		t.Fatalf("expected web takeover to skip URL alias and adopt m-s-fresh100, got %q", sess.Endpoint)
+	}
 }

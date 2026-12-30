@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
+
+_FALLBACK_DISK_RECLAIM_LOCK = threading.RLock()
 
 
 def colabone_touch_path_mtime(path: Path | None) -> None:
@@ -326,6 +329,18 @@ def colabone_infer_workflow_keep_set(
 
         for variant in ("ref2va", "fl2va"):
             _add_comfy_models_to_keep(packs, colabone_h3_models(int(gpu_total_mib or 0), variant), keep.comfy_model_paths)
+        try:
+            from server.short_drama_music import _MODEL as short_drama_music_model
+
+            _add_comfy_models_to_keep(packs, [short_drama_music_model], keep.comfy_model_paths)
+        except Exception:
+            pass
+        try:
+            from server.short_drama_sr import _MODEL as short_drama_sr_model
+
+            _add_comfy_models_to_keep(packs, [short_drama_sr_model], keep.comfy_model_paths)
+        except Exception:
+            pass
         return keep
 
     if kind == "anime_drama":
@@ -646,16 +661,16 @@ def _collect_eviction_candidates(
                     ) -> bool:
                         _ensure_comfy_models_unloaded()
                         try:
-                            if tgt.is_symlink() or not tgt.is_file():
-                                return False
-                            tgt.unlink(missing_ok=True)
-                            part_p = tgt.with_name(tgt.name + ".part")
-                            if part_p.exists() and not part_p.is_symlink():
-                                part_p.unlink(missing_ok=True)
-                            meta_p = metadata_path(part_p)
-                            if meta_p.exists() and not meta_p.is_symlink():
-                                meta_p.unlink(missing_ok=True)
                             with pk.lock:
+                                if tgt.is_symlink() or not tgt.is_file():
+                                    return False
+                                tgt.unlink(missing_ok=True)
+                                part_p = tgt.with_name(tgt.name + ".part")
+                                if part_p.exists() and not part_p.is_symlink():
+                                    part_p.unlink(missing_ok=True)
+                                meta_p = metadata_path(part_p)
+                                if meta_p.exists() and not meta_p.is_symlink():
+                                    meta_p.unlink(missing_ok=True)
                                 receipt_path = sdir / "verified.json"
                                 if not receipt_path.is_symlink():
                                     rec = pk._read_verified_receipt(sdir)
@@ -664,6 +679,7 @@ def _collect_eviction_candidates(
                                         from server.comfy_packs import atomic_json
 
                                         atomic_json(receipt_path, rec)
+                                pk.active_pack_id = ""
                             return True
                         except OSError:
                             return False
@@ -999,12 +1015,42 @@ def _collect_eviction_candidates(
     # ---- Pool 7: Live Studio idle model cache (cache/live-studio/<comp_id>) ----
     live_active = False
     if live_mgr is not None:
-        is_running_fn = getattr(live_mgr, "is_running", None)
-        if callable(is_running_fn):
-            try:
-                live_active = bool(is_running_fn())
-            except Exception:
-                live_active = True
+        for live_check_name in ("is_running", "is_starting"):
+            check_fn = getattr(live_mgr, live_check_name, None)
+            if callable(check_fn):
+                try:
+                    if check_fn():
+                        live_active = True
+                        break
+                except Exception:
+                    live_active = True
+                    break
+    if not live_active and bool(getattr(runtime, "_live_starting", False)):
+        live_active = True
+    if not live_active:
+        try:
+            tasks_map = getattr(runtime, "tasks", None)
+            if isinstance(tasks_map, dict):
+                rt_lock = getattr(runtime, "lock", None)
+                if rt_lock is not None:
+                    with rt_lock:
+                        tasks_snapshot = list(tasks_map.values())
+                else:
+                    tasks_snapshot = list(tasks_map.values())
+                for t in tasks_snapshot:
+                    if getattr(t, "kind", "") != "live_start":
+                        continue
+                    t_lock = getattr(t, "lock", None)
+                    if t_lock is not None:
+                        with t_lock:
+                            st = getattr(t, "state", "")
+                    else:
+                        st = getattr(t, "state", "")
+                    if st in ("running", "queued"):
+                        live_active = True
+                        break
+        except Exception:
+            live_active = True
     has_clients_fn = getattr(runtime, "_live_has_active_clients", None)
     if not live_active and callable(has_clients_fn):
         try:
@@ -1105,107 +1151,120 @@ def colabone_reclaim_workflow_disk(
         Path(runtime_root) if runtime_root else None,
     )
 
-    try:
-        start_free = int(shutil.disk_usage(disk_path).free)
-    except OSError:
-        return {"freed_bytes": 0, "evicted": [], "pools": [], "free_bytes": 0}
-
-    if required_free_bytes <= 0 or start_free >= required_free_bytes:
-        return {"freed_bytes": 0, "evicted": [], "pools": [], "free_bytes": start_free}
-
-    eff_active = ColabOneDiskKeepSet()
-    eff_active.update(active_keep)
-
-    eff_preferred = ColabOneDiskKeepSet()
-    eff_preferred.update(preferred_keep)
-    pending_fn = getattr(runtime, "snapshot_pending_workflow_keep_set", None)
-    if callable(pending_fn):
+    reclaim_lock = getattr(runtime, "_disk_reclaim_lock", None) or _FALLBACK_DISK_RECLAIM_LOCK
+    with reclaim_lock:
         try:
-            eff_preferred.update(pending_fn())
-        except Exception:
-            pass
-
-    candidates = _collect_eviction_candidates(
-        runtime,
-        active_keep=eff_active,
-        preferred_keep=eff_preferred,
-    )
-    if not candidates:
-        return {"freed_bytes": 0, "evicted": [], "pools": [], "free_bytes": start_free}
-
-    evicted_labels: list[str] = []
-    evicted_pools: set[str] = set()
-    for cand in candidates:
-        try:
-            removed = bool(cand.evict_fn())
-        except Exception:
-            removed = False
-        if not removed:
-            continue
-        evicted_labels.append(cand.label)
-        evicted_pools.add(cand.pool)
-        try:
-            cur_free = int(shutil.disk_usage(disk_path).free)
-            if cur_free >= required_free_bytes:
-                break
+            start_free = int(shutil.disk_usage(disk_path).free)
         except OSError:
-            break
+            return {"freed_bytes": 0, "evicted": [], "pools": [], "free_bytes": 0}
 
-    try:
-        end_free = int(shutil.disk_usage(disk_path).free)
-    except OSError:
-        end_free = start_free
-    freed_bytes = max(0, end_free - start_free)
+        if required_free_bytes <= 0 or start_free >= required_free_bytes:
+            return {"freed_bytes": 0, "evicted": [], "pools": [], "free_bytes": start_free}
 
-    invalidate_fn = getattr(runtime, "_invalidate_reclaimable_disk_cache", None)
-    if evicted_labels and callable(invalidate_fn):
+        eff_active = ColabOneDiskKeepSet()
+        eff_active.update(active_keep)
+        active_fn = getattr(runtime, "snapshot_active_workflow_keep_set", None)
+        if callable(active_fn):
+            try:
+                eff_active.update(active_fn())
+            except Exception:
+                pass
+
+        eff_preferred = ColabOneDiskKeepSet()
+        eff_preferred.update(preferred_keep)
+        pending_fn = getattr(runtime, "snapshot_pending_workflow_keep_set", None)
+        if callable(pending_fn):
+            try:
+                eff_preferred.update(pending_fn())
+            except Exception:
+                pass
+
+        candidates = _collect_eviction_candidates(
+            runtime,
+            active_keep=eff_active,
+            preferred_keep=eff_preferred,
+        )
+        if not candidates:
+            return {"freed_bytes": 0, "evicted": [], "pools": [], "free_bytes": start_free}
+
+        evicted_labels: list[str] = []
+        evicted_pools: set[str] = set()
+        for cand in candidates:
+            try:
+                removed = bool(cand.evict_fn())
+            except Exception:
+                removed = False
+            if not removed:
+                continue
+            evicted_labels.append(cand.label)
+            evicted_pools.add(cand.pool)
+            try:
+                cur_free = int(shutil.disk_usage(disk_path).free)
+                if cur_free >= required_free_bytes:
+                    break
+            except OSError:
+                break
+
         try:
-            invalidate_fn()
-        except Exception:
-            pass
+            end_free = int(shutil.disk_usage(disk_path).free)
+        except OSError:
+            end_free = start_free
+        freed_bytes = max(0, end_free - start_free)
 
-    if evicted_labels and comfy_mgr is not None:
-        if "comfy_pack" in evicted_pools:
-            packs = getattr(comfy_mgr, "packs", None)
-            if packs is not None:
+        invalidate_fn = getattr(runtime, "_invalidate_reclaimable_disk_cache", None)
+        if evicted_labels and callable(invalidate_fn):
+            try:
+                invalidate_fn()
+            except Exception:
+                pass
+
+        if evicted_labels and comfy_mgr is not None:
+            if "comfy_pack" in evicted_pools:
+                packs = getattr(comfy_mgr, "packs", None)
+                if packs is not None:
+                    try:
+                        pk_lock = getattr(packs, "lock", None)
+                        if pk_lock is not None:
+                            with pk_lock:
+                                packs.active_pack_id = ""
+                        else:
+                            packs.active_pack_id = ""
+                    except Exception:
+                        pass
+            if "avatar_weights" in evicted_pools and any(
+                "LongCat" in lbl for lbl in evicted_labels
+            ):
+                comfy_lock = getattr(comfy_mgr, "lock", None)
                 try:
-                    packs.active_pack_id = ""
+                    if comfy_lock is not None:
+                        with comfy_lock:
+                            comfy_mgr._native_active_pack_id = ""
+                    else:
+                        comfy_mgr._native_active_pack_id = ""
                 except Exception:
                     pass
-        if "avatar_weights" in evicted_pools and any(
-            "LongCat" in lbl for lbl in evicted_labels
-        ):
-            comfy_lock = getattr(comfy_mgr, "lock", None)
-            try:
-                if comfy_lock is not None:
-                    with comfy_lock:
-                        comfy_mgr._native_active_pack_id = ""
-                else:
-                    comfy_mgr._native_active_pack_id = ""
-            except Exception:
-                pass
 
-    if evicted_labels and freed_bytes > 0:
-        msg = (
-            f"远端磁盘空间紧张，已按需自动清理空闲工作流模型缓存"
-            f"（释放 {freed_bytes / (1024.0**3):.1f} GiB），继续执行当前任务"
-        )
-        note_fn = getattr(task, "note", None) if task is not None else None
-        if callable(note_fn):
-            try:
-                note_fn(msg)
-            except Exception:
-                pass
-        log_fn = getattr(runtime, "log", None)
-        if callable(log_fn):
-            try:
-                log_fn(msg)
-            except Exception:
-                pass
+        if evicted_labels and freed_bytes > 0:
+            msg = (
+                f"远端磁盘空间紧张，已按需自动清理空闲工作流模型缓存"
+                f"（释放 {freed_bytes / (1024.0**3):.1f} GiB），继续执行当前任务"
+            )
+            note_fn = getattr(task, "note", None) if task is not None else None
+            if callable(note_fn):
+                try:
+                    note_fn(msg)
+                except Exception:
+                    pass
+            log_fn = getattr(runtime, "log", None)
+            if callable(log_fn):
+                try:
+                    log_fn(msg)
+                except Exception:
+                    pass
 
-    return {
-        "freed_bytes": freed_bytes,
-        "evicted": evicted_labels,
-        "pools": sorted(evicted_pools),
-        "free_bytes": end_free,
-    }
+        return {
+            "freed_bytes": freed_bytes,
+            "evicted": evicted_labels,
+            "pools": sorted(evicted_pools),
+            "free_bytes": end_free,
+        }

@@ -240,6 +240,7 @@ func (d *ColabOneDesktop) closeWebConsole() {
 		d.bridge.setShareMonitorHook(nil)
 		d.bridge.setShareTaskLookupHook(nil)
 		d.bridge.setShareExternalAPIPolicyHook(nil)
+		d.bridge.setShareLabelLookupHook(nil)
 	}
 	d.webConsoleMu.Lock()
 	wc := d.webConsole

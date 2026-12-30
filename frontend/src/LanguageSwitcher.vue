@@ -111,7 +111,8 @@ onBeforeUnmount(() => {
           <img
             class="co-locale-flag"
             :src="localeMeta.flagUrl"
-            :alt="localeMeta.countryCode"
+            alt=""
+            aria-hidden="true"
             width="18"
             height="14"
             decoding="async"
@@ -141,7 +142,8 @@ onBeforeUnmount(() => {
             <img
               class="co-locale-flag"
               :src="item.flagUrl"
-              :alt="item.countryCode"
+              alt=""
+              aria-hidden="true"
               width="20"
               height="15"
               decoding="async"
@@ -186,7 +188,8 @@ onBeforeUnmount(() => {
       <img
         class="co-locale-flag"
         :src="item.flagUrl"
-        :alt="item.countryCode"
+        alt=""
+        aria-hidden="true"
         width="20"
         height="15"
         decoding="async"

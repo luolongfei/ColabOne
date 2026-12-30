@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/luolongfei/ColabOne/console/internal/notifier"
 )
@@ -482,5 +483,57 @@ func TestExternalShareOutputNotificationPrefix(t *testing.T) {
 	}
 	if !titles["【外部】口播数字人 已生成完成"] {
 		t.Fatalf("expected 【外部】 prefix via lookup hook fallback on shared workflow notification: %+v", got)
+	}
+}
+
+func TestOutputProvenanceRuneSafeTruncationEpisodeJSONAndLinkCap(t *testing.T) {
+	// 1) Multibyte UTF-8 strings exceeding colabOneRunConfigMaxParamStrRunes must stay valid UTF-8.
+	longZh := strings.Repeat("画", colabOneRunConfigMaxParamStrRunes+50)
+	sanitized := sanitizeRunConfigValue(longZh, 0)
+	sanStr, ok := sanitized.(string)
+	if !ok || !utf8.ValidString(sanStr) || utf8.RuneCountInString(sanStr) != colabOneRunConfigMaxParamStrRunes {
+		t.Fatalf("expected valid UTF-8 truncated to %d runes, valid=%v runes=%d",
+			colabOneRunConfigMaxParamStrRunes, utf8.ValidString(sanStr), utf8.RuneCountInString(sanStr))
+	}
+
+	// 2) pipeline.episode_json > 64k chars but <= 200k runes preserves valid JSON (not sliced mid-doc),
+	//    strips h3_confirmed, and skips oversized > 200k rune documents instead of truncating invalid JSON.
+	bigText := strings.Repeat("镜", 70000)
+	epJSON := `{"title":"第一集","h3_confirmed":true,"script":"` + bigText + `"}`
+	params := sanitizeRunConfigParams(map[string]any{"pipeline.episode_json": epJSON})
+	gotEp, hasEp := params["pipeline.episode_json"].(string)
+	if !hasEp || !json.Valid([]byte(gotEp)) || strings.Contains(gotEp, "h3_confirmed") {
+		t.Fatalf("expected valid cleaned episode_json without h3_confirmed, has=%v valid=%v", hasEp, json.Valid([]byte(gotEp)))
+	}
+	hugeEp := `{"title":"超大","script":"` + strings.Repeat("镜", colabOneRunConfigMaxEpisodeJSONRunes+10) + `"}`
+	paramsHuge := sanitizeRunConfigParams(map[string]any{"pipeline.episode_json": hugeEp})
+	if _, exists := paramsHuge["pipeline.episode_json"]; exists {
+		t.Fatal("expected oversized episode_json (>200k runes) to be skipped instead of stored as broken JSON")
+	}
+
+	// 3) pruneOutputProvenanceLocked strictly enforces colabOneOutputProvenanceMaxLinks even when
+	//    len(ByGroup) <= colabOneOutputProvenanceMaxGroups.
+	c := &ColabOneController{directory: t.TempDir()}
+	c.loadOutputProvenance()
+	c.provenanceMu.Lock()
+	for g := 1; g <= 900; g++ {
+		gkey := fmt.Sprintf("task:g-%04d", g)
+		c.provenanceStore.ByGroup[gkey] = &colabOneProvenanceRecord{Seq: g, CreatedAt: float64(g)}
+		for k := 0; k < 10; k++ {
+			oid := fmt.Sprintf("%024x%08x", g, k)
+			c.provenanceStore.ByOutput[oid] = gkey
+		}
+	}
+	// 900 groups <= 2000, but 9000 links > 8000!
+	c.pruneOutputProvenanceLocked()
+	gotLinks := len(c.provenanceStore.ByOutput)
+	_, oldestStillExists := c.provenanceStore.ByGroup["task:g-0001"]
+	_, newestStillExists := c.provenanceStore.ByGroup["task:g-0900"]
+	c.provenanceMu.Unlock()
+	if gotLinks > colabOneOutputProvenanceMaxLinks {
+		t.Fatalf("expected ByOutput pruned to <= %d, got %d", colabOneOutputProvenanceMaxLinks, gotLinks)
+	}
+	if oldestStillExists || !newestStillExists {
+		t.Fatalf("expected oldest group evicted and newest kept, oldest=%v newest=%v", oldestStillExists, newestStillExists)
 	}
 }

@@ -1,3 +1,5 @@
+import { t } from "./i18n";
+
 export type ColabOneVideoAspect = "portrait" | "landscape" | "square";
 
 export interface ColabOneVideoMetadata {
@@ -71,6 +73,38 @@ export function formatColabOneVideoTime(seconds: number): string {
     return `${hours}:${mm}:${ss}`;
   }
   return `${mm}:${ss}`;
+}
+
+export function formatColabOneVideoDuration(
+  seconds: number,
+  isNonFinite = false,
+): string {
+  if (isNonFinite || !Number.isFinite(seconds) || seconds < 0) {
+    return "--:--";
+  }
+  return formatColabOneVideoTime(seconds);
+}
+
+export function shouldColabOneVideoShowBuffering(
+  video:
+    | Pick<HTMLMediaElement, "paused" | "seeking" | "ended" | "readyState">
+    | null
+    | undefined,
+): boolean {
+  if (!video) {
+    return false;
+  }
+  if ((video.paused && !video.seeking) || video.ended) {
+    return false;
+  }
+  const haveFutureData =
+    typeof HTMLMediaElement !== "undefined"
+      ? HTMLMediaElement.HAVE_FUTURE_DATA
+      : 3;
+  if (video.readyState >= haveFutureData) {
+    return false;
+  }
+  return true;
 }
 
 export function classifyColabOneVideoAspect(
@@ -163,20 +197,20 @@ export function describeColabOneMediaError(
   const code = error?.code ?? 0;
   switch (code) {
     case 1:
-      return "视频加载已中断，请重试";
+      return t("videoPlayer.errAborted");
     case 2:
-      return "网络异常导致视频加载中断，请重试";
+      return t("videoPlayer.errNetwork");
     case 3:
-      return "视频解码失败，文件可能已损坏或编码不受支持";
+      return t("videoPlayer.errDecode");
     case 4:
-      return "当前浏览器不支持此视频格式或地址不可访问";
+      return t("videoPlayer.errSrcNotSupported");
     default: {
       const detail =
         typeof error?.message === "string" ? error.message.trim() : "";
       if (detail) {
-        return `视频加载失败：${detail}`;
+        return t("videoPlayer.errLoadWithDetail", { detail });
       }
-      return "视频加载失败，请重试";
+      return t("videoPlayer.errLoadGeneric");
     }
   }
 }
@@ -251,6 +285,58 @@ export function stepColabOneVideoRate(
     }
   }
   return COLABONE_VIDEO_RATES[0];
+}
+
+const COLABONE_VIDEO_SPACE_CONFLICT_SELECTOR =
+  'button, a[href], summary, [role="button"], [role="menuitem"], [role="menuitemradio"], [role="switch"], [role="tab"], [role="radio"], [role="checkbox"], [role="option"]';
+
+const COLABONE_VIDEO_ARROW_CONFLICT_SELECTOR =
+  '[role="tab"], [role="tablist"], [role="radiogroup"], [role="radio"], .ant-segmented, [role="slider"]';
+
+function matchesElementClosest(
+  target: EventTarget | null | undefined,
+  selector: string,
+): boolean {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+  const el = target as {
+    closest?: (sel: string) => unknown;
+    matches?: (sel: string) => boolean;
+  };
+  if (typeof el.closest === "function") {
+    return Boolean(el.closest(selector));
+  }
+  if (typeof el.matches === "function") {
+    return el.matches(selector);
+  }
+  return false;
+}
+
+export function isColabOneVideoSpaceConflictTarget(
+  target: EventTarget | null | undefined,
+): boolean {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+  // Scrubber has role="slider" (not in conflict selector); allow Space on
+  // the scrubber or bare canvas/video, while letting native buttons/tabs/menus handle Space.
+  if (matchesElementClosest(target, ".co-vp-scrub-wrap")) {
+    return false;
+  }
+  return matchesElementClosest(target, COLABONE_VIDEO_SPACE_CONFLICT_SELECTOR);
+}
+
+export function isColabOneVideoArrowConflictTarget(
+  target: EventTarget | null | undefined,
+): boolean {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+  if (matchesElementClosest(target, ".co-vp-scrub-wrap")) {
+    return false;
+  }
+  return matchesElementClosest(target, COLABONE_VIDEO_ARROW_CONFLICT_SELECTOR);
 }
 
 export function isColabOneEditableTarget(

@@ -74,7 +74,6 @@ function updateScript(event: Event) {
   const code = (event.target as HTMLTextAreaElement).value;
   const l = layout.value;
   if (!l || !stage.value?.notes || l.script === code) return;
-  emit("checkpoint");
   l.script = code;
   stage.value.use = true;
   if (props.shot.motion?.generated) props.shot.motion.enabled = false;

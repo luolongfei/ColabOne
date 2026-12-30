@@ -565,3 +565,73 @@ def test_drivefs_and_rclone_export_verify_written_bytes(
             expected_sha256=sha,
             expected_size=len(PNG_BYTES),
         )
+
+
+def test_disk_reclaim_protects_active_workflow_live_starting_and_short_drama_aux_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify A07-4 hardening:
+    - active workflow's inferred keep set is automatically protected even if sub-stage passes empty keep
+    - Pool 7 protects Live Studio weights while _live_starting or live_start task is active
+    - short_drama keep set includes acestep_15_turbo_aio and 2x-SPAN in addition to H3 models.
+    """
+    from server.disk_reclaim import colabone_infer_workflow_keep_set
+
+    rt = _make_runtime(tmp_path, _BarrierFakeDrive(connected=False))
+    monkeypatch.setattr(rt, "gpu_info", lambda: {"name": "NVIDIA RTX PRO 6000", "total_mib": 98304})
+
+    # 1. short_drama keep set must include acestep_15_turbo_aio and 2x-SPAN.
+    sd_wf = {
+        "id": "preset-short-drama",
+        "pipeline": {"kind": "short_drama"},
+    }
+    sd_req = WorkflowRunRequest(workflow_id="preset-short-drama")
+    sd_keep = colabone_infer_workflow_keep_set(rt.comfy, sd_wf, sd_req)
+    sd_names = {p.name for p in sd_keep.comfy_model_paths}
+    assert "ace_step_1.5_turbo_aio.safetensors" in sd_names
+    assert "2xNomosUni_span_multijpg.safetensors" in sd_names
+
+    # 2. Active workflow models + live_starting Pool 7 weights must survive narrow reclaim calls.
+    packs = rt.comfy.packs
+    ckpt_dir = packs.models_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    sd_music_file = ckpt_dir / "ace_step_1.5_turbo_aio.safetensors"
+    sd_music_file.write_bytes(b"M" * 4096)
+    idle_file = ckpt_dir / "unrelated_idle_model.safetensors"
+    idle_file.write_bytes(b"I" * 4096)
+    (ckpt_dir / "verified.json").write_text(
+        json.dumps(
+            {
+                "ace_step_1.5_turbo_aio.safetensors": "a" * 64,
+                "unrelated_idle_model.safetensors": "b" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    live_vis_dir = rt.root / "cache" / "live-studio" / "flashhead_lite"
+    live_vis_dir.mkdir(parents=True, exist_ok=True)
+    (live_vis_dir / "weights.bin").write_bytes(b"V" * 4096)
+
+    monkeypatch.setattr(rt.comfy.store, "get_workflow", lambda _wid: sd_wf)
+    rt._active_workflow_req = sd_req
+    rt._live_starting = True
+
+    free_state = {"free": 100}
+
+    def fake_disk_usage(_path):
+        return SimpleNamespace(total=10_000, used=10_000 - free_state["free"], free=free_state["free"])
+
+    monkeypatch.setattr("server.disk_reclaim.shutil.disk_usage", fake_disk_usage)
+
+    res = colabone_reclaim_workflow_disk(
+        rt,
+        required_free_bytes=5000,
+        active_keep=ColabOneDiskKeepSet(),  # narrow/empty sub-stage keep
+    )
+
+    assert not idle_file.exists()
+    assert sd_music_file.exists()
+    assert (live_vis_dir / "weights.bin").exists()
+    assert "comfy_pack" in res["pools"]
+    assert "live_studio" not in res["pools"]

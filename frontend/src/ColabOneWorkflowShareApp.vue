@@ -49,6 +49,7 @@ import { colabOneAntdWave } from "./colabOneMotion";
 import { normalizeColabOneNotificationSettings } from "./colabOneNotifications";
 import { COLABONE_STORAGE_KEYS } from "./storage";
 import { resolveColabOneGpuBrand } from "./colabOneBrandIcons";
+import ColabOneSelectTooltipHost from "./ColabOneSelectTooltipHost.vue";
 import ColabOneToastHost from "./ColabOneToastHost.vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
 import ComfyPanel from "./ComfyPanel.vue";
@@ -164,6 +165,7 @@ let stopped = false;
 let snapshotSeq = 0;
 let appliedSnapshotSeq = 0;
 let lastSnapshotRaw: string | null = null;
+let capabilitiesFetchInFlight = false;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let headerResizeObserver: ResizeObserver | null = null;
 let drawerHeaderMeasureFrame: number | null = null;
@@ -1330,6 +1332,8 @@ function markSessionExpired() {
   appliedSnapshotSeq = ++snapshotSeq;
   sessionExpired.value = true;
   initialLoading.value = false;
+  checkingSession.value = false;
+  retryingConnection.value = false;
   pollFailures.value = 0;
   snapshot.value = createColabOneSnapshot();
   hasSnapshot.value = false;
@@ -1337,12 +1341,43 @@ function markSessionExpired() {
   colabOneWorkflowShareCapabilities.value = null;
   colabOneWorkflowShareId.value = "";
   lastSnapshotRaw = null;
+  capabilitiesFetchInFlight = false;
+  guestApiModalOpen.value = false;
+  guestNotificationsModalOpen.value = false;
+  guestAiProvidersOverride.value = null;
+  guestNotificationsOverride.value = null;
+  gpuStartingRequest.value = false;
+  gpuActionBusy.value = false;
+  gpuSettingsBusy.value = false;
+  comfyGuestActivity.value = { kind: "home" };
   completionBannerTracker.reset();
   completedDockRecord.value = null;
   resetComfyDrawerState();
   resetColabOneWorkflowShareSnapshotCache();
   snapshotPoller.stop();
   presenceTracker.stop(false);
+}
+
+function ensureCapabilitiesLoaded() {
+  if (stopped || sessionExpired.value || capabilitiesFetchInFlight) return;
+  capabilitiesFetchInFlight = true;
+  void fetchColabOneWorkflowShareCapabilities()
+    .then((caps) => {
+      if (!stopped && !sessionExpired.value) {
+        capabilities.value = caps;
+        if (caps.share_id && !colabOneWorkflowShareId.value) {
+          colabOneWorkflowShareId.value = caps.share_id;
+        }
+      }
+    })
+    .catch(() => {
+      if (!stopped && colabOneWorkflowShareSessionExpired.value) {
+        markSessionExpired();
+      }
+    })
+    .finally(() => {
+      capabilitiesFetchInFlight = false;
+    });
 }
 
 async function syncSnapshot() {
@@ -1367,6 +1402,9 @@ async function syncSnapshot() {
     pollFailures.value = 0;
     if (unchanged || !next) {
       initialLoading.value = false;
+      if (!capabilities.value) {
+        ensureCapabilitiesLoaded();
+      }
       return;
     }
     const prevRunning = snapshot.value.runtime.tasks?.find(
@@ -1396,19 +1434,14 @@ async function syncSnapshot() {
     hasSnapshot.value = true;
     initialLoading.value = false;
     presenceTracker.start();
-    if (prevShareId && nextShareId && nextShareId !== prevShareId) {
+    const shareChanged = Boolean(
+      prevShareId && nextShareId && nextShareId !== prevShareId,
+    );
+    if (shareChanged) {
       resetComfyDrawerState();
-      void fetchColabOneWorkflowShareCapabilities()
-        .then((caps) => {
-          if (!stopped && !sessionExpired.value) {
-            capabilities.value = caps;
-          }
-        })
-        .catch(() => {
-          if (!stopped && colabOneWorkflowShareSessionExpired.value) {
-            markSessionExpired();
-          }
-        });
+    }
+    if (shareChanged || !capabilities.value) {
+      ensureCapabilitiesLoaded();
     }
   } catch {
     if (stopped) return;
@@ -2438,6 +2471,8 @@ onUnmounted(() => {
       @resume="toastManager.resume"
       @dismiss="toastManager.dismiss"
     />
+
+    <ColabOneSelectTooltipHost />
   </AConfigProvider>
 </template>
 

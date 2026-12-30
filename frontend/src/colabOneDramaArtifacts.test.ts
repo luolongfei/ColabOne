@@ -14,7 +14,11 @@ import {
   setColabOneDramaReviewStatus,
 } from "./colabOneDramaReviewStatus";
 import { groupColabOneOutputs } from "./colabOneOutputGallery";
-import { colabOneDramaProject, type ColabOneDramaProject } from "./colabOneShortDrama";
+import {
+  colabOneDramaProject,
+  colabOneDramaSnapshot,
+  type ColabOneDramaProject,
+} from "./colabOneShortDrama";
 import type { WorkflowOutput } from "./types";
 
 function makeDramaOutput(
@@ -136,6 +140,141 @@ describe("parseColabOneDramaOutputMeta", () => {
     );
     expect(shotClip.role).toBe("intermediate");
     expect(shotClip.seriesName).toBe("这不是谢礼");
+  });
+
+  it("parses real short_drama.py multi-tag filenames and honors run_config.artifact_role", () => {
+    const sub768 = parseColabOneDramaOutputMeta(
+      makeDramaOutput({
+        id: "ep1-sub",
+        filename: "海棠藏锋  01 暴雨里的红玫瑰_768P_配乐版_字幕版.mp4",
+      }),
+    );
+    expect(sub768.role).toBe("episode");
+    expect(sub768.seriesName).toBe("海棠藏锋");
+    expect(sub768.episodeNumber).toBe(1);
+    expect(sub768.episodeTitle).toBe("暴雨里的红玫瑰");
+    expect(sub768.cutLabel).toBe("768P 字幕版");
+
+    const clean768 = parseColabOneDramaOutputMeta(
+      makeDramaOutput({
+        id: "ep1-clean",
+        filename: "海棠藏锋  01 暴雨里的红玫瑰_768P_配乐版_净版.mp4",
+      }),
+    );
+    expect(clean768.role).toBe("episode");
+    expect(clean768.episodeNumber).toBe(1);
+    expect(clean768.episodeTitle).toBe("暴雨里的红玫瑰");
+    expect(clean768.cutLabel).toBe("768P 净版");
+
+    const draft480 = parseColabOneDramaOutputMeta(
+      makeDramaOutput({
+        id: "ep1-480-scored",
+        filename: "海棠藏锋  01 暴雨里的红玫瑰_480P_配乐版.mp4",
+      }),
+    );
+    expect(draft480.role).toBe("episode");
+    expect(draft480.episodeNumber).toBe(1);
+    expect(draft480.episodeTitle).toBe("暴雨里的红玫瑰");
+    expect(draft480.cutLabel).toBe("480P 初剪");
+
+    const roleOverrideSub = parseColabOneDramaOutputMeta(
+      makeDramaOutput({
+        id: "ep1-role-sub",
+        filename: "海棠藏锋  01 暴雨里的红玫瑰_768P_配乐版.mp4",
+        run_config: {
+          schema_version: 1,
+          workflow_id: "short-drama-h3",
+          artifact_role: "subtitled_master",
+        },
+      }),
+    );
+    expect(roleOverrideSub.cutLabel).toBe("768P 字幕版");
+
+    const roleOverrideClean = parseColabOneDramaOutputMeta(
+      makeDramaOutput({
+        id: "ep1-role-clean",
+        filename: "海棠藏锋  01 暴雨里的红玫瑰_768P_配乐版.mp4",
+        run_config: {
+          schema_version: 1,
+          workflow_id: "short-drama-h3",
+          artifact_role: "clean_master",
+        },
+      }),
+    );
+    expect(roleOverrideClean.cutLabel).toBe("768P 净版");
+
+    const srtRole = parseColabOneDramaOutputMeta(
+      makeDramaOutput({
+        id: "ep1-srt",
+        kind: "subtitle",
+        extension: "srt",
+        mime: "text/plain",
+        filename: "海棠藏锋  01 暴雨里的红玫瑰_768P_配乐版.srt",
+        run_config: {
+          schema_version: 1,
+          workflow_id: "short-drama-h3",
+          artifact_role: "subtitle_srt",
+        },
+      }),
+    );
+    expect(srtRole.cutLabel).toBe("768P SRT 字幕");
+
+    const assRole = parseColabOneDramaOutputMeta(
+      makeDramaOutput({
+        id: "ep1-ass",
+        kind: "subtitle",
+        extension: "ass",
+        mime: "text/plain",
+        filename: "海棠藏锋  01 暴雨里的红玫瑰_768P_配乐版.ass",
+        run_config: {
+          schema_version: 1,
+          workflow_id: "short-drama-h3",
+          artifact_role: "subtitle_ass",
+        },
+      }),
+    );
+    expect(assRole.cutLabel).toBe("768P ASS 字幕");
+
+    const organized = organizeColabOneDramaOutputGroups(
+      groupColabOneOutputs([
+        makeDramaOutput({
+          id: "ep1-sub",
+          filename: "海棠藏锋  01 暴雨里的红玫瑰_768P_配乐版_字幕版.mp4",
+          created_at: 300,
+          run_config: {
+            schema_version: 1,
+            workflow_id: "short-drama-h3",
+            artifact_role: "subtitled_master",
+          },
+        }),
+        makeDramaOutput({
+          id: "ep1-clean",
+          filename: "海棠藏锋  01 暴雨里的红玫瑰_768P_配乐版_净版.mp4",
+          created_at: 299,
+          run_config: {
+            schema_version: 1,
+            workflow_id: "short-drama-h3",
+            artifact_role: "clean_master",
+          },
+        }),
+        makeDramaOutput({
+          id: "ep1-480",
+          filename: "海棠藏锋  01 暴雨里的红玫瑰_480P_配乐版.mp4",
+          created_at: 100,
+          run_config: {
+            schema_version: 1,
+            workflow_id: "short-drama-h3",
+            artifact_role: "clean_master",
+          },
+        }),
+      ]),
+    );
+    expect(organized).toHaveLength(1);
+    expect(organized[0].drama?.versionCuts?.map((c) => c.cutLabel)).toEqual([
+      "768P 字幕版",
+      "768P 净版",
+      "480P 初剪",
+    ]);
   });
 });
 
@@ -404,6 +543,42 @@ describe("buildColabOneDramaShelfItems", () => {
       "untitled-2",
       "untitled-1",
       "named-recent",
+    ]);
+  });
+
+  it("prefers newest final version cuts over older 480P drafts when resolving direct project outputs", () => {
+    const proj = makeProject("ep-newest", "夜雨来信");
+    const snap = colabOneDramaSnapshot(proj);
+    // versions[0] is newest (inserted via unshift), versions[2] is oldest 480P draft
+    proj.versions = [
+      { task: "t-final-2", pass: "final", output: "out-final-2", plan: snap },
+      { task: "t-final-1", pass: "final", output: "out-final-1", plan: snap },
+      { task: "t-draft-1", pass: "draft", output: "out-draft-1", plan: snap },
+    ];
+    const outputs: WorkflowOutput[] = [
+      makeDramaOutput({
+        id: "out-draft-1",
+        filename: "custom_draft_clip.mp4",
+        created_at: 100,
+      }),
+      makeDramaOutput({
+        id: "out-final-1",
+        filename: "custom_final_v1.mp4",
+        created_at: 200,
+      }),
+      makeDramaOutput({
+        id: "out-final-2",
+        filename: "custom_final_v2.mp4",
+        created_at: 300,
+      }),
+    ];
+    const shelf = buildColabOneDramaShelfItems([proj], outputs, proj.id);
+    const card = shelf.find((item) => item.project?.id === proj.id);
+    expect(card).toBeDefined();
+    expect(card?.deliverableOutputs.map((o) => o.id)).toEqual([
+      "out-final-2",
+      "out-final-1",
+      "out-draft-1",
     ]);
   });
 });

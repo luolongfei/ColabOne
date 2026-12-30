@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -531,5 +532,45 @@ func TestColabOneControllerRunningGPUInfoAndReleaseManagedForClose(t *testing.T)
 	after := h.ctrl.RunningGPUInfoForClose()
 	if after.HasActive || after.ManagedCount != 0 {
 		t.Fatalf("expected no active GPU after ReleaseManagedForClose, got %+v", after)
+	}
+}
+
+func TestReleaseManagedForCloseReleasesAllAndJoinsErrors(t *testing.T) {
+	h := newTestHarness(t, false)
+	ctx := context.Background()
+
+	h.provider.addManagedSession("ep-close-a", "L4", "STANDARD", false)
+	h.provider.addManagedSession("ep-close-b", "L4", "STANDARD", true)
+
+	var attempted []string
+	var mu sync.Mutex
+	h.provider.mu.Lock()
+	h.provider.releaseFn = func(ctx context.Context, endpoint string, onLog LogFunc) (map[string]any, error) {
+		mu.Lock()
+		attempted = append(attempted, endpoint)
+		mu.Unlock()
+		if endpoint == "ep-close-a" {
+			return nil, errors.New("simulated release failure on ep-close-a")
+		}
+		h.provider.Clear(endpoint)
+		return map[string]any{"ok": true}, nil
+	}
+	h.provider.mu.Unlock()
+
+	startGen := h.ctrl.opGen.Load()
+	err := h.ctrl.ReleaseManagedForClose(ctx)
+	if err == nil || !strings.Contains(err.Error(), "simulated release failure on ep-close-a") {
+		t.Fatalf("expected joined error from ep-close-a, got %v", err)
+	}
+	if h.ctrl.opBusy.Load() {
+		t.Fatal("expected opBusy cleared after ReleaseManagedForClose")
+	}
+	if h.ctrl.opGen.Load() <= startGen {
+		t.Fatalf("expected opGen advanced during ReleaseManagedForClose: before=%d after=%d", startGen, h.ctrl.opGen.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attempted) != 2 {
+		t.Fatalf("expected ReleaseManagedForClose to attempt all managed endpoints despite first error, attempted=%v", attempted)
 	}
 }

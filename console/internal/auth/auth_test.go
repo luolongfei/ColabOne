@@ -4805,3 +4805,91 @@ func TestRefreshAccessTokenAccountSwitchAndSameTokenBound(t *testing.T) {
 		t.Fatalf("expected acct-b-tok, got %+v", refCreds)
 	}
 }
+
+func TestBuildRcloneConf_DetectsConcurrentAccountSwitch(t *testing.T) {
+	vault := newMemoryVault()
+	refreshEntered := make(chan struct{})
+	refreshRelease := make(chan struct{})
+	var refreshCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/userinfo" {
+			_, _ = w.Write([]byte(`{"email":"acct-b@example.com","sub":"sub-b","name":"Account B"}`))
+			return
+		}
+		_ = r.ParseForm()
+		if r.FormValue("grant_type") == "refresh_token" {
+			if refreshCalls.Add(1) == 1 {
+				close(refreshEntered)
+				<-refreshRelease
+				_, _ = w.Write([]byte(`{"access_token":"acct-a-refreshed","expires_in":3600}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"acct-b-refreshed","expires_in":3600}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"acct-b-tok","refresh_token":"acct-b-ref","expires_in":3600,"scope":"https://www.googleapis.com/auth/drive.file"}`))
+	}))
+	defer srv.Close()
+
+	// Seed Account A with an expired token and Account A's cloud_project.
+	_ = vault.Set("colab", &ColabOneCredentials{
+		Token:        "acct-a-expired",
+		RefreshToken: "acct-a-ref",
+		Expiry:       "2020-01-01T00:00:00Z",
+		Scopes:       []string{"https://www.googleapis.com/auth/drive.file"},
+	})
+	_ = vault.Set("cloud_project", "proj-acct-a")
+
+	a := NewColabOneAuth(
+		vault,
+		WithHTTPClient(srv.Client()),
+		WithTokenURI(srv.URL+"/token"),
+		WithUserInfoURL(srv.URL+"/userinfo"),
+	)
+
+	// Start BuildRcloneConf with nil quotaProject (auto-read cloud_project): it will block refreshing Account A.
+	type rcloneRes struct {
+		conf string
+		err  error
+	}
+	resCh := make(chan rcloneRes, 1)
+	go func() {
+		conf, err := a.BuildRcloneConf(context.Background(), nil)
+		resCh <- rcloneRes{conf: conf, err: err}
+	}()
+
+	<-refreshEntered
+
+	// Switch to Account B while Account A's refresh is in flight, and set Account B's cloud_project.
+	a.mu.Lock()
+	flowB, err := a.newOAuthFlow("http://127.0.0.1:12345/")
+	if err != nil {
+		a.mu.Unlock()
+		close(refreshRelease)
+		t.Fatalf("newOAuthFlow: %v", err)
+	}
+	a.flow = flowB
+	a.mu.Unlock()
+
+	if _, err := a.colabFinishWithFlow(context.Background(), testAuthCode, flowB); err != nil {
+		close(refreshRelease)
+		t.Fatalf("colabFinishWithFlow for Account B failed: %v", err)
+	}
+	a.quotaMu.Lock()
+	_ = vault.Set("cloud_project", "proj-acct-b")
+	a.quotaMu.Unlock()
+
+	close(refreshRelease)
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("expected BuildRcloneConf to retry cleanly for Account B after account switch, got err=%v", res.err)
+	}
+	if strings.Contains(res.conf, "acct-a-refreshed") || strings.Contains(res.conf, "acct-a-ref") {
+		t.Fatalf("BuildRcloneConf mixed Account A credentials into Account B rclone config: %s", res.conf)
+	}
+	if !strings.Contains(res.conf, "acct-b-tok") || !strings.Contains(res.conf, "proj-acct-b") {
+		t.Fatalf("expected Account B token and proj-acct-b in retried rclone config, got: %s", res.conf)
+	}
+}

@@ -41,7 +41,8 @@ const (
 	colabOneDefaultMaxRetries     = 3
 	colabOneWriteTimeout          = 15 * time.Second
 	colabOneShutdownTimeout       = 10 * time.Second
-	colabOneExecBufferSize        = 512
+	colabOneDefaultMaxOutputBytes = 32 << 20 // 32 MiB rolling cap on retained ExecuteCode outputs
+	colabOneExecMaxQueueItems     = 8192     // safety bound on per-execution pending queue items
 )
 
 type colabOneTimeoutError struct{}
@@ -162,13 +163,15 @@ func (o ColabOneKernelOptions) GoString() string {
 
 // ColabOneExecuteOptions configures a single ExecuteCode invocation.
 type ColabOneExecuteOptions struct {
-	AllowStdin   bool
-	Silent       bool
-	StoreHistory bool
-	Timeout      time.Duration
-	OutputHook   func(ColabOneKernelOutput)
-	StdinHook    func(prompt string, password bool) (string, error)
-	RequestHook  ColabOneRequestHook
+	AllowStdin     bool
+	Silent         bool
+	StoreHistory   bool
+	Timeout        time.Duration
+	DiscardOutputs bool
+	MaxOutputBytes int
+	OutputHook     func(ColabOneKernelOutput)
+	StdinHook      func(prompt string, password bool) (string, error)
+	RequestHook    ColabOneRequestHook
 }
 
 type wsConnection struct {
@@ -290,9 +293,107 @@ func (ws *wsConnection) writeJSON(parentCtx context.Context, msg *ColabOneWSMess
 
 type pendingExecution struct {
 	msgID       string
-	msgCh       chan *ColabOneWSMessage
-	done        chan struct{}
+	mu          sync.Mutex
+	queue       []*ColabOneWSMessage
+	closed      bool
+	notify      chan struct{}
 	requestHook ColabOneRequestHook
+}
+
+func newPendingExecution(msgID string, requestHook ColabOneRequestHook) *pendingExecution {
+	return &pendingExecution{
+		msgID:       msgID,
+		notify:      make(chan struct{}, 1),
+		requestHook: requestHook,
+	}
+}
+
+func (e *pendingExecution) enqueue(msg *ColabOneWSMessage) {
+	if msg == nil {
+		return
+	}
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	if len(e.queue) >= colabOneExecMaxQueueItems {
+		// Evict the oldest droppable stream frame so protocol/control messages
+		// (execute_reply, status, input_request, error, clear_output) are never lost
+		// and readerLoop never stalls ws.conn.Read (keeping Pong frames flowing).
+		evicted := false
+		for i, queued := range e.queue {
+			if queued != nil && queued.MsgType == "stream" {
+				copy(e.queue[i:], e.queue[i+1:])
+				e.queue[len(e.queue)-1] = nil
+				e.queue = e.queue[:len(e.queue)-1]
+				evicted = true
+				break
+			}
+		}
+		if !evicted && msg.MsgType == "stream" {
+			e.mu.Unlock()
+			return
+		}
+	}
+	e.queue = append(e.queue, msg)
+	select {
+	case e.notify <- struct{}{}:
+	default:
+	}
+	e.mu.Unlock()
+}
+
+func (e *pendingExecution) dequeue() (*ColabOneWSMessage, bool) {
+	e.mu.Lock()
+	if len(e.queue) == 0 {
+		e.mu.Unlock()
+		return nil, false
+	}
+	msg := e.queue[0]
+	e.queue[0] = nil
+	e.queue = e.queue[1:]
+	if len(e.queue) == 0 {
+		e.queue = nil
+	} else {
+		select {
+		case e.notify <- struct{}{}:
+		default:
+		}
+	}
+	e.mu.Unlock()
+	return msg, true
+}
+
+func (e *pendingExecution) close() {
+	e.mu.Lock()
+	e.closed = true
+	for i := range e.queue {
+		e.queue[i] = nil
+	}
+	e.queue = nil
+	e.mu.Unlock()
+}
+
+func estimateKernelOutputBytes(out ColabOneKernelOutput) int {
+	n := len(out.OutputType) + len(out.Name) + len(out.Text) + len(out.Ename) + len(out.Evalue)
+	for _, tb := range out.Traceback {
+		n += len(tb)
+	}
+	if len(out.Data) > 0 {
+		if raw, err := json.Marshal(out.Data); err == nil {
+			n += len(raw)
+		}
+	}
+	if len(out.Metadata) > 0 {
+		if raw, err := json.Marshal(out.Metadata); err == nil {
+			n += len(raw)
+		}
+	}
+	if n < 64 {
+		n = 64
+	}
+	return n
 }
 
 // ColabOneKernelClient manages a Jupyter Server Kernel REST + WebSocket connection.
@@ -700,17 +801,12 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 		},
 	)
 
-	exec := &pendingExecution{
-		msgID:       reqMsg.MsgID,
-		msgCh:       make(chan *ColabOneWSMessage, colabOneExecBufferSize),
-		done:        make(chan struct{}),
-		requestHook: opts.RequestHook,
-	}
+	exec := newPendingExecution(reqMsg.MsgID, opts.RequestHook)
 
 	c.registerPending(exec)
 	defer func() {
 		c.unregisterPending(exec.msgID)
-		close(exec.done)
+		exec.close()
 	}()
 
 	if err := ws.writeJSON(execCtx, reqMsg); err != nil {
@@ -728,9 +824,44 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 	}
 
 	outputs := make([]ColabOneKernelOutput, 0)
+	outputSizes := make([]int, 0)
+	retainedBytes := 0
+	maxOutputBytes := opts.MaxOutputBytes
+	if maxOutputBytes == 0 {
+		maxOutputBytes = colabOneDefaultMaxOutputBytes
+	}
+	sawErrorOutput := false
 	gotIdle := false
 	gotReply := false
 	var replyContent map[string]any
+
+	recordOutput := func(out ColabOneKernelOutput) {
+		if out.OutputType == "error" {
+			sawErrorOutput = true
+		}
+		if opts.OutputHook != nil {
+			opts.OutputHook(out)
+		}
+		if opts.DiscardOutputs {
+			return
+		}
+		sz := estimateKernelOutputBytes(out)
+		if maxOutputBytes > 0 {
+			if sz > maxOutputBytes && out.OutputType == "stream" && len(out.Text) > maxOutputBytes {
+				out.Text = out.Text[len(out.Text)-maxOutputBytes:]
+				sz = estimateKernelOutputBytes(out)
+			}
+			for len(outputs) > 0 && retainedBytes+sz > maxOutputBytes {
+				retainedBytes -= outputSizes[0]
+				outputs[0] = ColabOneKernelOutput{}
+				outputs = outputs[1:]
+				outputSizes = outputSizes[1:]
+			}
+		}
+		outputs = append(outputs, out)
+		outputSizes = append(outputSizes, sz)
+		retainedBytes += sz
+	}
 
 	processMsg := func(msg *ColabOneWSMessage) (finished bool, execErr error) {
 		switch msg.MsgType {
@@ -741,10 +872,7 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 					Name:       stringFromMap(msg.Content, "name"),
 					Text:       stringOrJoinedFromAny(msg.Content["text"]),
 				}
-				outputs = append(outputs, out)
-				if opts.OutputHook != nil {
-					opts.OutputHook(out)
-				}
+				recordOutput(out)
 			}
 		case "execute_result", "display_data":
 			if msg.Channel == "" || msg.Channel == "iopub" {
@@ -753,10 +881,7 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 					Data:       mapFromAny(msg.Content["data"]),
 					Metadata:   mapFromAny(msg.Content["metadata"]),
 				}
-				outputs = append(outputs, out)
-				if opts.OutputHook != nil {
-					opts.OutputHook(out)
-				}
+				recordOutput(out)
 			}
 		case "error":
 			if msg.Channel == "" || msg.Channel == "iopub" {
@@ -766,14 +891,13 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 					Evalue:     stringFromMap(msg.Content, "evalue"),
 					Traceback:  stringSliceFromAny(msg.Content["traceback"]),
 				}
-				outputs = append(outputs, out)
-				if opts.OutputHook != nil {
-					opts.OutputHook(out)
-				}
+				recordOutput(out)
 			}
 		case "clear_output":
 			if msg.Channel == "" || msg.Channel == "iopub" {
 				outputs = outputs[:0]
+				outputSizes = outputSizes[:0]
+				retainedBytes = 0
 			}
 		case "status":
 			if (msg.Channel == "" || msg.Channel == "iopub") && stringFromMap(msg.Content, "execution_state") == "idle" {
@@ -807,14 +931,7 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 	finalize := func() ([]ColabOneKernelOutput, error) {
 		status := stringFromMap(replyContent, "status")
 		if status == "error" {
-			hasErrOutput := false
-			for _, out := range outputs {
-				if out.OutputType == "error" {
-					hasErrOutput = true
-					break
-				}
-			}
-			if !hasErrOutput {
+			if !opts.DiscardOutputs && !sawErrorOutput {
 				ename := stringFromMap(replyContent, "ename")
 				if ename == "" {
 					ename = "Error"
@@ -841,8 +958,7 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 	}
 
 	for {
-		select {
-		case msg := <-exec.msgCh:
+		if msg, ok := exec.dequeue(); ok {
 			finished, procErr := processMsg(msg)
 			if procErr != nil {
 				return outputs, procErr
@@ -850,6 +966,10 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 			if finished {
 				return finalize()
 			}
+			continue
+		}
+		select {
+		case <-exec.notify:
 		case <-execCtx.Done():
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return outputs, context.Canceled
@@ -860,17 +980,16 @@ func (c *ColabOneKernelClient) ExecuteCode(ctx context.Context, code string, opt
 			// a server that closes right after sending status:idle + execute_reply
 			// still completes cleanly.
 			for {
-				select {
-				case msg := <-exec.msgCh:
-					finished, procErr := processMsg(msg)
-					if procErr != nil {
-						return outputs, procErr
-					}
-					if finished {
-						return finalize()
-					}
-				default:
+				msg, ok := exec.dequeue()
+				if !ok {
 					return outputs, ws.closedErr()
+				}
+				finished, procErr := processMsg(msg)
+				if procErr != nil {
+					return outputs, procErr
+				}
+				if finished {
+					return finalize()
 				}
 			}
 		}
@@ -1030,12 +1149,7 @@ func (c *ColabOneKernelClient) readerLoop(ws *wsConnection) {
 			continue
 		}
 
-		select {
-		case exec.msgCh <- msg:
-		case <-exec.done:
-		case <-ws.ctx.Done():
-			return
-		}
+		exec.enqueue(msg)
 	}
 }
 

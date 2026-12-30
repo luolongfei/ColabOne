@@ -58,8 +58,13 @@ def colabone_update():
     def _check_status_idle(status_obj):
         if status_obj.get("state") == "releasing":
             raise RuntimeError("实例正在释放，未执行更新")
+        if status_obj.get("resetting"):
+            raise RuntimeError("实例正在重置，未执行更新")
         if (
-            any(t.get("state") == "running" for t in status_obj.get("tasks", []))
+            any(
+                t.get("state") in ("running", "queued")
+                for t in status_obj.get("tasks", [])
+            )
             or status_obj.get("loaded_model")
             or status_obj.get("active_engine")
         ):
@@ -253,19 +258,60 @@ def colabone_update():
     except (OSError, ProcessLookupError, IndexError):
         raise RuntimeError("远端管理服务进程已退出或不可访问，未执行更新") from None
     os.kill(pid, signal.SIGTERM)
+    exited = False
     for _ in range(600):
         if not Path(f"/proc/{pid}").exists():
+            exited = True
             break
         # A parent may not reap immediately; zombies no longer hold the port.
         # If starttime changed, the original PID exited and was recycled.
         try:
             proc_state, loop_starttime = _read_proc_state_and_starttime(pid)
             if proc_state == "Z" or loop_starttime != orig_starttime:
+                exited = True
                 break
         except (OSError, IndexError):
+            exited = True
             break
         time.sleep(0.1)
-    else:
+    if not exited:
+        # Verify starttime before escalating to SIGKILL so a recycled PID is never harmed.
+        try:
+            proc_state, kill_starttime = _read_proc_state_and_starttime(pid)
+            if proc_state == "Z" or kill_starttime != orig_starttime:
+                exited = True
+            else:
+                try:
+                    if hasattr(os, "getpgid") and hasattr(os, "killpg") and os.getpgid(pid) == pid:
+                        os.killpg(pid, signal.SIGKILL)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    exited = True
+                except OSError:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        exited = True
+                    except OSError:
+                        pass
+        except (OSError, IndexError):
+            exited = True
+        if not exited:
+            for _ in range(50):
+                if not Path(f"/proc/{pid}").exists():
+                    exited = True
+                    break
+                try:
+                    proc_state, loop_starttime = _read_proc_state_and_starttime(pid)
+                    if proc_state == "Z" or loop_starttime != orig_starttime:
+                        exited = True
+                        break
+                except (OSError, IndexError):
+                    exited = True
+                    break
+                time.sleep(0.1)
+    if not exited:
         raise RuntimeError("旧服务未退出，未替换代码，请稍后重试")
     emit_log("旧服务已退出，正在切换新版代码并重启管理服务")
     env = dict(

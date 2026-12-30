@@ -8,12 +8,15 @@ import (
 	"github.com/luolongfei/ColabOne/console/internal/previs"
 	"os"
 	"sync"
+	"time"
 )
 
 type colabOnePrevisJob struct {
 	sync.Mutex
-	id     string
-	cancel context.CancelFunc
+	id      string
+	cancel  context.CancelFunc
+	done    chan struct{}
+	closing bool
 }
 
 func (d *ColabOneDesktop) canRenderPrevis(ctx context.Context) bool {
@@ -28,14 +31,29 @@ func (d *ColabOneDesktop) DramaPrevis(ctx context.Context, id string, plan previ
 	}
 	job := &d.previs
 	job.Lock()
+	if job.closing || d.appQuitting.Load() {
+		job.Unlock()
+		return "", errors.New("应用正在退出，已取消白模生成")
+	}
 	if job.cancel != nil {
 		job.Unlock()
 		return "", errors.New("另一镜正在生成白模")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	job.cancel, job.id = cancel, id
+	done := make(chan struct{})
+	job.cancel, job.id, job.done = cancel, id, done
 	job.Unlock()
-	defer func() { cancel(); job.Lock(); job.cancel = nil; job.id = ""; job.Unlock() }()
+	defer func() {
+		cancel()
+		job.Lock()
+		if job.done == done {
+			job.cancel = nil
+			job.id = ""
+			job.done = nil
+		}
+		job.Unlock()
+		close(done)
+	}()
 	dir, err := os.MkdirTemp("", "colabone-previs-")
 	if err != nil {
 		return "", errors.New("无法创建白模工作目录")
@@ -56,5 +74,30 @@ func (d *ColabOneDesktop) CancelDramaPrevis(ctx context.Context, id string) {
 	defer job.Unlock()
 	if job.cancel != nil && job.id == id {
 		job.cancel()
+	}
+}
+
+func (d *ColabOneDesktop) closePrevis(timeout time.Duration) {
+	job := &d.previs
+	job.Lock()
+	job.closing = true
+	cancel := job.cancel
+	done := job.done
+	job.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done == nil {
+		return
+	}
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }

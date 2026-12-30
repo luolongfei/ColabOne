@@ -251,6 +251,8 @@ func (a *ColabOneListedAssignment) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		Accelerator           string                    `json:"accelerator"`
 		Endpoint              string                    `json:"endpoint"`
+		RuntimeName           string                    `json:"runtimeName"`
+		RuntimeNameSnake      string                    `json:"runtime_name"`
 		Variant               json.RawMessage           `json:"variant"`
 		MachineShape          json.RawMessage           `json:"machineShape"`
 		MachineShapeSnake     json.RawMessage           `json:"machine_shape"`
@@ -274,6 +276,11 @@ func (a *ColabOneListedAssignment) UnmarshalJSON(data []byte) error {
 	}
 	a.Accelerator = raw.Accelerator
 	a.Endpoint = raw.Endpoint
+	rtName := strings.TrimSpace(raw.RuntimeName)
+	if rtName == "" {
+		rtName = strings.TrimSpace(raw.RuntimeNameSnake)
+	}
+	a.RuntimeName = rtName
 	a.Variant = variant
 	a.MachineShape = shape
 	if raw.RuntimeProxyInfo != nil {
@@ -383,12 +390,17 @@ func (a ColabOneAssignment) GoString() string {
 	return a.String()
 }
 
-// UnmarshalJSON decodes variant whether represented as an int (0/1/2) or string.
+// UnmarshalJSON decodes variant and machineShape whether represented as ints or strings,
+// along with optional runtimeName.
 func (a *ColabOneAssignment) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		Endpoint              string                    `json:"endpoint"`
+		RuntimeName           string                    `json:"runtimeName"`
+		RuntimeNameSnake      string                    `json:"runtime_name"`
 		Accelerator           string                    `json:"accelerator"`
 		Variant               json.RawMessage           `json:"variant"`
+		MachineShape          json.RawMessage           `json:"machineShape"`
+		MachineShapeSnake     json.RawMessage           `json:"machine_shape"`
 		RuntimeProxyInfo      *ColabOneRuntimeProxyInfo `json:"runtimeProxyInfo"`
 		RuntimeProxyInfoSnake *ColabOneRuntimeProxyInfo `json:"runtime_proxy_info"`
 	}
@@ -399,9 +411,23 @@ func (a *ColabOneAssignment) UnmarshalJSON(data []byte) error {
 	if err != nil {
 		return fmt.Errorf("colabclient: invalid assignment variant: %w", err)
 	}
+	shapeRaw := raw.MachineShape
+	if len(bytes.TrimSpace(shapeRaw)) == 0 {
+		shapeRaw = raw.MachineShapeSnake
+	}
+	shape, err := parseMachineShape(shapeRaw)
+	if err != nil {
+		return fmt.Errorf("colabclient: invalid assignment machineShape: %w", err)
+	}
 	a.Endpoint = raw.Endpoint
+	rtName := strings.TrimSpace(raw.RuntimeName)
+	if rtName == "" {
+		rtName = strings.TrimSpace(raw.RuntimeNameSnake)
+	}
+	a.RuntimeName = rtName
 	a.Accelerator = raw.Accelerator
 	a.Variant = variant
+	a.MachineShape = shape
 	if raw.RuntimeProxyInfo != nil {
 		a.RuntimeProxyInfo = *raw.RuntimeProxyInfo
 	} else if raw.RuntimeProxyInfoSnake != nil {

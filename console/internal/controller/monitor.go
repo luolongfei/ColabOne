@@ -937,6 +937,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						c.lastLegacyKeepalive = 0
 						c.lastCUReleasePoll = 0
 						c.lastCUAutoReleaseAttempt = 0
+						c.hostCURunBaselineConsumed = 0
 						c.lastAuth = 0
 						c.remoteWorkflowVersions = make(map[string]float64)
 						c.taskActivity = make(map[string]taskActivitySig)
@@ -967,6 +968,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 								c.lastLegacyKeepalive = 0
 								c.lastCUReleasePoll = 0
 								c.lastCUAutoReleaseAttempt = 0
+								c.hostCURunBaselineConsumed = 0
 								c.remoteWorkflowVersions = make(map[string]float64)
 								c.taskActivity = make(map[string]taskActivitySig)
 								c.taskLogCursor = make(map[string]int64)
@@ -1090,6 +1092,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 						c.lastLegacyKeepalive = 0
 						c.lastCUReleasePoll = 0
 						c.lastCUAutoReleaseAttempt = 0
+						c.hostCURunBaselineConsumed = 0
 						c.lastAuth = 0
 						clear(c.instanceStates)
 						clear(c.monitorHealth)
@@ -1175,6 +1178,7 @@ func (c *ColabOneController) MonitorOnce(ctx context.Context) {
 									c.lastLegacyKeepalive = 0
 									c.lastCUReleasePoll = 0
 									c.lastCUAutoReleaseAttempt = 0
+									c.hostCURunBaselineConsumed = 0
 									c.remoteWorkflowVersions = make(map[string]float64)
 									c.taskActivity = make(map[string]taskActivitySig)
 									c.taskLogCursor = make(map[string]int64)
@@ -1781,9 +1785,7 @@ func (c *ColabOneController) checkCUAutoRelease(ctx context.Context, now float64
 		// Only share-owned GPUs are running; each share enforces its own independent CU quota.
 		return
 	}
-	if now <= 0 {
-		now = nowUnixFloat()
-	}
+	now = nowUnixFloat()
 	c.mu.Lock()
 	releaseMode, _, cuLimit, _ := c.currentReleasePolicyLocked()
 	lastAuth := c.lastAuth
@@ -1796,7 +1798,7 @@ func (c *ColabOneController) checkCUAutoRelease(ctx context.Context, now float64
 	if lastAttempt > 0 && now-lastAttempt < 20.0 {
 		return
 	}
-	consumed, rate, _, _, active := c.currentRunCUConsumption(now)
+	consumed, rate, _, _, active := c.hostRunCUConsumption(now)
 	if !active {
 		return
 	}
@@ -1806,7 +1808,10 @@ func (c *ColabOneController) checkCUAutoRelease(ctx context.Context, now float64
 		c.lastCUReleasePoll = now
 		c.mu.Unlock()
 		acctGen, acctCreds := c.snapshotAccountGuard()
-		if acct, err := c.provider.Account(ctx); err == nil && acct != nil {
+		acctCtx, acctCancel := context.WithTimeout(ctx, colabOneMonitorAccountTimeout)
+		acct, err := c.provider.Account(acctCtx)
+		acctCancel()
+		if err == nil && acct != nil {
 			if c.applyAccountRefreshIfCurrent(acctGen, acctCreds, acct, nowUnixFloat()) {
 				c.observerWake.Set()
 			}
@@ -1814,13 +1819,14 @@ func (c *ColabOneController) checkCUAutoRelease(ctx context.Context, now float64
 		if c.isShuttingDown(ctx) || c.opBusy.Load() {
 			return
 		}
+		now = nowUnixFloat()
 		c.mu.Lock()
 		releaseMode, _, cuLimit, _ = c.currentReleasePolicyLocked()
 		c.mu.Unlock()
 		if releaseMode != COLABONE_RELEASE_MODE_CU_LIMIT || cuLimit < COLABONE_MIN_RELEASE_CU_LIMIT {
 			return
 		}
-		consumed, _, _, _, active = c.currentRunCUConsumption(now)
+		consumed, _, _, _, active = c.hostRunCUConsumption(now)
 		if !active {
 			return
 		}

@@ -24,6 +24,7 @@ import {
 } from "@phosphor-icons/vue";
 import ColabOneBrandIcon from "./ColabOneBrandIcon.vue";
 import ColabOneSecretInput from "./ColabOneSecretInput.vue";
+import ColabOneTooltip from "./ColabOneTooltip.vue";
 import { colabOneCommand } from "./api";
 import { resolveColabOneSmtpPresetBrand } from "./colabOneBrandIcons";
 import type {
@@ -139,6 +140,8 @@ const telegramTouched = ref(false);
 const emailTouched = ref(false);
 
 let isUnmounted = false;
+let syncEpoch = 0;
+let refreshSeq = 0;
 let releaseOverlayBack: (() => void) | null = null;
 
 onBeforeUnmount(() => {
@@ -190,9 +193,13 @@ watch(
 watch(
   () => props.open,
   (isOpen) => {
+    syncEpoch += 1;
     releaseOverlayBack?.();
     releaseOverlayBack = null;
-    if (!isOpen) return;
+    if (!isOpen) {
+      loadingRemote.value = false;
+      return;
+    }
     statusError.value = "";
     barkExpanded.value = true;
     telegramExpanded.value = false;
@@ -204,9 +211,8 @@ watch(
       );
     }
     releaseOverlayBack = registerColabOneOverlayBack(() => {
-      if (!isBusyAny.value) {
-        emit("update:open", false);
-      }
+      if (isBusyAny.value) return false;
+      emit("update:open", false);
     });
     void refreshFromServer();
   },
@@ -214,13 +220,17 @@ watch(
 );
 
 async function refreshFromServer() {
+  const epoch = syncEpoch;
+  const seq = ++refreshSeq;
   loadingRemote.value = true;
   try {
     const raw = await colabOneCommand<Partial<ColabOneNotificationSettings>>(
       "share.notifications.get",
       {},
     );
-    if (isUnmounted || !props.open) return;
+    if (isUnmounted || !props.open || epoch !== syncEpoch || seq !== refreshSeq) {
+      return;
+    }
     const normalized = normalizeColabOneNotificationSettings(
       raw || createColabOneDefaultNotificationSettings(),
     );
@@ -232,7 +242,7 @@ async function refreshFromServer() {
   } catch {
     // Keep existing snapshot settings if refresh fails transiently.
   } finally {
-    if (!isUnmounted) {
+    if (!isUnmounted && seq === refreshSeq) {
       loadingRemote.value = false;
     }
   }
@@ -353,6 +363,57 @@ const canSaveEmail = computed(() =>
   canSaveEmailDraft(emailDraft.value, localSettings.value.email),
 );
 
+const barkSaveTooltip = computed(() => {
+  if (!canSaveBark.value && barkValidationErrorKey.value) {
+    return t(barkValidationErrorKey.value);
+  }
+  return "";
+});
+
+const telegramSaveTooltip = computed(() => {
+  if (!canSaveTelegram.value && telegramValidationErrorKey.value) {
+    return t(telegramValidationErrorKey.value);
+  }
+  return "";
+});
+
+const emailSaveTooltip = computed(() => {
+  if (!canSaveEmail.value && emailValidationErrorKey.value) {
+    return t(emailValidationErrorKey.value);
+  }
+  return "";
+});
+
+const barkTestTooltip = computed(() => {
+  if (!localSettings.value.bark.configured) {
+    return t("notifications.testNeedConfigHint");
+  }
+  if (barkDirty.value) {
+    return t("notifications.testSaveFirstHint");
+  }
+  return "";
+});
+
+const telegramTestTooltip = computed(() => {
+  if (!localSettings.value.telegram.configured) {
+    return t("notifications.testNeedConfigHint");
+  }
+  if (telegramDirty.value) {
+    return t("notifications.testSaveFirstHint");
+  }
+  return "";
+});
+
+const emailTestTooltip = computed(() => {
+  if (!localSettings.value.email.configured) {
+    return t("notifications.testNeedConfigHint");
+  }
+  if (emailDirty.value) {
+    return t("notifications.testSaveFirstHint");
+  }
+  return "";
+});
+
 const barkParsedDraftCount = computed(() => {
   if (!barkDraft.value.device_key.trim()) {
     return localSettings.value.bark.recipient_count || 0;
@@ -434,6 +495,7 @@ async function saveSharePatch(
   payload: Record<string, unknown>,
   resetChannel?: RemoteChannel | "all",
 ): Promise<ColabOneNotificationSettings> {
+  syncEpoch += 1;
   statusError.value = "";
   const res = await colabOneCommand<
     | Partial<ColabOneNotificationSettings>
@@ -504,8 +566,18 @@ function tryAutoSplitBarkServer() {
     parsed.serverUrl || COLABONE_DEFAULT_BARK_SERVER_URL;
   barkDraft.value.device_key = parsed.deviceKey;
   if (parsed.group) barkDraft.value.group = parsed.group;
-  if (parsed.sound) barkDraft.value.sound = parsed.sound;
-  if (parsed.level) barkDraft.value.level = parsed.level;
+  if (
+    parsed.sound &&
+    (COLABONE_BARK_SOUND_VALUES as readonly string[]).includes(parsed.sound)
+  ) {
+    barkDraft.value.sound = parsed.sound;
+  }
+  if (
+    parsed.level &&
+    (COLABONE_BARK_LEVEL_VALUES as readonly string[]).includes(parsed.level)
+  ) {
+    barkDraft.value.level = parsed.level;
+  }
   barkTouched.value = true;
   emit("notify", t("notifications.barkSplitToast"), "info");
 }
@@ -706,6 +778,7 @@ function onEmailSecurityChange(val: unknown) {
     :mask-closable="!isBusyAny"
     :keyboard="!isBusyAny"
     :z-index="1060"
+    destroy-on-close
     wrap-class-name="co-guest-notif-modal-wrap"
     @cancel="emit('update:open', false)"
   >
@@ -1145,32 +1218,51 @@ function onEmailSecurityChange(val: unknown) {
           </p>
 
           <ASpace :size="8" wrap class="co-gn-actions">
-            <AButton
-              type="primary"
-              size="small"
-              :loading="savingChannel === 'bark'"
-              :disabled="
-                disabled || isChannelBusy('bark') || isSavingAny || !canSaveBark
-              "
-              data-testid="guest-notif-bark-save-btn"
-              @click="saveBark"
+            <ColabOneTooltip
+              :title="barkSaveTooltip"
+              :disabled="!barkSaveTooltip"
+              placement="top"
             >
-              {{ t("notifications.saveBtn") }}
-            </AButton>
-            <AButton
-              size="small"
-              :loading="testingChannel === 'bark'"
-              :disabled="
-                disabled ||
-                !localSettings.bark.configured ||
-                barkDirty ||
-                isBusyAny
-              "
-              data-testid="guest-notif-bark-test-btn"
-              @click="testChannel('bark')"
+              <span class="co-gn-tooltip-wrap">
+                <AButton
+                  type="primary"
+                  size="small"
+                  :loading="savingChannel === 'bark'"
+                  :disabled="
+                    disabled ||
+                    isChannelBusy('bark') ||
+                    isSavingAny ||
+                    !canSaveBark
+                  "
+                  data-testid="guest-notif-bark-save-btn"
+                  @click="saveBark"
+                >
+                  {{ t("notifications.saveBtn") }}
+                </AButton>
+              </span>
+            </ColabOneTooltip>
+            <ColabOneTooltip
+              :title="barkTestTooltip"
+              :disabled="!barkTestTooltip"
+              placement="top"
             >
-              {{ t("notifications.testBtn") }}
-            </AButton>
+              <span class="co-gn-tooltip-wrap">
+                <AButton
+                  size="small"
+                  :loading="testingChannel === 'bark'"
+                  :disabled="
+                    disabled ||
+                    !localSettings.bark.configured ||
+                    barkDirty ||
+                    isBusyAny
+                  "
+                  data-testid="guest-notif-bark-test-btn"
+                  @click="testChannel('bark')"
+                >
+                  {{ t("notifications.testBtn") }}
+                </AButton>
+              </span>
+            </ColabOneTooltip>
             <APopconfirm
               v-if="localSettings.bark.configured"
               placement="topRight"
@@ -1422,35 +1514,51 @@ function onEmailSecurityChange(val: unknown) {
           </p>
 
           <ASpace :size="8" wrap class="co-gn-actions">
-            <AButton
-              type="primary"
-              size="small"
-              :loading="savingChannel === 'telegram'"
-              :disabled="
-                disabled ||
-                isChannelBusy('telegram') ||
-                isSavingAny ||
-                !canSaveTelegram
-              "
-              data-testid="guest-notif-telegram-save-btn"
-              @click="saveTelegram"
+            <ColabOneTooltip
+              :title="telegramSaveTooltip"
+              :disabled="!telegramSaveTooltip"
+              placement="top"
             >
-              {{ t("notifications.saveBtn") }}
-            </AButton>
-            <AButton
-              size="small"
-              :loading="testingChannel === 'telegram'"
-              :disabled="
-                disabled ||
-                !localSettings.telegram.configured ||
-                telegramDirty ||
-                isBusyAny
-              "
-              data-testid="guest-notif-telegram-test-btn"
-              @click="testChannel('telegram')"
+              <span class="co-gn-tooltip-wrap">
+                <AButton
+                  type="primary"
+                  size="small"
+                  :loading="savingChannel === 'telegram'"
+                  :disabled="
+                    disabled ||
+                    isChannelBusy('telegram') ||
+                    isSavingAny ||
+                    !canSaveTelegram
+                  "
+                  data-testid="guest-notif-telegram-save-btn"
+                  @click="saveTelegram"
+                >
+                  {{ t("notifications.saveBtn") }}
+                </AButton>
+              </span>
+            </ColabOneTooltip>
+            <ColabOneTooltip
+              :title="telegramTestTooltip"
+              :disabled="!telegramTestTooltip"
+              placement="top"
             >
-              {{ t("notifications.testBtn") }}
-            </AButton>
+              <span class="co-gn-tooltip-wrap">
+                <AButton
+                  size="small"
+                  :loading="testingChannel === 'telegram'"
+                  :disabled="
+                    disabled ||
+                    !localSettings.telegram.configured ||
+                    telegramDirty ||
+                    isBusyAny
+                  "
+                  data-testid="guest-notif-telegram-test-btn"
+                  @click="testChannel('telegram')"
+                >
+                  {{ t("notifications.testBtn") }}
+                </AButton>
+              </span>
+            </ColabOneTooltip>
             <APopconfirm
               v-if="localSettings.telegram.configured"
               placement="topRight"
@@ -1793,35 +1901,51 @@ function onEmailSecurityChange(val: unknown) {
           </p>
 
           <ASpace :size="8" wrap class="co-gn-actions">
-            <AButton
-              type="primary"
-              size="small"
-              :loading="savingChannel === 'email'"
-              :disabled="
-                disabled ||
-                isChannelBusy('email') ||
-                isSavingAny ||
-                !canSaveEmail
-              "
-              data-testid="guest-notif-email-save-btn"
-              @click="saveEmail"
+            <ColabOneTooltip
+              :title="emailSaveTooltip"
+              :disabled="!emailSaveTooltip"
+              placement="top"
             >
-              {{ t("notifications.saveBtn") }}
-            </AButton>
-            <AButton
-              size="small"
-              :loading="testingChannel === 'email'"
-              :disabled="
-                disabled ||
-                !localSettings.email.configured ||
-                emailDirty ||
-                isBusyAny
-              "
-              data-testid="guest-notif-email-test-btn"
-              @click="testChannel('email')"
+              <span class="co-gn-tooltip-wrap">
+                <AButton
+                  type="primary"
+                  size="small"
+                  :loading="savingChannel === 'email'"
+                  :disabled="
+                    disabled ||
+                    isChannelBusy('email') ||
+                    isSavingAny ||
+                    !canSaveEmail
+                  "
+                  data-testid="guest-notif-email-save-btn"
+                  @click="saveEmail"
+                >
+                  {{ t("notifications.saveBtn") }}
+                </AButton>
+              </span>
+            </ColabOneTooltip>
+            <ColabOneTooltip
+              :title="emailTestTooltip"
+              :disabled="!emailTestTooltip"
+              placement="top"
             >
-              {{ t("notifications.testBtn") }}
-            </AButton>
+              <span class="co-gn-tooltip-wrap">
+                <AButton
+                  size="small"
+                  :loading="testingChannel === 'email'"
+                  :disabled="
+                    disabled ||
+                    !localSettings.email.configured ||
+                    emailDirty ||
+                    isBusyAny
+                  "
+                  data-testid="guest-notif-email-test-btn"
+                  @click="testChannel('email')"
+                >
+                  {{ t("notifications.testBtn") }}
+                </AButton>
+              </span>
+            </ColabOneTooltip>
             <APopconfirm
               v-if="localSettings.email.configured"
               placement="topRight"
@@ -2210,6 +2334,10 @@ function onEmailSecurityChange(val: unknown) {
 
 .co-gn-actions {
   margin-top: 2px;
+}
+
+.co-gn-tooltip-wrap {
+  display: inline-flex;
 }
 
 .co-gn-security-foot {

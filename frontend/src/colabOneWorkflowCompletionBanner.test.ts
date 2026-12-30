@@ -1172,7 +1172,7 @@ describe("colabOneWorkflowCompletionBanner", () => {
         findColabOneGroupForCompletedBanner(partialRemaining, onlyT3Outputs)?.id,
       ).toBe("item:e3000000000000000000000000000001");
 
-      // Delete all outputs of the batch -> banner clears automatically.
+      // Delete all outputs of the batch: banner clears automatically.
       expect(
         tracker.sync({
           loaded: true,
@@ -1189,6 +1189,87 @@ describe("colabOneWorkflowCompletionBanner", () => {
           nowSec: 1730003135,
         }),
       ).toBeNull();
+    });
+
+    it("matches grouped drama intermediate collections via item.task_id when group.taskId is empty", () => {
+      const interGroup = {
+        ...groupColabOneOutputs([
+          makeOutput({
+            id: "inter-item-1",
+            workflow_id: "short-drama-studio",
+            workflow_name: "短剧片场",
+            filename: "shot_01.mp4",
+            extension: "mp4",
+            mime: "video/mp4",
+            kind: "video",
+            task_id: "task-drama-inter-1",
+            created_at: 1730004000,
+          }),
+        ])[0],
+        id: "drama-intermediate:demo-series",
+        taskId: "",
+      };
+
+      const matched = findColabOneGroupForCompletedBanner(
+        {
+          groupId: "",
+          taskId: "task-drama-inter-1",
+          workflowId: "short-drama-studio",
+          completedAt: 1730004001,
+        },
+        [interGroup],
+      );
+      expect(matched?.id).toBe("drama-intermediate:demo-series");
+
+      const tracker = createColabOneCompletionBannerTracker();
+      tracker.sync({
+        loaded: true,
+        scope: "acct:drama@example.com",
+        runtimeId: "rt-drama",
+        runtimeState: "ready",
+        tasks: [
+          {
+            id: "task-drama-inter-1",
+            kind: "comfyui_run",
+            model_id: "short-drama-studio",
+            state: "running",
+            progress: 0.5,
+            error: "",
+            message: "",
+            created_at: 1730003990,
+          },
+        ],
+        groupedOutputs: [],
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730003995,
+      });
+
+      const completed = tracker.sync({
+        loaded: true,
+        scope: "acct:drama@example.com",
+        runtimeId: "rt-drama",
+        runtimeState: "ready",
+        tasks: [
+          {
+            id: "task-drama-inter-1",
+            kind: "comfyui_run",
+            model_id: "short-drama-studio",
+            state: "completed",
+            progress: 1,
+            error: "",
+            message: "",
+            created_at: 1730003990,
+            finished_at: 1730004001,
+          },
+        ],
+        groupedOutputs: [interGroup],
+        workflows: sampleWorkflows,
+        defaultWorkflowName: "ComfyUI 工作流",
+        nowSec: 1730004002,
+      });
+      expect(completed?.groupId).toBe("drama-intermediate:demo-series");
+      expect(completed?.taskId).toBe("task-drama-inter-1");
     });
   });
 });

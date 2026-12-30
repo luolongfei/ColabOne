@@ -1216,4 +1216,123 @@ describe("ColabOneLiveVideoRenderer WebCodecs & JPEG fallback", () => {
     renderer2.destroy();
     renderer.destroy();
   });
+
+  it("tears down active MSE pipeline when switching fmp4 to jpeg and closes WebCodecs decoder when leaving h264", () => {
+    const drawImage = vi.fn();
+    const canvas = {
+      width: 512,
+      height: 512,
+      getContext: () => ({ drawImage }),
+    } as unknown as HTMLCanvasElement;
+
+    const rafCancel = vi.fn();
+    let nextRafId = 1;
+    vi.stubGlobal("requestAnimationFrame", vi.fn(() => nextRafId++));
+    vi.stubGlobal("cancelAnimationFrame", rafCancel);
+
+    const createObjectURL = vi.fn(() => "blob:mse-switch");
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", { createObjectURL, revokeObjectURL });
+
+    class MockSourceBuffer {
+      mode = "segments";
+      updating = false;
+      abort = vi.fn();
+      appendBuffer = vi.fn();
+      addEventListener = vi.fn();
+      get buffered(): TimeRanges {
+        return { length: 0, start: () => 0, end: () => 0 };
+      }
+    }
+    const createdMs: MockMediaSource[] = [];
+    class MockMediaSource {
+      static isTypeSupported = () => true;
+      readyState: ReadyState = "closed";
+      private listeners = new Map<string, Array<() => void>>();
+      constructor() {
+        createdMs.push(this);
+      }
+      addEventListener(ev: string, cb: () => void): void {
+        const list = this.listeners.get(ev) ?? [];
+        list.push(cb);
+        this.listeners.set(ev, list);
+      }
+      addSourceBuffer(): SourceBuffer {
+        return new MockSourceBuffer() as unknown as SourceBuffer;
+      }
+      emitSourceOpen(): void {
+        this.readyState = "open";
+        for (const cb of this.listeners.get("sourceopen") ?? []) cb();
+      }
+    }
+    vi.stubGlobal("MediaSource", MockMediaSource);
+
+    const decoderCloseSpy = vi.fn();
+    const decoderDecodeSpy = vi.fn();
+    class MockEncodedVideoChunk {
+      constructor(public init: { type: string; timestamp: number; data: Uint8Array }) {}
+    }
+    class MockVideoDecoder {
+      state: CodecState = "unconfigured";
+      configure(): void {
+        this.state = "configured";
+      }
+      decode(chunk: EncodedVideoChunk): void {
+        decoderDecodeSpy(chunk);
+      }
+      reset(): void {
+        this.state = "unconfigured";
+      }
+      close(): void {
+        this.state = "closed";
+        decoderCloseSpy();
+      }
+    }
+    vi.stubGlobal("EncodedVideoChunk", MockEncodedVideoChunk);
+    vi.stubGlobal("VideoDecoder", MockVideoDecoder);
+
+    const videoEl = {
+      src: "",
+      muted: false,
+      playsInline: false,
+      currentTime: 0,
+      readyState: 0,
+      videoWidth: 0,
+      videoHeight: 0,
+      play: vi.fn(() => Promise.resolve()),
+      pause: vi.fn(),
+      removeAttribute: vi.fn(),
+      load: vi.fn(),
+    } as unknown as HTMLVideoElement;
+
+    const renderer = new ColabOneLiveVideoRenderer({
+      canvas,
+      videoElement: videoEl,
+      codec: "fmp4",
+    });
+
+    // Start active MSE pipeline.
+    renderer.pushFmp4Chunk(
+      new Uint8Array([0, 0, 0, 12, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]),
+    );
+    expect(createdMs.length).toBe(1);
+    createdMs[0].emitSourceOpen();
+
+    // Switching fmp4 -> jpeg MUST tear down MSE (revoking ObjectURL, cancelling RAF pump, pausing video).
+    renderer.setCodec("jpeg");
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:mse-switch");
+    expect(rafCancel).toHaveBeenCalledTimes(1);
+    expect(videoEl.pause).toHaveBeenCalled();
+
+    // Subsequent switch jpeg -> h264 must NOT stay trapped in fmp4 and must decode via WebCodecs.
+    renderer.setCodec("h264");
+    renderer.pushVideoFrame(new Uint8Array([0, 0, 0, 1, 0x65, 0x20]), 40);
+    expect(decoderDecodeSpy).toHaveBeenCalledTimes(1);
+
+    // Switching h264 -> jpeg must close the active WebCodecs VideoDecoder cleanly.
+    renderer.setCodec("jpeg");
+    expect(decoderCloseSpy).toHaveBeenCalledTimes(1);
+
+    renderer.destroy();
+  });
 });

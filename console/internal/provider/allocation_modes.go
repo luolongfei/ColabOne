@@ -15,6 +15,8 @@ import (
 
 const defaultWebTakeoverPollInterval = 2500 * time.Millisecond
 
+var errPublicAPIIncompleteAssignment = errors.New("Google Colab Public API 返回了缺少代理连接信息的实例分配结果")
+
 func (p *ColabOneProvider) publicAPIClient(assignProxy string) (ColabClient, error) {
 	trimmed := strings.TrimSpace(assignProxy)
 	if trimmed != "" && p.publicAPIClientFactory != nil {
@@ -291,6 +293,13 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 		postUncertain = true
 		assigned, err := pubClient.CreatePublicRuntime(assignCtx, runtimeID, requestID, "GPU", accel, apiShape, qp)
 		if err == nil {
+			if assigned == nil || assigned.RuntimeProxyInfo == nil ||
+				strings.TrimSpace(assigned.RuntimeProxyInfo.URL) == "" ||
+				strings.TrimSpace(assigned.RuntimeProxyInfo.Token) == "" {
+				// Keep postUncertain = true so deferred reconcileAndDeleteAbortedPublicAPI
+				// deletes the unusable runtime instead of leaking a billing VM.
+				return nil, errPublicAPIIncompleteAssignment
+			}
 			postUncertain = false
 			succeeded = true
 			return assigned, nil
@@ -398,7 +407,9 @@ func (p *ColabOneProvider) assignRuntimePublicAPI(
 		}
 
 		if !unlimited && attempt >= len(delays) {
-			if existing, recErr := pubClient.GetPublicRuntime(assignCtx, "runtimes/"+runtimeID, qp); recErr == nil && existing != nil && existing.RuntimeProxyInfo != nil && existing.RuntimeProxyInfo.URL != "" {
+			if existing, recErr := pubClient.GetPublicRuntime(assignCtx, "runtimes/"+runtimeID, qp); recErr == nil && existing != nil && existing.RuntimeProxyInfo != nil &&
+				strings.TrimSpace(existing.RuntimeProxyInfo.URL) != "" &&
+				strings.TrimSpace(existing.RuntimeProxyInfo.Token) != "" {
 				postUncertain = false
 				succeeded = true
 				emitLog(opts.OnLog, fmt.Sprintf("已通过状态核验确认 %s GPU 实例分配成功", accel), "GPU", "info")
@@ -602,10 +613,18 @@ func (p *ColabOneProvider) allocateViaPublicAPI(ctx context.Context, gpu string,
 		if errors.Is(assignErr, ErrAllocationCancelled) {
 			return nil, ErrAllocationCancelled
 		}
+		if errors.Is(assignErr, errPublicAPIIncompleteAssignment) {
+			return nil, assignErr
+		}
 		return nil, errors.New(formatPublicAPIAssignError(p, accel, assignErr, retriesUsed, usingAssignProxy))
 	}
-	if result == nil || result.RuntimeProxyInfo == nil || strings.TrimSpace(result.RuntimeProxyInfo.URL) == "" {
-		return nil, errors.New("Google Colab Public API 返回了空的实例分配结果")
+	if result == nil || result.RuntimeProxyInfo == nil ||
+		strings.TrimSpace(result.RuntimeProxyInfo.URL) == "" ||
+		strings.TrimSpace(result.RuntimeProxyInfo.Token) == "" {
+		if result != nil && (strings.TrimSpace(result.Endpoint) != "" || strings.TrimSpace(result.RuntimeName) != "") {
+			p.bestEffortUnassignOrDelete(result.Endpoint, result.RuntimeName, quotaProject)
+		}
+		return nil, errPublicAPIIncompleteAssignment
 	}
 
 	// Best-effort backfill of canonical Colab tunnel endpoint (e.g. m-s-* or
@@ -689,13 +708,24 @@ func (p *ColabOneProvider) allocateViaWebTakeover(ctx context.Context, opts Allo
 		return nil, fmt.Errorf("查询当前 Colab 实例列表失败：%s", truncateRunes(p.safeMessage(err.Error()), 200))
 	}
 	baseline := make(map[string]bool, len(baselineList))
+	baselineURLs := make(map[string]bool, len(baselineList))
 	for _, item := range baselineList {
 		if ep := strings.TrimSpace(item.Endpoint); ep != "" {
 			baseline[ep] = true
 		}
+		if item.RuntimeProxyInfo != nil {
+			if u := normalizedProxyURL(item.RuntimeProxyInfo.URL); u != "" {
+				baselineURLs[u] = true
+			}
+		}
 	}
-	for _, ep := range p.ManagedEndpoints() {
-		baseline[ep] = true
+	for ep, sess := range p.SessionsMap() {
+		if ep != "" {
+			baseline[ep] = true
+		}
+		if u := normalizedProxyURL(sess.URL); u != "" {
+			baselineURLs[u] = true
+		}
 	}
 
 	email := strings.TrimSpace(opts.AccountEmail)
@@ -767,15 +797,27 @@ func (p *ColabOneProvider) allocateViaWebTakeover(ctx context.Context, opts Allo
 			continue
 		}
 
-		managedSet := make(map[string]bool)
-		for _, ep := range p.ManagedEndpoints() {
-			managedSet[ep] = true
+		sessionsMap := p.SessionsMap()
+		managedSet := make(map[string]bool, len(sessionsMap))
+		managedByURL := make(map[string]string, len(sessionsMap))
+		for ep, sess := range sessionsMap {
+			if ep != "" {
+				managedSet[ep] = true
+			}
+			if u := normalizedProxyURL(sess.URL); u != "" {
+				managedByURL[u] = ep
+			}
 		}
 
 		for _, item := range currentList {
 			ep := strings.TrimSpace(item.Endpoint)
 			if ep == "" || baseline[ep] || managedSet[ep] {
 				continue
+			}
+			if item.RuntimeProxyInfo != nil {
+				if u := normalizedProxyURL(item.RuntimeProxyInfo.URL); u != "" && (baselineURLs[u] || managedByURL[u] != "") {
+					continue
+				}
 			}
 			if !isGPUListedAssignment(item) {
 				if !warnedNonGPU[ep] {
@@ -801,9 +843,14 @@ func (p *ColabOneProvider) adoptExternalEndpoint(ctx context.Context, endpoint s
 	if ep == "" {
 		return nil, ErrMissingEndpoint
 	}
-	for _, owned := range p.ManagedEndpoints() {
+	sessionsMap := p.SessionsMap()
+	managedByURL := make(map[string]string, len(sessionsMap))
+	for owned, sess := range sessionsMap {
 		if owned == ep {
 			return nil, errors.New("该实例已由本机 ColabOne 接管")
+		}
+		if u := normalizedProxyURL(sess.URL); u != "" {
+			managedByURL[u] = owned
 		}
 	}
 	client, err := p.regularClient()
@@ -829,6 +876,16 @@ func (p *ColabOneProvider) adoptExternalEndpoint(ctx context.Context, endpoint s
 	}
 	if target.RuntimeProxyInfo == nil || strings.TrimSpace(target.RuntimeProxyInfo.URL) == "" || strings.TrimSpace(target.RuntimeProxyInfo.Token) == "" {
 		return nil, errors.New("该远端实例尚未就绪或缺少连接凭据，请稍后重试")
+	}
+	if targetURL := normalizedProxyURL(target.RuntimeProxyInfo.URL); targetURL != "" {
+		if _, alreadyManaged := managedByURL[targetURL]; alreadyManaged {
+			return nil, errors.New("该实例已由本机 ColabOne 接管")
+		}
+		for owned, sess := range p.SessionsMap() {
+			if owned == ep || (strings.TrimSpace(sess.URL) != "" && normalizedProxyURL(sess.URL) == targetURL) {
+				return nil, errors.New("该实例已由本机 ColabOne 接管")
+			}
+		}
 	}
 	emitLog(onLog, fmt.Sprintf("正在接管已有远端 GPU 实例 %s（%s）", ep, normalizedAssignmentAccel(*target)), "GPU", "info")
 	return p.adoptListedAssignment(*target, keepActive, onLog)
@@ -930,24 +987,55 @@ func matchListedAssignmentForSession(assignments []ListedAssignment, session *Co
 	return nil
 }
 
-func (p *ColabOneProvider) publicRuntimeExists(ctx context.Context, client ColabClient, runtimeName string) (*Assignment, bool) {
+func isPublicRuntimeNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrExternalEndpointGone) {
+		return true
+	}
+	if httpStatusCode(err) == http.StatusNotFound {
+		return true
+	}
+	var opErr *colabclient.ColabOnePublicOperationError
+	if errors.As(err, &opErr) && opErr != nil {
+		// gRPC NOT_FOUND = 5
+		if opErr.Code == 5 || strings.EqualFold(strings.TrimSpace(opErr.Reason), "NOT_FOUND") {
+			return true
+		}
+	}
+	return false
+}
+
+// publicRuntimeExists checks whether a Public API runtime still exists via
+// GET /v1beta/runtimes/{id}. It returns (nil, false, nil) ONLY on confirmed
+// absence (HTTP 404 / gRPC NOT_FOUND, or when Public API is not applicable).
+// All other failures (quota project, 401/403/429/5xx, transport/cancel) return
+// a non-nil error so callers never mistake a transient outage for a stopped VM.
+func (p *ColabOneProvider) publicRuntimeExists(ctx context.Context, client ColabClient, runtimeName string) (*Assignment, bool, error) {
 	rtName := strings.TrimSpace(runtimeName)
 	if rtName == "" || client == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	pubClient, ok := client.(PublicAPIColabClient)
 	if !ok {
-		return nil, false
+		return nil, false, nil
 	}
 	qp, qErr := p.ensurePublicAPIQuotaProject(ctx, nil, false)
 	if qErr != nil {
-		return nil, false
+		return nil, false, qErr
 	}
 	rt, gErr := pubClient.GetPublicRuntime(ctx, rtName, qp)
-	if gErr != nil || rt == nil {
-		return nil, false
+	if gErr != nil {
+		if isPublicRuntimeNotFoundError(gErr) {
+			return nil, false, nil
+		}
+		return nil, false, gErr
 	}
-	return rt, true
+	if rt == nil {
+		return nil, false, nil
+	}
+	return rt, true, nil
 }
 
 // ProbeExternalRemoteColabOne performs a lightweight zero-kernel Jupyter

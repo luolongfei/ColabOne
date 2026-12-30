@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { t } from "./i18n";
 
 export interface ColabOneWizardStepItem {
   id: string;
@@ -21,12 +22,18 @@ const props = withDefaults(
     compact?: boolean;
   }>(),
   {
-    ariaLabel: "创建步骤",
+    ariaLabel: "",
     testId: undefined,
     stepTestIdPrefix: undefined,
     compact: false,
   },
 );
+
+const resolvedAriaLabel = computed(
+  () => props.ariaLabel || t("common.wizardSteps"),
+);
+
+const defaultOptionalLabel = computed(() => t("common.optional"));
 
 const emit = defineEmits<{
   select: [id: string];
@@ -74,7 +81,7 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
         class="co-wizard-stepper"
         :class="{ 'is-compact': compact }"
         role="tablist"
-        :aria-label="ariaLabel"
+        :aria-label="resolvedAriaLabel"
         :data-testid="testId"
       >
         <button
@@ -127,7 +134,7 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
             <span class="co-wizard-step-head">
               <span class="co-wizard-step-title" :title="step.title">{{ step.title }}</span>
               <span v-if="step.optional" class="co-wizard-step-opt">
-                {{ step.optionalLabel || "可选" }}
+                {{ step.optionalLabel || defaultOptionalLabel }}
               </span>
               <span
                 v-if="idx < steps.length - 1"
@@ -152,7 +159,9 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
         :aria-label="
           [
             `${activeIndex + 1}/${steps.length}`,
-            activeStep.optional ? activeStep.optionalLabel || '可选' : '',
+            activeStep.optional
+              ? activeStep.optionalLabel || defaultOptionalLabel
+              : '',
             activeStep.subtitle || '',
           ]
             .filter(Boolean)
@@ -164,7 +173,7 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
           {{ activeIndex + 1 }}/{{ steps.length }}
         </span>
         <span v-if="activeStep.optional" class="co-wizard-mobile-opt">
-          {{ activeStep.optionalLabel || "可选" }}
+          {{ activeStep.optionalLabel || defaultOptionalLabel }}
         </span>
         <span
           v-if="activeStep.subtitle"
@@ -421,13 +430,17 @@ function handleStepKeydown(evt: KeyboardEvent, idx: number) {
   transition: transform 0.34s cubic-bezier(0.23, 1, 0.32, 1);
 }
 
+:root[data-motion="reduce"] .co-wizard-step-connector-fill {
+  transition: none;
+}
+
 .co-wizard-step-connector.is-filled .co-wizard-step-connector-fill {
   transform: scaleX(1);
 }
 
 .co-wizard-spin {
   display: inline-block;
-  animation: co-wizard-spin 1s linear infinite;
+  animation: co-wizard-spin var(--co-spin-duration, 4s) linear infinite;
   animation-play-state: running;
 }
 

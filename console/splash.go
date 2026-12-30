@@ -1074,10 +1074,47 @@ func (c *colabOneStartupCoordinator) triggerReveal() {
 	}
 }
 
+// colabOneSplashPositionForDisplays picks the display whose WorkArea overlaps
+// the saved main window rect the most, using MyGo's reachability threshold
+// (at least min(100, r.Width) x min(50, r.Height) visible). If no display
+// matches or the best match is the primary display, it returns (0, 0) so
+// MyGo's native DPI-aware centering places the splash on the primary display.
+func colabOneSplashPositionForDisplays(st mygo.WindowState, displays []mygo.Display, width, height int) (int, int) {
+	if st.Width <= 0 || st.Height <= 0 || len(displays) == 0 {
+		return 0, 0
+	}
+	target := mygo.Rectangle{X: st.X, Y: st.Y, Width: st.Width, Height: st.Height}
+	minW := min(100, target.Width)
+	minH := min(50, target.Height)
+	var (
+		best    mygo.Display
+		largest int64 = -1
+	)
+	for _, disp := range displays {
+		a := disp.WorkArea
+		if a.Width <= 0 || a.Height <= 0 {
+			continue
+		}
+		w := min(a.X+a.Width, target.X+target.Width) - max(a.X, target.X)
+		h := min(a.Y+a.Height, target.Y+target.Height) - max(a.Y, target.Y)
+		if w >= minW && h >= minH {
+			area := int64(w) * int64(h)
+			if area > largest {
+				best = disp
+				largest = area
+			}
+		}
+	}
+	if largest < 0 || best.Primary {
+		return 0, 0
+	}
+	return best.WorkArea.X + (best.WorkArea.Width-width)/2, best.WorkArea.Y + (best.WorkArea.Height-height)/2
+}
+
 // colabOneSplashPosition centers the floating splash window on the display
 // where the main window will open. When the target is the primary display (or
-// no saved state exists), it returns (0, 0) so MyGo's native DPI-aware
-// centering places the window accurately.
+// no saved state / reachable display exists), it returns (0, 0) so MyGo's
+// native DPI-aware centering places the window accurately.
 func colabOneSplashPosition(winStore *colabOneWindowStateStore, width, height int) (int, int) {
 	if winStore == nil {
 		return 0, 0
@@ -1090,11 +1127,5 @@ func colabOneSplashPosition(winStore *colabOneWindowStateStore, width, height in
 	if !ok || st.Width <= 0 || st.Height <= 0 {
 		return 0, 0
 	}
-	primary := mygo.Screen.PrimaryDisplay().WorkArea
-	target := mygo.Rectangle{X: st.X, Y: st.Y, Width: st.Width, Height: st.Height}
-	workArea := mygo.Screen.DisplayMatching(target).WorkArea
-	if workArea.Width <= 0 || workArea.Height <= 0 || workArea == primary {
-		return 0, 0
-	}
-	return workArea.X + (workArea.Width-width)/2, workArea.Y + (workArea.Height-height)/2
+	return colabOneSplashPositionForDisplays(st, mygo.Screen.Displays(), width, height)
 }

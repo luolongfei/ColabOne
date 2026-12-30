@@ -2880,26 +2880,35 @@ func TestMultiInstanceSelectReleaseAndReleaseAll(t *testing.T) {
 	h.ctrl.opBusy.Store(false)
 
 	// Release blocks on prepare-release failure unless force=true.
+	h.provider.mu.Lock()
 	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
 		if path == "prepare-release" {
 			return nil, errors.New("会话尚未同步")
 		}
 		return map[string]any{"ok": true}, nil
 	}
+	h.provider.mu.Unlock()
 	if err := h.ctrl.Release(context.Background(), false, ""); err == nil || !strings.Contains(err.Error(), "尚未同步") {
 		t.Fatalf("expected unsynced release block, got %v", err)
 	}
-	if len(h.provider.releaseCalls) != 0 {
+	h.provider.mu.Lock()
+	relCallsBeforeForce := len(h.provider.releaseCalls)
+	h.provider.mu.Unlock()
+	if relCallsBeforeForce != 0 {
 		t.Fatal("provider.Release must not be called when prepare-release fails")
 	}
 	if err := h.ctrl.Release(context.Background(), true, ""); err != nil {
 		t.Fatalf("forced release failed: %v", err)
 	}
-	if len(h.provider.releaseCalls) != 1 || h.ctrl.Snapshot()["active_endpoint"] != "ep-1" {
-		t.Fatalf("expected forced release switched back to ep-1, calls=%#v active=%v", h.provider.releaseCalls, h.ctrl.Snapshot()["active_endpoint"])
+	h.provider.mu.Lock()
+	relCallsAfterForce := append([]string(nil), h.provider.releaseCalls...)
+	h.provider.mu.Unlock()
+	if len(relCallsAfterForce) != 1 || h.ctrl.Snapshot()["active_endpoint"] != "ep-1" {
+		t.Fatalf("expected forced release switched back to ep-1, calls=%#v active=%v", relCallsAfterForce, h.ctrl.Snapshot()["active_endpoint"])
 	}
 
 	// PreviewReleaseAll & ReleaseAll checks.
+	h.provider.mu.Lock()
 	h.provider.accountFn = func(ctx context.Context) (map[string]any, error) {
 		return map[string]any{
 			"logged_in":   true,
@@ -2911,6 +2920,7 @@ func TestMultiInstanceSelectReleaseAndReleaseAll(t *testing.T) {
 			},
 		}, nil
 	}
+	h.provider.mu.Unlock()
 	planRaw, err := h.ctrl.Command(context.Background(), "runtime.release.preview", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2927,21 +2937,33 @@ func TestMultiInstanceSelectReleaseAndReleaseAll(t *testing.T) {
 	if err := h.ctrl.ReleaseAll(context.Background(), planID, true, []string{"not-in-plan"}, true); err == nil || !strings.Contains(err.Error(), "不在已确认清单中") {
 		t.Fatalf("expected out-of-plan error, got %v", err)
 	}
+	h.auth.mu.Lock()
 	h.auth.profile = map[string]any{"sub": "changed-sub"}
+	h.auth.mu.Unlock()
 	if err := h.ctrl.ReleaseAll(context.Background(), planID, true, nil, false); err == nil || !strings.Contains(err.Error(), "清单") {
 		t.Fatalf("expected account mismatch error, got %v", err)
 	}
+	h.auth.mu.Lock()
 	h.auth.profile = map[string]any{"sub": "user-sub-1"}
+	h.auth.mu.Unlock()
 
 	// Partial selection succeeds even if remaining assignments > 0.
+	h.provider.mu.Lock()
 	h.provider.accountFn = func(ctx context.Context) (map[string]any, error) {
 		return map[string]any{"logged_in": true, "assignments": 1, "rate": 1.5, "instances": []map[string]any{{"id": "ep-ext", "managed": false}}}, nil
 	}
+	h.provider.mu.Unlock()
 	if err := h.ctrl.ReleaseAll(context.Background(), planID, true, []string{"ep-1"}, true); err != nil {
 		t.Fatalf("partial ReleaseAll failed: %v", err)
 	}
-	if len(h.provider.releaseAllCalls) != 1 || len(h.provider.releaseAllCalls[0]) != 1 || h.provider.releaseAllCalls[0][0] != "ep-1" {
-		t.Fatalf("unexpected releaseAll targets: %#v", h.provider.releaseAllCalls)
+	h.provider.mu.Lock()
+	relAllCalls := make([][]string, len(h.provider.releaseAllCalls))
+	for i, call := range h.provider.releaseAllCalls {
+		relAllCalls[i] = append([]string(nil), call...)
+	}
+	h.provider.mu.Unlock()
+	if len(relAllCalls) != 1 || len(relAllCalls[0]) != 1 || relAllCalls[0][0] != "ep-1" {
+		t.Fatalf("unexpected releaseAll targets: %#v", relAllCalls)
 	}
 }
 
@@ -11964,5 +11986,374 @@ func TestMonitorAsyncAccountRefreshDoesNotBlockActiveDownload(t *testing.T) {
 	dl := asMap(asMap(tasks[0])["download"])
 	if gotBytes, _ := asFloat(dl["downloaded_bytes"]); int64(gotBytes) != 9_000_000_000 {
 		t.Fatalf("expected live downloaded_bytes updated to 9000000000, got %v", dl["downloaded_bytes"])
+	}
+}
+
+type mockResettableProvider struct {
+	*mockProvider
+	resetCalls atomic.Int32
+}
+
+func (p *mockResettableProvider) ResetAccountState() {
+	p.resetCalls.Add(1)
+}
+
+func TestHostCULimitBaselineExcludesPriorShareOrExternalCU(t *testing.T) {
+	h := newTestHarness(t, false)
+	ctx := context.Background()
+
+	_ = h.vault.Set("colab", map[string]any{"token": "tok-base"})
+	_ = h.vault.Set("google_profile", map[string]any{"email": "dev@example.com", "sub": "sub-1"})
+
+	// Pre-existing share-owned session and active account-wide CU run that already burned 6.0 CU.
+	h.provider.addManagedSession("ep-share-prior", "L4", "STANDARD", false)
+	h.ctrl.mu.Lock()
+	if h.ctrl.shareReleaseOverrides == nil {
+		h.ctrl.shareReleaseOverrides = make(map[string]colabOneShareReleaseOverride)
+	}
+	h.ctrl.shareReleaseOverrides["ep-share-prior"] = colabOneShareReleaseOverride{
+		ShareID: "share-prior",
+		CULimit: 20.0,
+	}
+	h.ctrl.mu.Unlock()
+	now := nowUnixFloat()
+	h.ctrl.cuUsage.BeginRun("dev@example.com", now-3600, 100.0, true)
+	h.ctrl.cuUsage.RecordSample("dev@example.com", now-3600, 100.0, true, 6.0, 1)
+	h.ctrl.cuUsage.RecordSample("dev@example.com", now-10, 94.0, true, 6.0, 1)
+	h.ctrl.Update(map[string]any{
+		"account": map[string]any{
+			"logged_in":   true,
+			"email":       "dev@example.com",
+			"balance":     94.0,
+			"rate":        6.0,
+			"assignments": 1,
+		},
+	})
+	h.ctrl.mu.Lock()
+	h.ctrl.settings["release_mode"] = COLABONE_RELEASE_MODE_CU_LIMIT
+	h.ctrl.settings["release_cu_limit"] = 5.0
+	h.ctrl.settings["auto_drive"] = false
+	h.ctrl.mu.Unlock()
+
+	var deadlineMu sync.Mutex
+	var configuredDeadline float64
+	h.provider.mu.Lock()
+	h.provider.startFn = func(ctx context.Context, gpu string, notify func(string), opts ColabOneStartOptions) (map[string]any, error) {
+		h.provider.addManagedSession("ep-host-new", gpu, "STANDARD", true)
+		return map[string]any{
+			"endpoint":          "ep-host-new",
+			"started_at":        now,
+			"start_balance":     94.0,
+			"has_start_balance": true,
+		}, nil
+	}
+	h.provider.accountFn = func(ctx context.Context) (map[string]any, error) {
+		return map[string]any{
+			"logged_in":   true,
+			"email":       "dev@example.com",
+			"balance":     94.0,
+			"rate":        12.0,
+			"assignments": 2,
+			"instances": []map[string]any{
+				{"id": "ep-share-prior", "managed": true},
+				{"id": "ep-host-new", "managed": true},
+			},
+		}, nil
+	}
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if path == "configure" {
+			dl, _ := asFloat(asMap(body)["deadline"])
+			deadlineMu.Lock()
+			configuredDeadline = dl
+			deadlineMu.Unlock()
+		}
+		if path == "snapshot" {
+			return map[string]any{
+				"runtime": map[string]any{
+					"state":        "ready",
+					"id":           "ep-host-new",
+					"protocol":     7,
+					"release_mode": COLABONE_RELEASE_MODE_CU_LIMIT,
+					"idle_minutes": 0,
+					"capabilities": []any{"idle_release_modes"},
+				},
+				"models":        []any{},
+				"workflows":     []any{},
+				"comfy_outputs": []any{},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	h.provider.mu.Unlock()
+
+	if err := h.ctrl.Start(ctx, false, "L4"); err != nil {
+		t.Fatalf("Start host GPU failed: %v", err)
+	}
+	// ConfigureRemote must NOT have armed an immediate 30s failsafe deadline from prior share CU burn.
+	deadlineMu.Lock()
+	gotDeadline := configuredDeadline
+	deadlineMu.Unlock()
+	if gotDeadline <= now+120 {
+		t.Fatalf("expected host deadline far in future after capturing baseline, got delta=%.1fs", gotDeadline-now)
+	}
+
+	// checkCUAutoRelease must NOT immediately release the newly started host GPU.
+	h.ctrl.checkCUAutoRelease(ctx, nowUnixFloat(), h.ctrl.vaultSessions())
+	time.Sleep(50 * time.Millisecond)
+	h.provider.mu.Lock()
+	relCountBefore := len(h.provider.releaseCalls)
+	h.provider.mu.Unlock()
+	if relCountBefore != 0 {
+		t.Fatalf("newly started host GPU must not auto-release from prior share CU burn, releaseCalls=%d", relCountBefore)
+	}
+
+	// Once host burns 5.0 additional CU (balance 94 -> 88.9, net host >= 5.0 CU), auto-release MUST fire.
+	h.ctrl.cuUsage.RecordSample("dev@example.com", nowUnixFloat(), 88.9, true, 12.0, 2)
+	h.ctrl.mu.Lock()
+	h.ctrl.lastCUReleasePoll = 0
+	h.ctrl.lastAuth = nowUnixFloat()
+	h.ctrl.mu.Unlock()
+	h.ctrl.checkCUAutoRelease(ctx, nowUnixFloat(), h.ctrl.vaultSessions())
+	waitUntil(t, 2*time.Second, func() bool {
+		h.provider.mu.Lock()
+		defer h.provider.mu.Unlock()
+		return len(h.provider.releaseCalls) > 0
+	})
+}
+
+func TestSetCommonModelPreservesSafetensorsFields(t *testing.T) {
+	h := newTestHarness(t, false)
+	h.ctrl.Update(map[string]any{
+		"models": []map[string]any{
+			{
+				"id":               "hf-vllm-qwen",
+				"name":             "Qwen Safetensors",
+				"source":           "huggingface",
+				"kind":             "chat",
+				"format":           "safetensors",
+				"engine":           "vllm",
+				"speculative_mode": "eagle3",
+				"kv_cache_mode":    "fp8",
+				"parallel_slots":   4,
+				"drafter_id":       "hf-drafter-1",
+				"files": []map[string]any{
+					{"repo": "org/qwen-st", "path": "model.safetensors"},
+				},
+			},
+		},
+	})
+	want := true
+	if _, err := h.ctrl.SetCommonModel("hf-vllm-qwen", &want); err != nil {
+		t.Fatalf("SetCommonModel failed: %v", err)
+	}
+	h.ctrl.mu.Lock()
+	saved := deepCopyMap(h.ctrl.customModels["hf-vllm-qwen"])
+	h.ctrl.mu.Unlock()
+	if asString(saved["format"]) != "safetensors" || asString(saved["engine"]) != "vllm" ||
+		asString(saved["speculative_mode"]) != "eagle3" || asString(saved["kv_cache_mode"]) != "fp8" ||
+		asIntOrZero(saved["parallel_slots"]) != 4 || asString(saved["drafter_id"]) != "hf-drafter-1" {
+		t.Fatalf("SetCommonModel dropped safetensors/vllm spec fields: %#v", saved)
+	}
+}
+
+func TestReleaseActiveHostPreservesShareHealthAndClearsReleasedTargetHealth(t *testing.T) {
+	h := newTestHarness(t, false)
+	ctx := context.Background()
+
+	h.provider.addManagedSession("ep-host", "L4", "STANDARD", true)
+	h.provider.addManagedSession("ep-share", "L4", "STANDARD", false)
+	h.ctrl.mu.Lock()
+	if h.ctrl.shareReleaseOverrides == nil {
+		h.ctrl.shareReleaseOverrides = make(map[string]colabOneShareReleaseOverride)
+	}
+	h.ctrl.shareReleaseOverrides["ep-share"] = colabOneShareReleaseOverride{
+		ShareID: "share-keep",
+		CULimit: 10.0,
+	}
+	h.ctrl.monitorHealth["ep-host"] = &colabOneEndpointHealth{ConsecutiveFailures: 1}
+	h.ctrl.monitorHealth["ep-share"] = &colabOneEndpointHealth{ConsecutiveFailures: 2}
+	h.ctrl.autoReleaseTasks["ep-share"] = autoReleaseTaskSnapshot{task: map[string]any{"id": "t-share"}}
+	h.ctrl.notifiedTasks["ep-share:t-share:done"] = true
+	h.ctrl.mu.Unlock()
+
+	if err := h.ctrl.Release(ctx, true, ""); err != nil {
+		t.Fatalf("Release host failed: %v", err)
+	}
+	h.ctrl.mu.Lock()
+	_, hostHealth := h.ctrl.monitorHealth["ep-host"]
+	shareHealth := h.ctrl.monitorHealth["ep-share"]
+	_, hasShareAR := h.ctrl.autoReleaseTasks["ep-share"]
+	hasShareNotif := h.ctrl.notifiedTasks["ep-share:t-share:done"]
+	h.ctrl.mu.Unlock()
+	if hostHealth {
+		t.Fatal("expected released host monitorHealth deleted")
+	}
+	if shareHealth == nil || shareHealth.ConsecutiveFailures != 2 || !hasShareAR || !hasShareNotif {
+		t.Fatalf("releasing host must preserve surviving share health/tasks/notifications: health=%#v ar=%v notif=%v", shareHealth, hasShareAR, hasShareNotif)
+	}
+}
+
+func TestAutoStartPublicAPIDefersAcrossOpBusyAndResumes(t *testing.T) {
+	h := newTestHarness(t, false)
+	h.provider.addManagedSession("ep-api-defer", "L4", "STANDARD", true)
+	_ = h.vault.Set("public_api", map[string]any{
+		"mode":         "named",
+		"domain":       "https://api.example.com",
+		"tunnel_token": validCFToken(),
+		"api_key":      "co_" + strings.Repeat("Z", 44),
+	})
+
+	apiStarted := make(chan struct{}, 1)
+	h.provider.mu.Lock()
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if method == "POST" && path == "public-api/start" {
+			select {
+			case apiStarted <- struct{}{}:
+			default:
+			}
+		}
+		if path == "snapshot" {
+			return map[string]any{
+				"runtime": map[string]any{
+					"state":        "ready",
+					"id":           "ep-api-defer",
+					"loaded_model": "m-defer",
+					"public_api":   map[string]any{"enabled": true, "state": "ready"},
+				},
+				"models": []any{},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	h.provider.mu.Unlock()
+
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-api-defer",
+			"loaded_model": "m-defer",
+			"public_api":   map[string]any{"enabled": false, "state": "stopped"},
+		},
+	})
+
+	opGate := make(chan struct{})
+	opEntered := make(chan struct{})
+	if _, err := h.ctrl.asyncOperation("busy-op", func() error {
+		close(opEntered)
+		<-opGate
+		return nil
+	}, nil, nil); err != nil {
+		t.Fatalf("asyncOperation failed: %v", err)
+	}
+	<-opEntered
+
+	// Trigger auto-start while opBusy=true: it must defer instead of permanently dropping.
+	h.ctrl.mu.Lock()
+	h.ctrl.autoStartAPIHandled["ep-api-defer:loaded:m-defer"] = true
+	h.ctrl.autoStartAPIInFlight["ep-api-defer"] = true
+	h.ctrl.mu.Unlock()
+	h.ctrl.triggerAutoStartPublicAPIAfterModelLoad([]colabOneAutoStartAPITarget{{
+		endpoint:    "ep-api-defer",
+		modelID:     "m-defer",
+		suppressGen: 0,
+		handledKey:  "ep-api-defer:task-1",
+	}})
+	waitUntil(t, 2*time.Second, func() bool {
+		h.ctrl.mu.Lock()
+		defer h.ctrl.mu.Unlock()
+		_, deferred := h.ctrl.deferredAutoStartAPI["ep-api-defer"]
+		return deferred && !h.ctrl.autoStartAPIInFlight["ep-api-defer"]
+	})
+
+	// Finish opBusy: deferred auto-start must resume and POST public-api/start.
+	close(opGate)
+	select {
+	case <-apiStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected deferred auto-start public API to resume once opBusy cleared")
+	}
+}
+
+func TestResetAccountStateCallsProviderResetAndCorruptConfigBackups(t *testing.T) {
+	cfgDir := t.TempDir()
+	settingsPath := filepath.Join(cfgDir, "settings.json")
+	wfPath := filepath.Join(cfgDir, "workflows.json")
+	libPath := filepath.Join(cfgDir, "library.json")
+	if err := os.WriteFile(settingsPath, []byte("{corrupt-settings"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wfPath, []byte("{corrupt-workflows"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(libPath, []byte("{corrupt-library"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	vault := NewColabOneMemoryVault()
+	rp := &mockResettableProvider{mockProvider: newMockProvider(vault)}
+	ctrl := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir:      cfgDir,
+		Vault:          vault,
+		Auth:           newMockAuth(),
+		Provider:       rp,
+		ServiceBundler: defaultMockBundler(),
+		Background:     false,
+	})
+	defer ctrl.Close()
+
+	// Corrupt settings.json and workflows.json must be backed up immediately on load.
+	if m, _ := filepath.Glob(settingsPath + ".corrupt-*"); len(m) == 0 {
+		t.Fatal("expected settings.json.corrupt-* backup")
+	}
+	if m, _ := filepath.Glob(wfPath + ".corrupt-*"); len(m) == 0 {
+		t.Fatal("expected workflows.json.corrupt-* backup")
+	}
+
+	// recordModelDeploy must skip overwriting corrupt library.json.
+	ctrl.recordModelDeploy("qwen-test", map[string]any{"context_length": 8192})
+	if raw, err := os.ReadFile(libPath); err != nil || string(raw) != "{corrupt-library" {
+		t.Fatalf("recordModelDeploy overwrote corrupt library.json: err=%v raw=%q", err, string(raw))
+	}
+
+	// Explicit saveLibrary backs up corrupt library.json before replacing it.
+	if err := ctrl.saveLibrary(); err != nil {
+		t.Fatalf("explicit saveLibrary failed: %v", err)
+	}
+	if m, _ := filepath.Glob(libPath + ".corrupt-*"); len(m) == 0 {
+		t.Fatal("expected library.json.corrupt-* backup before explicit saveLibrary overwrite")
+	}
+
+	// resetAccountStateForSwitch must invoke Provider.ResetAccountState().
+	ctrl.resetAccountStateForSwitch(map[string]any{"logged_in": false}, true)
+	if rp.resetCalls.Load() != 1 {
+		t.Fatalf("expected provider.ResetAccountState called once, got %d", rp.resetCalls.Load())
+	}
+
+	// locale.set must roll back settings.locale and auth.Locale when settings.json write fails.
+	blockerDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(blockerDir, "settings.json", "blocker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auth2 := newMockAuth()
+	auth2.SetLocale("zh-CN")
+	ctrl2 := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir:      blockerDir,
+		Vault:          NewColabOneMemoryVault(),
+		Auth:           auth2,
+		ServiceBundler: defaultMockBundler(),
+		Background:     false,
+	})
+	defer ctrl2.Close()
+	if _, err := ctrl2.Command(context.Background(), "locale.set", map[string]any{"locale": "en-US", "persist": true}); err == nil {
+		t.Fatal("expected locale.set persist failure when settings.json is a non-empty dir")
+	}
+	if auth2.Locale() != "zh-CN" {
+		t.Fatalf("expected auth.Locale rolled back to zh-CN, got %q", auth2.Locale())
+	}
+	ctrl2.mu.Lock()
+	gotLoc := asString(ctrl2.settings["locale"])
+	ctrl2.mu.Unlock()
+	if gotLoc != "" {
+		t.Fatalf("expected settings.locale rolled back to empty, got %q", gotLoc)
 	}
 }

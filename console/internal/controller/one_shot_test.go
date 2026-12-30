@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1185,4 +1187,110 @@ func TestOneShotCancelDuringSubmitCancelsRemoteTask(t *testing.T) {
 		defer mu.Unlock()
 		return cancelledTaskID == taskID && disarmedAR
 	})
+}
+
+func TestOneShotCancelDuringSubmitErrorDisarmsAutoReleaseAndStageCancelRejectsChunks(t *testing.T) {
+	h := newTestHarness(t, false)
+	_ = h.vault.Set("colab", map[string]any{"token": "tok"})
+	h.auth.driveScope = true
+	h.provider.addManagedSession("ep-err-cancel", "G4", "STANDARD", true)
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{
+			"state":        "ready",
+			"id":           "ep-err-cancel",
+			"protocol":     7,
+			"capabilities": []any{"comfyui", "comfyui_workflow_auto_release"},
+			"drive":        map[string]any{"connected": true, "mode": "mount"},
+		},
+	})
+
+	var (
+		mu         sync.Mutex
+		runEntered = make(chan struct{}, 1)
+		runGate    = make(chan struct{})
+		disarmedAR bool
+	)
+	h.provider.mu.Lock()
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		switch {
+		case method == "POST" && path == "comfyui/run":
+			select {
+			case runEntered <- struct{}{}:
+			default:
+			}
+			<-runGate
+			return nil, context.Canceled
+		case method == "POST" && path == "comfyui/auto-release":
+			mu.Lock()
+			if !asBool(asMap(body)["enabled"]) {
+				disarmedAR = true
+			}
+			mu.Unlock()
+			return map[string]any{"enabled": asBool(asMap(body)["enabled"]), "state": "idle"}, nil
+		case method == "GET" && path == "snapshot":
+			return map[string]any{
+				"runtime": map[string]any{
+					"state":        "ready",
+					"id":           "ep-err-cancel",
+					"protocol":     7,
+					"capabilities": []any{"comfyui", "comfyui_workflow_auto_release"},
+					"drive":        map[string]any{"connected": true, "mode": "mount"},
+				},
+				"models": []any{},
+			}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	}
+	h.provider.mu.Unlock()
+
+	if _, err := h.ctrl.Command(context.Background(), "comfyui.one_shot.start", map[string]any{
+		"workflow_id":   "wf-err-cancel",
+		"workflow_name": "Err Cancel WF",
+		"overrides":     map[string]any{},
+		"inputs":        map[string]any{},
+	}); err != nil {
+		t.Fatalf("one_shot.start failed: %v", err)
+	}
+	<-runEntered
+
+	if _, err := h.ctrl.Command(context.Background(), "comfyui.one_shot.cancel", nil); err != nil {
+		t.Fatalf("one_shot.cancel failed: %v", err)
+	}
+	close(runGate)
+
+	waitOneShotCondition(t, 3*time.Second, "auto-release disarmed after cancelled comfyui.run error", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return disarmedAR
+	})
+
+	// Stage cancel marks cancelled under st.mu and removes staging dir cleanly.
+	stageID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := h.ctrl.Command(context.Background(), "comfyui.one_shot.stage_media_chunk", map[string]any{
+		"stage_id":   stageID,
+		"filename":   "voice.wav",
+		"total_size": 10,
+		"offset":     0,
+		"data":       base64.StdEncoding.EncodeToString([]byte("hello")),
+	}); err != nil {
+		t.Fatalf("initial stage_media_chunk failed: %v", err)
+	}
+	h.ctrl.mu.Lock()
+	st := h.ctrl.oneShotMediaStages[stageID]
+	h.ctrl.mu.Unlock()
+	if st == nil {
+		t.Fatal("expected stage created")
+	}
+	h.ctrl.cancelOneShotForAccountSwitchOrClose()
+	st.mu.Lock()
+	wasCancelled := st.cancelled
+	stageDir := filepath.Dir(st.FilePath)
+	st.mu.Unlock()
+	if !wasCancelled {
+		t.Fatal("expected stage marked cancelled on cancelOneShotForAccountSwitchOrClose")
+	}
+	if _, statErr := os.Stat(stageDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stage directory removed, statErr=%v", statErr)
+	}
 }

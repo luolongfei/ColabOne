@@ -730,4 +730,26 @@ describe("ColabOne privacy token, percent-encoded query, and domain tail masking
     expect(tokenSeg).toBeDefined();
     expect(tokenSeg?.secret).toBe(true);
   });
+
+  it("masks bare email inputs with synthetic email (hover-peekable) while keeping credential URLs secret", () => {
+    const emailSegs = segmentColabOneDomainInput("alice.chen@gmail.com");
+    expect(emailSegs).toHaveLength(1);
+    expect(emailSegs[0].masked).toBe(true);
+    expect(emailSegs[0].secret).toBeUndefined();
+    expect(emailSegs[0].text).toBe(colabOneSynthesizeEmail("alice.chen@gmail.com"));
+    expect(emailSegs[0].text).not.toContain("alice");
+    expect(emailSegs[0].text).not.toContain("gmail");
+
+    const userPassSegs = segmentColabOneDomainInput("alice:secret123@proxy.acme.dev");
+    expect(userPassSegs).toHaveLength(1);
+    expect(userPassSegs[0].masked).toBe(true);
+    expect(userPassSegs[0].secret).toBe(true);
+
+    const schemeUserSegs = segmentColabOneDomainInput("https://alice@proxy.acme.dev/v1");
+    expect(schemeUserSegs.some((s) => s.secret === true)).toBe(true);
+
+    const userPortSegs = segmentColabOneDomainInput("alice@proxy.acme.dev:7890");
+    expect(userPortSegs).toHaveLength(1);
+    expect(userPortSegs[0].secret).toBe(true);
+  });
 });

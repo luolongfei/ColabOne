@@ -79,6 +79,7 @@ export type ColabOneOutputChunkFetcher = (
 
 const CHUNK_SIZE = 512 * 1024;
 const MAX_OUTPUT_BYTES = 512 * 1024 ** 2;
+const MAX_TEXT_OUTPUT_BYTES = 8 * 1024 * 1024;
 const MAX_WORKFLOW_BYTES = 2 * 1024 * 1024;
 const MAX_WORKFLOW_RAW_BYTES = MAX_WORKFLOW_BYTES * 4;
 const MAX_WORKFLOW_NODES = 500;
@@ -111,6 +112,15 @@ const ALLOWED_PREVIEW_MIMES = new Set([
   "audio/wav",
   "audio/mpeg",
   "audio/flac",
+]);
+
+const ALLOWED_TEXT_OUTPUT_MIMES = new Set([
+  "text/plain",
+  "text/x-ssa",
+  "text/x-ass",
+  "text/vtt",
+  "application/x-subrip",
+  "application/octet-stream",
 ]);
 
 export const CANVAS_FORMAT_ERROR = t("comfy.errCanvasFormat", undefined, "zh-CN");
@@ -793,20 +803,17 @@ function decodeBase64(data: string): Uint8Array {
   return bytes;
 }
 
-export async function outputBlobURL(
+interface ColabOneFetchOutputAssetOptions {
+  allowedMimes: ReadonlySet<string>;
+  maxBytes: number;
+  fetchChunk?: ColabOneOutputChunkFetcher;
+  signal?: AbortSignal;
+}
+
+async function fetchOutputAssetBytes(
   idOrOutput: string | Pick<WorkflowOutput, "id">,
-  signal?: AbortSignal,
-): Promise<string>;
-export async function outputBlobURL(
-  idOrOutput: string | Pick<WorkflowOutput, "id">,
-  fetchChunk?: ColabOneOutputChunkFetcher,
-  signal?: AbortSignal,
-): Promise<string>;
-export async function outputBlobURL(
-  idOrOutput: string | Pick<WorkflowOutput, "id">,
-  fetchChunkOrSignal?: ColabOneOutputChunkFetcher | AbortSignal,
-  maybeSignal?: AbortSignal,
-): Promise<string> {
+  options: ColabOneFetchOutputAssetOptions,
+): Promise<{ bytes: Uint8Array; mime: string }> {
   const id =
     typeof idOrOutput === "string"
       ? idOrOutput
@@ -818,17 +825,13 @@ export async function outputBlobURL(
   }
 
   const fetchChunk: ColabOneOutputChunkFetcher =
-    typeof fetchChunkOrSignal === "function"
-      ? fetchChunkOrSignal
-      : (assetId, chunkOffset) =>
-          colabOneCommand("comfyui.output.asset", {
-            id: assetId,
-            offset: chunkOffset,
-          });
-  const signal: AbortSignal | undefined =
-    typeof fetchChunkOrSignal === "function"
-      ? maybeSignal
-      : fetchChunkOrSignal ?? maybeSignal;
+    options.fetchChunk ??
+    ((assetId, chunkOffset) =>
+      colabOneCommand("comfyui.output.asset", {
+        id: assetId,
+        offset: chunkOffset,
+      }));
+  const signal = options.signal;
 
   const chunks: Uint8Array[] = [];
   let offset = 0;
@@ -848,13 +851,13 @@ export async function outputBlobURL(
 
     if (totalSize < 0) {
       const size = typeof part.size === "number" ? part.size : Number.NaN;
-      if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_OUTPUT_BYTES) {
+      if (!Number.isSafeInteger(size) || size <= 0 || size > options.maxBytes) {
         throw new Error(t("comfy.errInvalidOutputSize"));
       }
       totalSize = size;
       const rawMime = typeof part.mime === "string" ? part.mime : "";
       const candidate = rawMime.split(";")[0].trim().toLowerCase();
-      if (!ALLOWED_PREVIEW_MIMES.has(candidate)) {
+      if (!options.allowedMimes.has(candidate)) {
         throw new Error(t("comfy.errUnsupportedPreview"));
       }
       mime = candidate;
@@ -922,8 +925,68 @@ export async function outputBlobURL(
       throw new Error(t("comfy.errOutputChecksum"));
     }
   }
-  const blob = new Blob([merged], { type: mime });
+  return { bytes: merged, mime };
+}
+
+export async function outputBlobURL(
+  idOrOutput: string | Pick<WorkflowOutput, "id">,
+  signal?: AbortSignal,
+): Promise<string>;
+export async function outputBlobURL(
+  idOrOutput: string | Pick<WorkflowOutput, "id">,
+  fetchChunk?: ColabOneOutputChunkFetcher,
+  signal?: AbortSignal,
+): Promise<string>;
+export async function outputBlobURL(
+  idOrOutput: string | Pick<WorkflowOutput, "id">,
+  fetchChunkOrSignal?: ColabOneOutputChunkFetcher | AbortSignal,
+  maybeSignal?: AbortSignal,
+): Promise<string> {
+  const fetchChunk =
+    typeof fetchChunkOrSignal === "function" ? fetchChunkOrSignal : undefined;
+  const signal =
+    typeof fetchChunkOrSignal === "function"
+      ? maybeSignal
+      : (fetchChunkOrSignal ?? maybeSignal);
+
+  const { bytes, mime } = await fetchOutputAssetBytes(idOrOutput, {
+    allowedMimes: ALLOWED_PREVIEW_MIMES,
+    maxBytes: MAX_OUTPUT_BYTES,
+    fetchChunk,
+    signal,
+  });
+  const blob = new Blob([bytes.buffer as ArrayBuffer], { type: mime });
   return URL.createObjectURL(blob);
+}
+
+export async function outputAssetText(
+  id: string,
+  signal?: AbortSignal,
+): Promise<string>;
+export async function outputAssetText(
+  id: string,
+  fetchChunk?: ColabOneOutputChunkFetcher,
+  signal?: AbortSignal,
+): Promise<string>;
+export async function outputAssetText(
+  id: string,
+  fetchChunkOrSignal?: ColabOneOutputChunkFetcher | AbortSignal,
+  maybeSignal?: AbortSignal,
+): Promise<string> {
+  const fetchChunk =
+    typeof fetchChunkOrSignal === "function" ? fetchChunkOrSignal : undefined;
+  const signal =
+    typeof fetchChunkOrSignal === "function"
+      ? maybeSignal
+      : (fetchChunkOrSignal ?? maybeSignal);
+
+  const { bytes } = await fetchOutputAssetBytes(id, {
+    allowedMimes: ALLOWED_TEXT_OUTPUT_MIMES,
+    maxBytes: MAX_TEXT_OUTPUT_BYTES,
+    fetchChunk,
+    signal,
+  });
+  return new TextDecoder("utf-8").decode(bytes);
 }
 
 function isValidPublicHost(host: string): boolean {

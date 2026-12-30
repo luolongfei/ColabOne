@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/luolongfei/ColabOne/console/internal/aiprovider"
 )
 
 func makeLargeTestPNG(t *testing.T, w, h int, bg color.RGBA, faceRect image.Rectangle, faceCol color.RGBA) []byte {
@@ -713,5 +716,115 @@ func TestColabOneGoJointTwoHandSinglePassOpenAIRefine(t *testing.T) {
 	palmY := int((1870.0 - float64(s5Crop.Min.Y)) * 384.0 / float64(s5Crop.Dy()))
 	if got := cuffAlpha[palmY*256+cuffX]; got < 0.95 {
 		t.Fatalf("expected palm center below wrist to remain fully editable (>=0.95), got %v", got)
+	}
+}
+
+func TestHandRefineSecondaryEndpointBoundedValidationAndRelayRollbackCap(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) findOutputRecordAndAuditMeta searches c.instanceStates & returns owning endpoint;
+	//    refineOutputHandsWithAPI rejects non-image outputs BEFORE streaming/decoding.
+	h := newTestHarness(t, false)
+	secOutID := "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
+	vidOutID := "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2"
+	h.provider.addManagedSession("ep-primary", "L4", "STANDARD", true)
+	h.provider.addManagedSession("ep-secondary", "A100", "STANDARD", false)
+	h.ctrl.mu.Lock()
+	h.ctrl.instanceStates["ep-secondary"] = &instanceCache{
+		Runtime: map[string]any{"state": "ready", "id": "ep-secondary"},
+		ComfyOutputs: []any{
+			map[string]any{
+				"id":        secOutID,
+				"filename":  "sec_look.png",
+				"extension": "png",
+				"mime":      "image/png",
+				"size":      1024,
+				"storage":   "runtime",
+				"hand_audit": map[string]any{
+					"width":  256,
+					"height": 256,
+					"hands": []any{
+						map[string]any{"bbox": []any{20, 20, 100, 100}, "flagged": true},
+					},
+				},
+			},
+		},
+	}
+	h.ctrl.mu.Unlock()
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{"state": "ready", "id": "ep-primary"},
+		"comfy_outputs": []any{
+			map[string]any{"id": vidOutID, "filename": "clip.mp4", "extension": "mp4", "mime": "video/mp4", "size": 2048, "storage": "runtime"},
+		},
+	})
+
+	rec, audit, ownerEP := h.ctrl.findOutputRecordAndAuditMeta(secOutID)
+	if rec == nil || audit == nil || len(audit.Hands) != 1 || ownerEP != "ep-secondary" {
+		t.Fatalf("expected secondary endpoint discovery ep-secondary with hand_audit, got ep=%q rec=%v audit=%+v", ownerEP, rec != nil, audit)
+	}
+
+	// Non-image video output must be rejected before streaming.
+	_ = h.vault.Set(aiProvidersVaultKeyForScope(""), map[string]any{
+		aiprovider.ColabOneProviderOpenAI: map[string]any{
+			"api_key":     "sk-test-guard",
+			"base_url":    "http://127.0.0.1:1/v1",
+			"image_model": "gpt-image-1.5",
+		},
+	})
+	if _, _, err := h.ctrl.refineOutputHandsWithAPI(ctx, vidOutID, "openai", "auto", "", false, true, "t-vid", false, nil); err == nil || !strings.Contains(err.Error(), "图像") {
+		t.Fatalf("expected non-image video output rejected before streaming, got %v", err)
+	}
+
+	// 2) cleanupSupersededHandRefineSource targets secondary owning endpoint (not active primary).
+	var deletedEP, deletedPath string
+	h.provider.rpcFn = func(_ context.Context, method, path string, _ any, opts ColabOneRPCOptions) (any, error) {
+		if method == "DELETE" {
+			deletedEP = opts.Endpoint
+			deletedPath = path
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	h.ctrl.cleanupSupersededHandRefineSource(ctx, secOutID, ownerEP)
+	if deletedEP != "ep-secondary" || deletedPath != "comfyui/outputs/"+secOutID {
+		t.Fatalf("expected DELETE pinned to ep-secondary, got ep=%q path=%q", deletedEP, deletedPath)
+	}
+
+	// 3) handRefineRelayQueued cap (<= 2048) AND spawn-failure rollback when controller is closed.
+	h.ctrl.handRefineRelayMu.Lock()
+	h.ctrl.handRefineRelayQueued = make(map[string]bool, colabOneHandRefineRelayMaxQueued+10)
+	for i := 0; i < colabOneHandRefineRelayMaxQueued+5; i++ {
+		h.ctrl.handRefineRelayQueued[fmt.Sprintf("0|acct|openai|%032x", i)] = true
+	}
+	h.ctrl.handRefineRelayMu.Unlock()
+
+	// Simulate spawn returning false (controller closing right before spawn) while rootCtx is still active.
+	h.ctrl.spawnMu.Lock()
+	h.ctrl.closed = true
+	h.ctrl.spawnMu.Unlock()
+	defer func() {
+		h.ctrl.spawnMu.Lock()
+		h.ctrl.closed = false
+		h.ctrl.spawnMu.Unlock()
+	}()
+	newItem := colabOneHandRefineRelayItem{
+		OutputID:      "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1",
+		ProviderID:    "openai",
+		Audience:      "female",
+		AccountGen:    h.ctrl.accountGen.Load(),
+		HasAccountGen: true,
+	}
+	h.ctrl.triggerBackgroundAPIHandRefineRelay([]colabOneHandRefineRelayItem{newItem})
+	h.ctrl.handRefineRelayMu.Lock()
+	qLen := len(h.ctrl.handRefineRelayQueue)
+	active := h.ctrl.handRefineRelayActive
+	queuedLen := len(h.ctrl.handRefineRelayQueued)
+	newKey := fmt.Sprintf("%d|%s|openai|%s", newItem.AccountGen, h.ctrl.currentDriveAccountKey(), newItem.OutputID)
+	stillQueued := h.ctrl.handRefineRelayQueued[newKey]
+	h.ctrl.handRefineRelayMu.Unlock()
+	if qLen != 0 || active || stillQueued {
+		t.Fatalf("expected spawn-failure rollback to clear queue/active/new key, got qLen=%d active=%v stillQueued=%v", qLen, active, stillQueued)
+	}
+	if queuedLen > colabOneHandRefineRelayMaxQueued {
+		t.Fatalf("expected handRefineRelayQueued capped at <= %d, got %d", colabOneHandRefineRelayMaxQueued, queuedLen)
 	}
 }

@@ -973,3 +973,93 @@ func TestControllerMigrationPreservesComfyUIVisibilitySettings(t *testing.T) {
 		t.Fatalf("expected comfy_show_builtin_workflows=true after migration, got %#v", dstSettings["comfy_show_builtin_workflows"])
 	}
 }
+
+func TestAllowShareHostAIKeysAndIdleCountdownClampRestartAndMigration(t *testing.T) {
+	// 1. Persisted allow_share_host_ai_keys survives cold restart and migration; out-of-range idle_countdown_seconds clamps to [10, 300].
+	srcDir := t.TempDir()
+	src := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir: srcDir,
+		Vault:     NewColabOneMemoryVault(),
+	})
+	if _, err := src.Command(context.Background(), "settings.save", map[string]any{
+		"allow_share_host_ai_keys": true,
+	}); err != nil {
+		t.Fatalf("settings.save failed: %v", err)
+	}
+	src.Close()
+
+	// Cold reload must retain allow_share_host_ai_keys=true.
+	reloaded := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir: srcDir,
+		Vault:     NewColabOneMemoryVault(),
+	})
+	if got, ok := isStrictBool(asMap(reloaded.Snapshot()["settings"])["allow_share_host_ai_keys"]); !ok || !got {
+		reloaded.Close()
+		t.Fatalf("expected allow_share_host_ai_keys=true after restart, got %#v", asMap(reloaded.Snapshot()["settings"])["allow_share_host_ai_keys"])
+	}
+
+	payload, err := reloaded.ExportMigrationPayload([]string{migration.ModuleSettings, migration.ModuleLibraryWorkflows}, "0.1.70", "linux", nil)
+	reloaded.Close()
+	if err != nil {
+		t.Fatalf("ExportMigrationPayload failed: %v", err)
+	}
+	// Inject out-of-bounds idle_countdown_seconds into migration payload and verify clamping.
+	payload.Settings.Controller["idle_countdown_seconds"] = 5
+
+	dstDir := t.TempDir()
+	// Pre-seed corrupt library.json on destination to verify ApplyMigrationPayload backs it up and clears libraryCorrupt.
+	dstLibPath := filepath.Join(dstDir, "library.json")
+	if err := os.WriteFile(dstLibPath, []byte("{corrupt-dst-lib"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir: dstDir,
+		Vault:     NewColabOneMemoryVault(),
+	})
+	defer dst.Close()
+	dst.mu.Lock()
+	wasCorrupt := dst.libraryCorrupt
+	dst.mu.Unlock()
+	if !wasCorrupt {
+		t.Fatal("expected dst.libraryCorrupt=true after loading corrupt library.json")
+	}
+
+	if _, err := dst.ApplyMigrationPayload(context.Background(), payload, []string{migration.ModuleSettings, migration.ModuleLibraryWorkflows}); err != nil {
+		t.Fatalf("ApplyMigrationPayload failed: %v", err)
+	}
+	dstSettings := asMap(dst.Snapshot()["settings"])
+	if got, ok := isStrictBool(dstSettings["allow_share_host_ai_keys"]); !ok || !got {
+		t.Fatalf("expected allow_share_host_ai_keys=true after migration, got %#v", dstSettings["allow_share_host_ai_keys"])
+	}
+	if cd, _ := asInt(dstSettings["idle_countdown_seconds"]); cd != 10 {
+		t.Fatalf("expected idle_countdown_seconds clamped to 10 in migration, got %d", cd)
+	}
+	dst.mu.Lock()
+	stillCorrupt := dst.libraryCorrupt
+	dst.mu.Unlock()
+	if stillCorrupt {
+		t.Fatal("expected ApplyMigrationPayload to clear libraryCorrupt after atomic library.json write")
+	}
+	if m, _ := filepath.Glob(dstLibPath + ".corrupt-*"); len(m) == 0 {
+		t.Fatal("expected corrupt dst library.json backed up before migration overwrite")
+	}
+
+	// 2. Hand-edited settings.json with idle_countdown_seconds > 300 and non-bool allow_share_host_ai_keys clamps cleanly.
+	clampDir := t.TempDir()
+	rawCfg := `{"idle_policy":3,"idle_countdown_seconds":999,"allow_share_host_ai_keys":"yes"}`
+	if err := os.WriteFile(filepath.Join(clampDir, "settings.json"), []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clamped := NewColabOneController(ColabOneControllerConfig{
+		ConfigDir: clampDir,
+		Vault:     NewColabOneMemoryVault(),
+	})
+	defer clamped.Close()
+	cs := asMap(clamped.Snapshot()["settings"])
+	if cd, _ := asInt(cs["idle_countdown_seconds"]); cd != 300 {
+		t.Fatalf("expected hand-edited idle_countdown_seconds=999 clamped to 300, got %d", cd)
+	}
+	if got, ok := isStrictBool(cs["allow_share_host_ai_keys"]); !ok || got {
+		t.Fatalf("expected invalid allow_share_host_ai_keys reset to false, got %#v", cs["allow_share_host_ai_keys"])
+	}
+}

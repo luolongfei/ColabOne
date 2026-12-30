@@ -369,11 +369,130 @@ describe("ColabOneAnimeCastStudio guided stepper workflow", () => {
         images: [{ id: "c1", role: "front", filename: "c1.png" }],
       },
     ];
-    state.startNewAssetFromDrawer("character");
+    await state.startNewAssetFromDrawer("character");
     await nextTick();
     expect(state.activeCategory).toBe("character");
     expect(state.editId).toBe("");
     expect(state.activeStepId).toBe("hero");
+
+    unmount();
+  });
+
+  it("guards async generation/duplication races with draftSessionGen, resets audition on play error, preserves hero pool after cover promotion, and confirms dirty switches", async () => {
+    const api = await import("./api");
+    const antd = await import("ant-design-vue");
+    const genMock = vi.mocked(api.colabOneGenerateAnimeCastViews);
+    const getImgMock = vi.mocked(api.colabOneGetAnimeCastImage);
+    const cmdMock = vi.mocked(api.colabOneCommand);
+    genMock.mockReset();
+    getImgMock.mockReset();
+    cmdMock.mockReset();
+
+    const { state, unmount } = mountCastStudio({
+      open: true,
+      providers: {
+        volcengine: { image_ready: true, prompt_ready: true },
+        openai: { image_ready: true, prompt_ready: true },
+      },
+    });
+    state.resetDraft("character");
+    state.editPromptZh = "银发剑士";
+    state.selectedEngine = "colab_qwen21";
+
+    // 1. Stale hero generation after switching draft/category must NOT mutate the new draft.
+    let resolveHero!: (v: unknown) => void;
+    genMock.mockReturnValueOnce(
+      new Promise((res) => {
+        resolveHero = res;
+      }) as any,
+    );
+    const pendingHero = state.handleGenerateHeroCandidates();
+    state.resetDraft("scene");
+    resolveHero({
+      views: [{ role: "front", filename: "stale.png", mime: "image/png", data_url: "data:image/png;base64,STALE" }],
+    });
+    await pendingHero;
+    expect(state.editCategory).toBe("scene");
+    expect(state.heroCandidates).toHaveLength(0);
+    expect(state.editImages).toHaveLength(0);
+
+    // 2. duplicateCastItem must NOT overwrite item B if user switches to B while item A is hydrating.
+    let resolveImgA!: (v: unknown) => void;
+    getImgMock.mockReturnValueOnce(
+      new Promise((res) => {
+        resolveImgA = res;
+      }) as any,
+    );
+    const pendingDup = state.duplicateCastItem({
+      id: "item_a",
+      name: "角色A",
+      category: "character",
+      style: "jp_cel",
+      images: [{ id: "a1", role: "front", filename: "a1.png" }],
+    });
+    getImgMock.mockResolvedValueOnce({ data_url: "data:image/png;base64,BBB" });
+    await state.selectCastItem({
+      id: "item_b",
+      name: "角色B",
+      category: "character",
+      style: "jp_cel",
+      images: [{ id: "b1", role: "front", filename: "b1.png" }],
+    });
+    resolveImgA({ data_url: "data:image/png;base64,AAA" });
+    await pendingDup;
+    expect(state.editId).toBe("item_b");
+    expect(state.editName).toBe("角色B");
+
+    // 3. setAsPrimaryCover followed by single-view fine-tune must NOT overwrite unrelated selectedHero.
+    state.resetDraft("character");
+    state.heroCandidates = [
+      { id: "hero_1", role: "front", filename: "h1.png", mime: "image/png", data_url: "data:image/png;base64,HERO1" },
+    ];
+    state.selectedHeroId = "hero_1";
+    state.editImages = [
+      { id: "hero_1", role: "front", filename: "h1.png", mime: "image/png", data_url: "data:image/png;base64,HERO1" },
+      { id: "side_1", role: "side", filename: "s1.png", mime: "image/png", data_url: "data:image/png;base64,SIDE1" },
+    ];
+    state.setAsPrimaryCover(1);
+    expect(state.editImages[0].id).toBe("side_1");
+    state.openViewFineTune(0);
+    state.handleApplyFineTunedImage("data:image/png;base64,SIDE1_EDITED");
+    expect(state.editImages[0].data_url).toBe("data:image/png;base64,SIDE1_EDITED");
+    expect(state.heroCandidates[0].data_url).toBe("data:image/png;base64,HERO1");
+
+    // 4. handleAuditionVoice resets auditionPlaying cleanly if audio.play() rejects.
+    const origAudio = globalThis.Audio;
+    globalThis.Audio = class {
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      pause = vi.fn();
+      play = vi.fn(() => Promise.reject(new Error("autoplay blocked")));
+      src = "";
+    } as unknown as typeof Audio;
+    try {
+      cmdMock.mockResolvedValueOnce({ data: "AAAA", mime: "audio/wav" });
+      await state.handleAuditionVoice();
+      expect(state.auditionPlaying).toBe(false);
+      expect(state.auditionLoading).toBe(false);
+    } finally {
+      globalThis.Audio = origAudio;
+    }
+
+    // 5. isDirty triggers Modal.confirm on category switch and aborts switch when cancelled.
+    state.resetDraft("character");
+    expect(state.isDirty).toBe(false);
+    state.editName = "未保存角色";
+    await nextTick();
+    expect(state.isDirty).toBe(true);
+    const confirmMock = vi.fn((opts: { onCancel?: () => void }) => opts.onCancel?.());
+    (antd.Modal as any).confirm = confirmMock;
+    try {
+      await state.switchCategoryTab("scene");
+      expect(confirmMock).toHaveBeenCalledTimes(1);
+      expect(state.activeCategory).toBe("character");
+    } finally {
+      delete (antd.Modal as any).confirm;
+    }
 
     unmount();
   });

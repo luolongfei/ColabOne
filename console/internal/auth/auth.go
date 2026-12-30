@@ -1533,9 +1533,18 @@ func (a *ColabOneAuth) EnsureDriveQuotaProject(
 	}
 
 	activeProjects := make([]string, 0, len(listResp.Projects))
+	activeSet := make(map[string]bool, len(listResp.Projects))
 	for _, p := range listResp.Projects {
 		if isValidProjectID(p.ProjectID) && strings.ToUpper(p.LifecycleState) == "ACTIVE" {
 			activeProjects = append(activeProjects, p.ProjectID)
+			activeSet[p.ProjectID] = true
+		}
+	}
+	// Drop any fast-path failure recorded for a cached colab_public_api_project
+	// that is no longer ACTIVE (e.g. deleted by the user) so step 3 can create a fresh v2 project.
+	for pid := range failedColabOne {
+		if !activeSet[pid] {
+			delete(failedColabOne, pid)
 		}
 	}
 
@@ -2105,7 +2114,7 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 			return "", "account_changed"
 		}
 		if reason != "gcp_tos_required" {
-			a.logQuotaFailure(onLog, "list_projects", "", status, body, 0, nil)
+			a.logQuotaFailure(onLog, "public_api_list_projects", "", status, body, 0, nil)
 		}
 		return "", reason
 	}
@@ -2280,7 +2289,7 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 			return "", "account_changed"
 		}
 		if reason != "gcp_tos_required" {
-			a.logQuotaFailure(onLog, "create_project", pid, createStatus, createBody, 0, nil)
+			a.logQuotaFailure(onLog, "public_api_create_project", pid, createStatus, createBody, 0, nil)
 		}
 		return "", reason
 	}
@@ -2342,7 +2351,7 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 				failStatus = 0
 				failBody = []byte("operation timed out")
 			}
-			a.logQuotaFailure(onLog, "poll_project", pid, failStatus, failBody, 0, nil)
+			a.logQuotaFailure(onLog, "public_api_poll_project", pid, failStatus, failBody, 0, nil)
 			return "", "network_error"
 		}
 		var failStatus int
@@ -2359,7 +2368,7 @@ func (a *ColabOneAuth) EnsureColabPublicAPIQuotaProject(
 			return "", "account_changed"
 		}
 		if reason != "gcp_tos_required" {
-			a.logQuotaFailure(onLog, "poll_project", pid, failStatus, failBody, 0, nil)
+			a.logQuotaFailure(onLog, "public_api_poll_project", pid, failStatus, failBody, 0, nil)
 		}
 		return "", reason
 	}
@@ -2725,84 +2734,110 @@ func (a *ColabOneAuth) doBearerJSON(
 // the saved Google OAuth credentials. When quotaProject is nil, the cached
 // "cloud_project" vault entry is used if valid.
 func (a *ColabOneAuth) BuildRcloneConf(ctx context.Context, quotaProject *string) (string, error) {
-	if !a.HasDriveScope() {
-		return "", nil
+	maxAttempts := 1
+	if quotaProject == nil {
+		maxAttempts = 2
 	}
-	creds, err := a.Credentials(ctx, "colab")
-	if err != nil {
-		return "", err
-	}
-
-	scopes := creds.Scopes
-	if len(scopes) == 0 {
-		var saved ColabOneCredentials
-		_, _ = a.vaultGetJSON("colab", &saved)
-		scopes = saved.Scopes
-	}
-
-	driveScope := ""
-	for _, s := range scopes {
-		if strings.HasSuffix(s, "/drive") {
-			driveScope = "drive"
-			break
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		a.mu.Lock()
+		a.quotaMu.Lock()
+		startCredGen := a.credGen
+		startQuotaEpoch := a.quotaEpoch
+		hasDrive := a.HasDriveScope()
+		a.quotaMu.Unlock()
+		a.mu.Unlock()
+		if !hasDrive {
+			return "", nil
 		}
-	}
-	if driveScope == "" {
+
+		creds, err := a.Credentials(ctx, "colab")
+		if err != nil {
+			return "", err
+		}
+
+		a.mu.Lock()
+		a.quotaMu.Lock()
+		if a.credGen != startCredGen || a.quotaEpoch != startQuotaEpoch {
+			a.quotaMu.Unlock()
+			a.mu.Unlock()
+			if quotaProject == nil && attempt+1 < maxAttempts {
+				continue
+			}
+			return "", errors.New("账号状态已变更，请重试")
+		}
+		scopes := creds.Scopes
+		if len(scopes) == 0 {
+			var saved ColabOneCredentials
+			_, _ = a.vaultGetJSON("colab", &saved)
+			scopes = saved.Scopes
+		}
+		qp := ""
+		if quotaProject != nil {
+			qp = *quotaProject
+		} else {
+			qp = a.getVaultString("cloud_project")
+		}
+		a.quotaMu.Unlock()
+		a.mu.Unlock()
+
+		driveScope := ""
 		for _, s := range scopes {
-			if strings.Contains(s, "drive.file") {
-				driveScope = "drive.file"
+			if strings.HasSuffix(s, "/drive") {
+				driveScope = "drive"
 				break
 			}
 		}
-	}
-	if driveScope == "" || creds.Token == "" || creds.RefreshToken == "" {
-		return "", nil
-	}
-	if strings.ContainsAny(creds.ClientID, "\r\n\x00") || strings.ContainsAny(creds.ClientSecret, "\r\n\x00") {
-		return "", errors.New("invalid OAuth client credentials for rclone config")
-	}
+		if driveScope == "" {
+			for _, s := range scopes {
+				if strings.Contains(s, "drive.file") {
+					driveScope = "drive.file"
+					break
+				}
+			}
+		}
+		if driveScope == "" || creds.Token == "" || creds.RefreshToken == "" {
+			return "", nil
+		}
+		if strings.ContainsAny(creds.ClientID, "\r\n\x00") || strings.ContainsAny(creds.ClientSecret, "\r\n\x00") {
+			return "", errors.New("invalid OAuth client credentials for rclone config")
+		}
 
-	type rcloneToken struct {
-		AccessToken  string `json:"access_token"`
-		TokenType    string `json:"token_type"`
-		RefreshToken string `json:"refresh_token"`
-		Expiry       string `json:"expiry,omitempty"`
-	}
-	normalizedExpiry := ""
-	if exp, ok := creds.ExpiryTime(); ok {
-		normalizedExpiry = exp.UTC().Format(time.RFC3339)
-	}
-	tokenBytes, err := json.Marshal(rcloneToken{
-		AccessToken:  creds.Token,
-		TokenType:    "Bearer",
-		RefreshToken: creds.RefreshToken,
-		Expiry:       normalizedExpiry,
-	})
-	if err != nil {
-		return "", err
-	}
+		type rcloneToken struct {
+			AccessToken  string `json:"access_token"`
+			TokenType    string `json:"token_type"`
+			RefreshToken string `json:"refresh_token"`
+			Expiry       string `json:"expiry,omitempty"`
+		}
+		normalizedExpiry := ""
+		if exp, ok := creds.ExpiryTime(); ok {
+			normalizedExpiry = exp.UTC().Format(time.RFC3339)
+		}
+		tokenBytes, err := json.Marshal(rcloneToken{
+			AccessToken:  creds.Token,
+			TokenType:    "Bearer",
+			RefreshToken: creds.RefreshToken,
+			Expiry:       normalizedExpiry,
+		})
+		if err != nil {
+			return "", err
+		}
 
-	qp := ""
-	if quotaProject != nil {
-		qp = *quotaProject
-	} else {
-		qp = a.getVaultString("cloud_project")
+		lines := make([]string, 0, 8)
+		if isValidProjectID(qp) {
+			lines = append(lines, "# colabone_quota_project = "+qp)
+		}
+		lines = append(lines,
+			"[colabone_gdrive]",
+			"type = drive",
+			"client_id = "+creds.ClientID,
+			"client_secret = "+creds.ClientSecret,
+			"scope = "+driveScope,
+			"token = "+string(tokenBytes),
+			"",
+		)
+		return strings.Join(lines, "\n"), nil
 	}
-
-	lines := make([]string, 0, 8)
-	if isValidProjectID(qp) {
-		lines = append(lines, "# colabone_quota_project = "+qp)
-	}
-	lines = append(lines,
-		"[colabone_gdrive]",
-		"type = drive",
-		"client_id = "+creds.ClientID,
-		"client_secret = "+creds.ClientSecret,
-		"scope = "+driveScope,
-		"token = "+string(tokenBytes),
-		"",
-	)
-	return strings.Join(lines, "\n"), nil
+	return "", errors.New("账号状态已变更，请重试")
 }
 
 // ColabBegin starts a manual copy-paste PKCE S256 OAuth 2.0 flow targeting
@@ -3768,6 +3803,7 @@ func (a *ColabOneAuth) logQuotaFailure(
 		}
 	}
 	var msg string
+	source := "云盘"
 	switch stage {
 	case "list_projects":
 		msg = fmt.Sprintf("检测免费 Drive 配额项目列表失败（%s）", detail)
@@ -3777,10 +3813,22 @@ func (a *ColabOneAuth) logQuotaFailure(
 		msg = fmt.Sprintf("等待免费 Drive 配额项目 (%s) 创建完成失败（%s）", projectID, detail)
 	case "enable_drive_api":
 		msg = fmt.Sprintf("未能为免费 Drive 配额项目 (%s) 启用 Drive API（%s）", projectID, detail)
+	case "public_api_list_projects":
+		source = "GPU"
+		msg = fmt.Sprintf("检测免费 Colab Public API 配额项目列表失败（%s）", detail)
+	case "public_api_create_project":
+		source = "GPU"
+		msg = fmt.Sprintf("自动创建免费 Colab Public API 配额项目 (%s) 失败（%s）", projectID, detail)
+	case "public_api_poll_project":
+		source = "GPU"
+		msg = fmt.Sprintf("等待免费 Colab Public API 配额项目 (%s) 创建完成失败（%s）", projectID, detail)
+	case "enable_colab_public_api":
+		source = "GPU"
+		msg = fmt.Sprintf("未能为免费 Colab Public API 配额项目 (%s) 启用 Colab Public API（%s）", projectID, detail)
 	default:
 		return
 	}
-	emitAuthLog(onLog, msg, "云盘", "warning")
+	emitAuthLog(onLog, msg, source, "warning")
 }
 
 func shortSHA256Hex(input string, n int) string {

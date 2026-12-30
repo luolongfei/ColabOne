@@ -456,3 +456,161 @@ def test_visual_environment_isolated_from_host_python_and_torch(tmp_path, monkey
     assert len(commands) == 3
     marker = json.loads((py.parent.parent.parent / ".ready.json").read_text())
     assert marker["torch"] == "2.7.1+cu128"
+
+
+def test_musetalk_backend_passes_through_missed_face_frame_and_personalive_uses_exif(tmp_path, monkeypatch):
+    import collections
+    import contextlib
+    import types
+    from server.live_visual_backends import ColabOneMuseTalkBackend
+
+    # Lightweight pure-Python stubs so test runs offline without CUDA/numpy/torch wheels.
+    class _FakeArray:
+        def __init__(self, data):
+            self._data = data
+
+        def reshape(self, *_shape):
+            return self
+
+        def __getitem__(self, _idx):
+            return self
+
+        def copy(self):
+            return self
+
+        def astype(self, _dtype):
+            return self
+
+        def __truediv__(self, _other):
+            return self
+
+        def __len__(self):
+            return len(self._data)
+
+        def fill(self, value):
+            self._data = [value] * len(self._data)
+
+    fake_np = types.SimpleNamespace(
+        uint8="uint8",
+        float32="float32",
+        frombuffer=lambda raw, dtype=None: _FakeArray(list(raw)),
+        asarray=lambda items: list(items),
+        zeros=lambda n, dtype=None: _FakeArray([0.0] * n),
+        pad=lambda arr, widths: _FakeArray(list(arr._data) + [0.0] * widths[1]),
+        concatenate=lambda seq: _FakeArray(sum((list(x._data) for x in seq), [])),
+    )
+    fake_torch = types.SimpleNamespace(
+        float16="float16",
+        inference_mode=lambda: contextlib.nullcontext(),
+    )
+    fake_librosa = types.SimpleNamespace(resample=lambda arr, orig_sr, target_sr: arr)
+    fake_blending = types.SimpleNamespace(
+        get_image_prepare_material=lambda *_a, **_kw: (None, None),
+        get_image_blending=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+    monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "librosa", fake_librosa)
+    monkeypatch.setitem(sys.modules, "musetalk", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "musetalk.utils", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "musetalk.utils.blending", fake_blending)
+
+    backend = ColabOneMuseTalkBackend.__new__(ColabOneMuseTalkBackend)
+    backend.args = type("Args", (), {"width": 16, "height": 16, "fps": 25})()
+    backend.cache = collections.OrderedDict()
+    backend.history = _FakeArray([0.0] * 16000)
+    backend.epoch = None
+    backend.device = "cpu"
+    backend.face = type("Face", (), {"get_detections_for_batch": lambda self, batch: [None for _ in batch]})()
+
+    class _FakeAudio:
+        def feature_extractor(self, *_a, **_kw):
+            return type("Feat", (), {"input_features": type("T", (), {"half": lambda self: self})()})()
+
+        def get_whisper_chunk(self, *_a, **_kw):
+            return [None]
+
+    backend.audio = _FakeAudio()
+    backend.whisper = None
+
+    raw_frame = bytes([42, 84, 126]) * (16 * 16)
+    # Must gracefully return the raw RGB frame instead of raising RuntimeError and killing the worker.
+    assert backend._material(raw_frame) is None
+    assert backend.render(bytes(1920), [raw_frame], count=1, epoch=1) == [raw_frame]
+
+    # PersonaLive backend must apply ImageOps.exif_transpose when loading args.portrait.
+    vb_src = (Path(__file__).resolve().parents[1] / "server" / "live_visual_backends.py").read_text(encoding="utf-8")
+    assert "ImageOps.exif_transpose(raw_portrait)" in vb_src
+
+
+def test_visual_engine_and_asr_adapter_auto_restart_after_transient_worker_crash(tmp_path, monkeypatch):
+    from server.live_server import ColabOneSenseVoiceAsrAdapter
+    from server.live_worker_visual import ColabOneFlashHeadVisualEngine
+
+    # 1. Visual engine auto-restarts once on transient worker crash and recovers frame rendering.
+    engine = ColabOneFlashHeadVisualEngine(width=16, height=16, fps=25)
+    engine._loaded = True
+    engine._inference_required = True
+    restarts: list[int] = []
+    frame_ok = bytes([99]) * (16 * 16 * 3)
+
+    class _FlakyVisualWorker:
+        def __init__(self, should_fail: bool) -> None:
+            self.should_fail = should_fail
+            self.is_closed = False
+            self.ready = {"model_loaded": True, "audio_window_frames": 1}
+
+        def render(self, pcm, frames, *, epoch, count):
+            _ = (pcm, frames, epoch)
+            if self.should_fail:
+                self.is_closed = True
+                raise RuntimeError("simulated transient worker exit")
+            return [frame_ok] * count
+
+        def close(self) -> None:
+            self.is_closed = True
+
+    engine._model_worker = _FlakyVisualWorker(should_fail=True)
+
+    def _fake_reload():
+        restarts.append(1)
+        engine._model_worker = _FlakyVisualWorker(should_fail=False)
+
+    monkeypatch.setattr(engine, "_load_model_worker", _fake_reload)
+    out = engine.render_frame(b"\x00\x01" * 960, epoch=2)
+    assert out.rgb_bytes == frame_ok
+    assert len(restarts) == 1
+    assert engine._worker_restart_attempts == 0
+
+    # 2. ASR adapter auto-restarts once when resident worker dies mid-utterance.
+    asr = ColabOneSenseVoiceAsrAdapter(model_dir=str(tmp_path), venv_python=sys.executable)
+    asr_restarts: list[int] = []
+
+    class _FlakyAsrWorker:
+        def __init__(self, should_fail: bool) -> None:
+            self.should_fail = should_fail
+            self.is_closed = False
+
+        def transcribe(self, pcm: bytes, language: str) -> str:
+            _ = (pcm, language)
+            if self.should_fail:
+                self.is_closed = True
+                raise RuntimeError("simulated ASR worker crash")
+            return "<|zh|><|HAPPY|>你好世界"
+
+        def close(self) -> None:
+            self.is_closed = True
+
+    asr._worker = _FlakyAsrWorker(should_fail=True)
+
+    def _fake_create_asr():
+        asr_restarts.append(1)
+        return _FlakyAsrWorker(should_fail=False)
+
+    monkeypatch.setattr(asr, "_create_asr_worker", _fake_create_asr)
+    res = asr.transcribe(b"\x00\x01" * 320, language="zh")
+    assert res["text"] == "你好世界"
+    assert res["emotion"] == "happy"
+    assert len(asr_restarts) == 1
+    assert asr._worker_restart_attempts == 0

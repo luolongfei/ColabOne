@@ -145,6 +145,29 @@ class ColabOneFashionModelGenRequest(BaseModel):
         return self
 
 
+class _ColabOneDisconnectCancelEvent(threading.Event):
+    """threading.Event that also calls request_cancel() on a bound ColabOneTask."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._bind_lock = threading.Lock()
+        self._task = None
+
+    def bind_task(self, task) -> None:
+        with self._bind_lock:
+            self._task = task
+            already = self.is_set()
+        if already and task is not None:
+            task.request_cancel()
+
+    def trigger_cancel(self) -> None:
+        self.set()
+        with self._bind_lock:
+            task = self._task
+        if task is not None:
+            task.request_cancel()
+
+
 def create_colabone_app(runtime, token, background=False):
     if not token or len(token) < 24:
         raise ValueError("Remote API requires a strong control token")
@@ -155,8 +178,12 @@ def create_colabone_app(runtime, token, background=False):
             threading.Thread(target=runtime.detect_location, daemon=True).start()
             runtime.start_background()
         yield
-        with runtime.lock:
-            runtime.stopping.set()
+
+        def _mark_stopping() -> None:
+            with runtime.lock:
+                runtime.stopping.set()
+
+        await asyncio.to_thread(_mark_stopping)
         try:
             def _is_task_running(t) -> bool:
                 t_lock = getattr(t, "lock", None)
@@ -172,10 +199,12 @@ def create_colabone_app(runtime, token, background=False):
                     await asyncio.to_thread(runtime.clear_comfyui_workflow_queue)
                 except Exception:
                     pass
-            with runtime.lock:
-                running_tasks = [
-                    t for t in runtime.tasks.values() if _is_task_running(t)
-                ]
+
+            def _snapshot_running_tasks():
+                with runtime.lock:
+                    return [t for t in runtime.tasks.values() if _is_task_running(t)]
+
+            running_tasks = await asyncio.to_thread(_snapshot_running_tasks)
             for task in running_tasks:
                 try:
                     if callable(getattr(runtime, "cancel_task", None)):
@@ -186,7 +215,9 @@ def create_colabone_app(runtime, token, background=False):
                     pass
             if running_tasks:
                 deadline = time.monotonic() + 5.0
-                while any(_is_task_running(t) for t in running_tasks):
+                while await asyncio.to_thread(
+                    lambda: any(_is_task_running(t) for t in running_tasks)
+                ):
                     if time.monotonic() >= deadline:
                         break
                     await asyncio.sleep(0.1)
@@ -573,7 +604,8 @@ def create_colabone_app(runtime, token, background=False):
 
     @app.post("/api/v1/comfyui/fashion/model-generate", dependencies=auth_mut)
     async def comfyui_fashion_model_generate(body: ColabOneFashionModelGenRequest, request: Request):
-        cancelled = threading.Event()
+        cancelled = _ColabOneDisconnectCancelEvent()
+        cancel_sent = False
         worker = asyncio.create_task(asyncio.to_thread(
             runtime.run_fashion_model_generation, body.model_dump(), cancel_event=cancelled,
         ))
@@ -581,14 +613,16 @@ def create_colabone_app(runtime, token, background=False):
         worker.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         try:
             while not worker.done():
-                if await request.is_disconnected():
-                    cancelled.set()
+                if not cancel_sent and await request.is_disconnected():
+                    cancel_sent = True
+                    await asyncio.to_thread(cancelled.trigger_cancel)
                 await asyncio.wait({worker}, timeout=0.25)
             return await worker
         finally:
             # A cancelled ASGI request must not leave a detached GPU/download job running.
-            if not worker.done():
-                cancelled.set()
+            if not worker.done() and not cancel_sent:
+                cancel_sent = True
+                cancelled.trigger_cancel()
 
     @app.post("/api/v1/comfyui/fashion/inspect-hands", dependencies=auth_mut)
     def comfyui_fashion_inspect_hands(body: ColabOneFashionInspectHandsRequest):
@@ -609,7 +643,8 @@ def create_colabone_app(runtime, token, background=False):
             )
 
     async def _run_cancellable_anime_action(action: str, payload: dict, request: Request):
-        cancelled = threading.Event()
+        cancelled = _ColabOneDisconnectCancelEvent()
+        cancel_sent = False
         worker = asyncio.create_task(
             asyncio.to_thread(
                 runtime.run_anime_gpu_action, action, payload, cancel_event=cancelled
@@ -620,13 +655,15 @@ def create_colabone_app(runtime, token, background=False):
         )
         try:
             while not worker.done():
-                if await request.is_disconnected():
-                    cancelled.set()
+                if not cancel_sent and await request.is_disconnected():
+                    cancel_sent = True
+                    await asyncio.to_thread(cancelled.trigger_cancel)
                 await asyncio.wait({worker}, timeout=0.25)
             return await worker
         finally:
-            if not worker.done():
-                cancelled.set()
+            if not worker.done() and not cancel_sent:
+                cancel_sent = True
+                cancelled.trigger_cancel()
 
     @app.post("/api/v1/comfyui/anime/cast-generate", dependencies=auth_mut)
     async def comfyui_anime_cast_generate(request: Request, body: dict = Body(default={})):
@@ -651,7 +688,8 @@ def create_colabone_app(runtime, token, background=False):
     async def _run_cancellable_audio_extract_action(
         action: str, payload: dict, request: Request
     ):
-        cancelled = threading.Event()
+        cancelled = _ColabOneDisconnectCancelEvent()
+        cancel_sent = False
         worker = asyncio.create_task(
             asyncio.to_thread(
                 runtime.run_audio_extract_action, action, payload, cancel_event=cancelled
@@ -662,13 +700,15 @@ def create_colabone_app(runtime, token, background=False):
         )
         try:
             while not worker.done():
-                if await request.is_disconnected():
-                    cancelled.set()
+                if not cancel_sent and await request.is_disconnected():
+                    cancel_sent = True
+                    await asyncio.to_thread(cancelled.trigger_cancel)
                 await asyncio.wait({worker}, timeout=0.25)
             return await worker
         finally:
-            if not worker.done():
-                cancelled.set()
+            if not worker.done() and not cancel_sent:
+                cancel_sent = True
+                cancelled.trigger_cancel()
 
     @app.post("/api/v1/comfyui/audio_extract/upload/init", dependencies=auth_mut)
     def comfyui_audio_extract_upload_init(body: dict = Body(default={})):
@@ -814,20 +854,24 @@ def create_colabone_app(runtime, token, background=False):
 
     @app.get("/api/v1/tasks/{task_id}/events", dependencies=auth)
     async def events(task_id: str, request: Request, after: int = 0):
-        with runtime.lock:
-            task = runtime.tasks.get(task_id)
+        def _lookup_task():
+            with runtime.lock:
+                return runtime.tasks.get(task_id)
+
+        task = await asyncio.to_thread(_lookup_task)
         if task is None:
             raise KeyError(task_id)
+
+        def _read_task_events(cur: int):
+            with task.lock:
+                return list(task.events[cur:]), len(task.events), task.state
 
         async def stream():
             cursor = max(0, after)
             while True:
                 if runtime.stopping.is_set() or await request.is_disconnected():
                     break
-                with task.lock:
-                    batch = task.events[cursor:]
-                    total = len(task.events)
-                    state = task.state
+                batch, total, state = await asyncio.to_thread(_read_task_events, cursor)
                 for event in batch:
                     cursor = event["seq"]
                     yield f"id: {cursor}\nevent: {event['event']}\ndata: {json.dumps(event['data'], ensure_ascii=False)}\n\n"

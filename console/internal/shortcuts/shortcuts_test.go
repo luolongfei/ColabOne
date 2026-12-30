@@ -1244,3 +1244,53 @@ func TestWriteWindowsLnkUsesWinPowerShellExecutable(t *testing.T) {
 		t.Fatalf("non-Windows winPowerShellExecutable = %q, want powershell.exe", calledCmd)
 	}
 }
+
+func TestWindowsRemoveShortcutQueriesShellWhenKnownFolderUnavailable(t *testing.T) {
+	tmp := t.TempDir()
+	appdata := filepath.Join(tmp, "AppData")
+	shellDesktop := filepath.Join(tmp, "RedirectedDesktop")
+	if err := os.MkdirAll(shellDesktop, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lnkPath := filepath.Join(shellDesktop, COLABONE_APP_NAME+".lnk")
+	if err := os.WriteFile(lnkPath, []byte("LNK"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("APPDATA", appdata)
+	t.Setenv("OneDrive", "")
+	t.Setenv("OneDriveConsumer", "")
+	t.Setenv("USERPROFILE", tmp)
+	stubHomeDir(t, tmp)
+
+	shellCalls := 0
+	stubWinDesktopLookups(
+		t,
+		func() string { return "" },
+		func() string {
+			shellCalls++
+			return shellDesktop
+		},
+	)
+
+	// Passive ShortcutStatus remains shell-free before cache warmup.
+	_ = ShortcutStatus("", "win32")
+	if shellCalls != 0 {
+		t.Fatalf("ShortcutStatus must stay shell-free, got shellCalls=%d", shellCalls)
+	}
+
+	// Removing the desktop shortcut queries the shell fallback and deletes the redirected .lnk.
+	status, err := ManageShortcuts(tmp, "desktop", true, "", "win32", "zh-CN")
+	if err != nil {
+		t.Fatalf("ManageShortcuts remove failed: %v", err)
+	}
+	if shellCalls != 1 {
+		t.Fatalf("expected shell fallback called once during remove, got %d", shellCalls)
+	}
+	if status.Desktop {
+		t.Fatalf("expected Desktop=false after removal, got %+v", status)
+	}
+	if _, err := os.Stat(lnkPath); !os.IsNotExist(err) {
+		t.Fatalf("expected redirected desktop shortcut removed, stat err=%v", err)
+	}
+}

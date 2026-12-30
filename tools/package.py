@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import shutil
+import urllib.parse
 from pathlib import Path
 
 if __package__:
@@ -116,6 +117,40 @@ def stage_platform_installer(
     return dst
 
 
+def _delta_filename_from_url(raw_url: object, label: str) -> str:
+    if (
+        not isinstance(raw_url, str)
+        or not raw_url.startswith("https://")
+        or "?" in raw_url
+        or "#" in raw_url
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_url)
+    ):
+        raise RuntimeError(f"{label} must have an https URL: {raw_url!r}")
+    parsed = urllib.parse.urlsplit(raw_url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or not parsed.hostname
+        or not parsed.path
+        or parsed.path.endswith("/")
+        or "/" not in parsed.path
+    ):
+        raise RuntimeError(f"{label} has invalid delta URL: {raw_url!r}")
+    name = urllib.parse.unquote(parsed.path.rsplit("/", 1)[-1])
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or ":" in name
+        or ".." in name
+        or not name.endswith(".delta")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+    ):
+        raise RuntimeError(f"{label} has invalid delta filename: {raw_url!r}")
+    return name
+
+
 def stage_mygo_updater_artifacts(
     platform_dir: Path,
     out: Path,
@@ -127,6 +162,8 @@ def stage_mygo_updater_artifacts(
     """Copy MyGo signed updater artifacts (.tar.gz, .delta, update-<target>.json) into out."""
     target = f"{goos}-{goarch}"
     manifest_src = platform_dir / f"update-{target}.json"
+    if manifest_src.is_symlink():
+        raise RuntimeError(f"Refusing symlinked MyGo updater manifest {manifest_src.name}")
     if not manifest_src.is_file():
         return []
 
@@ -142,23 +179,50 @@ def stage_mygo_updater_artifacts(
         raise RuntimeError(f"MyGo updater manifest {manifest_src.name} is missing signature2")
 
     archive_src = platform_dir / f"{slug}-{version}-{target}.tar.gz"
-    if not archive_src.is_file() or archive_src.stat().st_size <= 0:
+    if archive_src.is_symlink() or not archive_src.is_file() or archive_src.stat().st_size <= 0:
         raise RuntimeError(
             f"MyGo updater manifest {manifest_src.name} is missing archive {archive_src.name}"
         )
 
+    delta_srcs: list[Path] = []
+    seen_deltas: set[str] = set()
+    raw_deltas = manifest.get("deltas")
+    if raw_deltas is not None:
+        if not isinstance(raw_deltas, list):
+            raise RuntimeError(f"MyGo updater manifest {manifest_src.name} deltas must be a list")
+        for idx, entry in enumerate(raw_deltas):
+            if not isinstance(entry, dict):
+                raise RuntimeError(
+                    f"MyGo updater manifest {manifest_src.name} deltas[{idx}] must be an object"
+                )
+            delta_name = _delta_filename_from_url(
+                entry.get("url"), f"{manifest_src.name}.deltas[{idx}].url"
+            )
+            if delta_name in seen_deltas:
+                continue
+            seen_deltas.add(delta_name)
+            delta_src = platform_dir / delta_name
+            if delta_src.is_symlink() or not delta_src.is_file() or delta_src.stat().st_size <= 0:
+                raise RuntimeError(
+                    f"MyGo updater manifest {manifest_src.name} is missing delta {delta_name}"
+                )
+            delta_srcs.append(delta_src)
+
     copied: list[Path] = []
     candidates = [
         archive_src,
-        *sorted(platform_dir.glob(f"{slug}-*-to-{version}-{target}.delta")),
+        *delta_srcs,
         manifest_src,
     ]
-    for src in candidates:
-        if not src.is_file():
-            continue
-        dst = out / src.name
-        shutil.copy2(src, dst)
-        copied.append(dst)
+    try:
+        for src in candidates:
+            dst = out / src.name
+            shutil.copy2(src, dst)
+            copied.append(dst)
+    except BaseException:
+        for artifact in copied:
+            artifact.unlink(missing_ok=True)
+        raise
     return copied
 
 

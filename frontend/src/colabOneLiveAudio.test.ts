@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   COLABONE_LIVE_MIC_FRAME_SAMPLES,
+  COLABONE_LIVE_PLAYER_MAX_QUEUE_SEC,
   COLABONE_LIVE_PLAYER_SUSPENDED_CAP,
   ColabOneLiveAudioPlayer,
   ColabOneLiveMicCapture,
@@ -302,6 +303,68 @@ describe("ColabOneLiveMicCapture gating, framing & abort-generation safety", () 
     expect(createScriptProcessor).not.toHaveBeenCalled();
     expect(onError).not.toHaveBeenCalled();
   });
+
+  it("stops capture cleanly and invokes onEnded when the audio track ends mid-session", async () => {
+    const trackListeners = new Map<string, Set<() => void>>();
+    const trackStop = vi.fn();
+    const closeSpy = vi.fn(async () => {});
+    const mockTrack = {
+      stop: trackStop,
+      addEventListener: vi.fn((ev: string, cb: () => void) => {
+        const set = trackListeners.get(ev) ?? new Set();
+        set.add(cb);
+        trackListeners.set(ev, set);
+      }),
+      removeEventListener: vi.fn((ev: string, cb: () => void) => {
+        trackListeners.get(ev)?.delete(cb);
+      }),
+    };
+
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [mockTrack],
+          getAudioTracks: () => [mockTrack],
+        })),
+      },
+    });
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        state = "running";
+        sampleRate = 16000;
+        destination = {};
+        createMediaStreamSource = vi.fn(() => ({ connect: vi.fn(), disconnect: vi.fn() }));
+        createGain = vi.fn(() => ({ gain: { value: 0 }, connect: vi.fn(), disconnect: vi.fn() }));
+        createScriptProcessor = vi.fn(() => ({
+          onaudioprocess: null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+        }));
+        close = closeSpy;
+      },
+    );
+
+    const onEnded = vi.fn();
+    const mic = new ColabOneLiveMicCapture({
+      onPcmFrame: vi.fn(),
+      onEnded,
+    });
+
+    await mic.start();
+    expect(mic.isRunning()).toBe(true);
+    expect(mockTrack.addEventListener).toHaveBeenCalledWith("ended", expect.any(Function));
+
+    // Simulate OS unplugging USB/Bluetooth microphone.
+    for (const cb of Array.from(trackListeners.get("ended") ?? [])) {
+      cb();
+    }
+
+    expect(mic.isRunning()).toBe(false);
+    expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(mockTrack.removeEventListener).toHaveBeenCalledWith("ended", expect.any(Function));
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("ColabOneLiveAudioPlayer scheduling, suspended cap & barge-in fade-out", () => {
@@ -382,7 +445,8 @@ describe("ColabOneLiveAudioPlayer scheduling, suspended cap & barge-in fade-out"
     expect(ctx.close).toHaveBeenCalled();
   });
 
-  it("caps suspended buffering and enforces 2.5s max queued playout horizon", async () => {
+  it("caps suspended buffering, queues TTS bursts beyond 2.5s without dropping words, drains on completion, and clears on barge-in", async () => {
+    vi.useFakeTimers();
     const { ctx, createdSources } = createFakeAudioContext(1.0, "suspended");
     // Keep ctx suspended until we explicitly call resume().
     ctx.resume = vi.fn(async () => {});
@@ -405,17 +469,43 @@ describe("ColabOneLiveAudioPlayer scheduling, suspended cap & barge-in fade-out"
     await player.resume();
     expect(createdSources.length).toBe(COLABONE_LIVE_PLAYER_SUSPENDED_CAP);
 
-    // Enqueue 30 more 100ms chunks (3.0s total): must cap queued horizon at <= 2.5s ahead of now.
+    // Enqueue 30 more 100ms chunks (3.0s burst): immediate WebAudio schedule stays <= 2.5s,
+    // while overflow chunks buffer in the epoch-scoped pending queue instead of being dropped.
     let accepted = 0;
     for (let i = 0; i < 30; i += 1) {
       if (player.enqueue(1, 1000 + i * 100, pcm)) {
         accepted += 1;
       }
     }
-    // 5 flushed (0.5s) + 19 more (1.9s) + 0.025s cushion = 2.425s <= 2.5s (total 24 sources).
+    expect(accepted).toBe(30);
     expect(createdSources.length).toBeLessThanOrEqual(25);
-    expect(accepted).toBeLessThan(30);
+    expect(player.getPendingChunkCount()).toBeGreaterThan(0);
+    const totalExpected = COLABONE_LIVE_PLAYER_SUSPENDED_CAP + 30;
+    expect(createdSources.length + player.getPendingChunkCount()).toBe(totalExpected);
 
+    // Advance playback clock and fire onended on completed sources: pending chunks drain seamlessly.
+    ctx.setCurrentTime(2.5);
+    createdSources[0].onended?.();
+    expect(createdSources.length).toBe(totalExpected);
+    expect(player.getPendingChunkCount()).toBe(0);
+
+    // Queue beyond COLABONE_LIVE_PLAYER_MAX_QUEUE_SEC (20s) safety cap rejects overflow cleanly,
+    // and barge-in clears all queued chunks immediately.
+    const bigChunk = new Int16Array(24000).fill(2000); // 1.0s
+    let burstAccepted = 0;
+    for (let i = 0; i < COLABONE_LIVE_PLAYER_MAX_QUEUE_SEC + 5; i += 1) {
+      if (player.enqueue(1, 5000 + i * 1000, bigChunk)) {
+        burstAccepted += 1;
+      }
+    }
+    expect(burstAccepted).toBeLessThan(COLABONE_LIVE_PLAYER_MAX_QUEUE_SEC + 5);
+    expect(player.getPendingChunkCount()).toBeGreaterThan(0);
+
+    player.interrupt(2);
+    expect(player.getPendingChunkCount()).toBe(0);
+    expect(player.isPlaying()).toBe(false);
+
+    vi.advanceTimersByTime(150);
     player.destroy();
   });
 

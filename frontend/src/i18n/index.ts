@@ -103,6 +103,8 @@ export function normalizeColabOneLocale(
 ): ColabOneLocale | null {
   const s = String(raw || "")
     .trim()
+    .split(".")[0]
+    .split("@")[0]
     .replace(/_/g, "-")
     .toLowerCase();
   if (!s) return null;
@@ -128,7 +130,8 @@ export function normalizeColabOneLocale(
     s === "zh-sg" ||
     s.startsWith("zh-sg-") ||
     s.startsWith("zh-hans") ||
-    s.startsWith("zh-u-")
+    s.startsWith("zh-u-") ||
+    s.startsWith("zh-")
   ) {
     return "zh-CN";
   }

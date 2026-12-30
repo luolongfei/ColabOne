@@ -992,7 +992,8 @@ func TestWorkflowShareAllowHostAPIKeysPolicyAndAntiForgery(t *testing.T) {
 		t.Fatalf("webconsole settings.save non-bool allow_share_host_ai_keys expected 403, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 9. LookupShareExternalAPIPolicy rejects paused, expired, and revoked shares.
+	// 9. LookupShareExternalAPIPolicy rejects paused and revoked shares while matching
+	// active-session semantics across link expiry (expiry blocks new activations only).
 	shareExpiry, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
 		Label:            "Expiring Host Key Share",
 		WorkflowIDs:      []string{"fashion-tryon-h3"},
@@ -1020,7 +1021,57 @@ func TestWorkflowShareAllowHostAPIKeysPolicyAndAntiForgery(t *testing.T) {
 		t.Fatalf("unpause shareExpiry failed: %v", err)
 	}
 	clock.Advance(25 * time.Hour)
+	if ext, hostKeys, ok := wc.LookupShareExternalAPIPolicy(shareExpiry.ID); !ok || !ext || !hostKeys {
+		t.Fatalf("expected already-active share after link expiry to remain valid for background relays, got (%v,%v,%v)", ext, hostKeys, ok)
+	}
+	if _, err := wc.RevokeWorkflowShare(shareExpiry.ID); err != nil {
+		t.Fatalf("revoke shareExpiry failed: %v", err)
+	}
 	if _, _, ok := wc.LookupShareExternalAPIPolicy(shareExpiry.ID); ok {
-		t.Fatal("expected expired share to be rejected by LookupShareExternalAPIPolicy")
+		t.Fatal("expected revoked share to be rejected immediately by LookupShareExternalAPIPolicy")
+	}
+}
+
+func TestWorkflowShareResetCUClearsCompositeForceReleaseCooldown(t *testing.T) {
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		CallBridge: func(_ context.Context, _ string, _ map[string]any) (string, error) {
+			return `{"ok":true,"applied":true}`, nil
+		},
+	})
+	defer wc.Close()
+
+	share, err := wc.CreateWorkflowShare(ColabOneWorkflowShareCreateRequest{
+		Label:       "Cooldown Reset",
+		WorkflowIDs: []string{"fashion-tryon-h3"},
+		TTLMode:     "24h",
+		CULimit:     float64Ptr(1.0),
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	otherKey := "ep-1:other0123456"
+	wc.mu.Lock()
+	wc.lastShareForceReleaseAt["ep-1:"+share.ID] = time.Now()
+	wc.lastShareForceReleaseAt["ep-2:"+share.ID] = time.Now()
+	wc.lastShareForceReleaseAt[otherKey] = time.Now()
+	wc.mu.Unlock()
+
+	if _, err := wc.RunWorkflowShareAction(context.Background(), share.ID, ColabOneWorkflowShareActionRequest{
+		Action: "reset_cu",
+	}); err != nil {
+		t.Fatalf("reset_cu failed: %v", err)
+	}
+	wc.mu.RLock()
+	_, hasEp1 := wc.lastShareForceReleaseAt["ep-1:"+share.ID]
+	_, hasEp2 := wc.lastShareForceReleaseAt["ep-2:"+share.ID]
+	_, hasOther := wc.lastShareForceReleaseAt[otherKey]
+	wc.mu.RUnlock()
+	if hasEp1 || hasEp2 {
+		t.Fatalf("reset_cu must clear all composite ep:shareID cooldown keys, got hasEp1=%v hasEp2=%v", hasEp1, hasEp2)
+	}
+	if !hasOther {
+		t.Fatalf("reset_cu must not clear cooldown keys belonging to other shares")
 	}
 }

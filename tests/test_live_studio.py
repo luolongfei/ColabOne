@@ -4395,4 +4395,176 @@ def test_live_studio_no_undefined_safe_task_note_and_encoder_rollback_preserves_
     assert len(close_calls) == 1
 
 
+def test_reclaim_disk_keeps_active_visual_and_personalive_and_resnet_sha_verified(tmp_path):
+    captured_keep: list[Any] = []
+
+    class _FakeReclaimRuntime:
+        def reclaim_workflow_disk_caches(self, _need_bytes, *, active_keep=None, **_kw):
+            captured_keep.append(active_keep)
+
+    mgr = ColabOneLiveStudioManager(
+        tmp_path / "reclaim_root", CATALOG_DIR, runtime=_FakeReclaimRuntime()
+    )
+    mgr._reclaim_idle_workflow_disk(
+        1024,
+        tts_engine="qwen3_tts",
+        visual_engine="flashhead_lite",
+        personalive_enabled=True,
+    )
+    assert len(captured_keep) == 1
+    assert "flashhead_lite" in captured_keep[0].live_components
+    assert "personalive_dance" in captured_keep[0].live_components
+    assert "qwen3_tts" in captured_keep[0].live_components
+    assert "sensevoice_small" in captured_keep[0].live_components
+
+    # Verify MuseTalk download script validates ResNet SHA-256 unconditionally before replacing target.
+    src = (Path(__file__).resolve().parents[1] / "server" / "live_studio.py").read_text(encoding="utf-8")
+    assert "if expected_sha and hashlib.sha256(temp.read_bytes()).hexdigest()!=expected_sha:" in src
+
+
+def test_switch_engine_unloads_old_before_loading_new_and_rolls_back_on_failure(tmp_path):
+    events: list[str] = []
+
+    class _OrderedVisual(ColabOneSyntheticVisualEngine):
+        def __init__(self, tag: str, *, fail_load: bool = False) -> None:
+            super().__init__(width=16, height=16, fps=25)
+            self.tag = tag
+            self._fail_load = fail_load
+
+        def load(self) -> None:
+            events.append(f"load:{self.tag}")
+            if self._fail_load:
+                raise RuntimeError("simulated CUDA OOM during new model load")
+            super().load()
+
+        def unload(self) -> None:
+            events.append(f"unload:{self.tag}")
+            super().unload()
+
+    mgr = ColabOneLiveStudioManager(tmp_path / "switch_order", CATALOG_DIR)
+    captured: dict[str, Any] = {}
+
+    class _NoopRunner:
+        def __init__(self, app, *, host, port):
+            _ = (host, port)
+            captured["app"] = app
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+    mgr.start(
+        {
+            "visual_engine": "flashhead_lite",
+            "tts_engine": "qwen3_tts",
+            "llm_mode": "external_api",
+            "external_llm": {
+                "base_url": "https://api.example.com/v1",
+                "api_key": "sk-order-switch-123456",
+                "model": "gpt-4o-mini",
+            },
+        },
+        gpu_info={"name": "NVIDIA L4", "total_mib": 24576},
+        server_factory=lambda app, host, port: _NoopRunner(app, host=host, port=port),
+        synthetic=True,
+        min_free_disk_mib=0,
+        frame_pump_enabled=False,
+    )
+    try:
+        app = captured["app"]
+        old_vis = _OrderedVisual("old_v")
+        old_vis.load()
+        app.state.visual_engine = old_vis
+        new_vis_ok = _OrderedVisual("new_ok")
+        new_vis_bad = _OrderedVisual("new_bad", fail_load=True)
+
+        next_builds = iter([new_vis_ok, new_vis_bad])
+        mgr._build_visual_engine = lambda *a, **k: next(next_builds)  # type: ignore[method-assign]
+        tok = mgr.issue_session_token("https://live.example.com")["token"]
+        with TestClient(app) as client:
+            with client.websocket_connect(COLABONE_LIVE_WS_PATH) as ws:
+                ws.send_json({"type": "auth", "token": tok})
+                assert ws.receive_json()["type"] == "auth_ok"
+
+                # 1. Successful switch: old_v MUST unload strictly BEFORE new_ok loads.
+                ws.send_json({"type": "switch_engine", "visual_engine": "musetalk_bank"})
+                ev = ws.receive_json()
+                assert ev["type"] == "state" and ev["visual_engine"] == "musetalk_bank"
+                assert events.index("unload:old_v") < events.index("load:new_ok")
+
+                # 2. Failing load: rolls back app & manager config cleanly and restores working visual engine.
+                ws.send_json({"type": "switch_engine", "visual_engine": "flashhead_lite"})
+                err = ws.receive_json()
+                assert err["type"] == "error" and err["code"] == "switch_engine_failed"
+                assert app.state.config.visual_engine == "musetalk_bank"
+                assert mgr.status()["visual_engine"] == "musetalk_bank"
+                assert app.state.visual_engine is not new_vis_bad
+                assert app.state.visual_engine.is_disposed is False
+    finally:
+        mgr.stop()
+
+
+def test_recreate_visual_engine_clone_preserves_runtime_and_lifespan_shutdown_no_reload(tmp_path):
+    from server.live_server import _recreate_visual_engine_clone
+    from server.live_worker_visual import (
+        ColabOneAvatarMiniVisualEngine,
+        ColabOneFlashHeadVisualEngine,
+        ColabOneMuseTalkVisualEngine,
+        ColabOnePersonaLiveVisualEngine,
+    )
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    for eng in (
+        ColabOneFlashHeadVisualEngine(width=512, height=512),
+        ColabOneMuseTalkVisualEngine(width=512, height=512),
+        ColabOnePersonaLiveVisualEngine(width=512, height=512),
+        ColabOneAvatarMiniVisualEngine(width=480, height=864, fps=24),
+    ):
+        eng.configure_model_runtime(source_dir=src_dir, required=True)
+        clone = _recreate_visual_engine_clone(eng)
+        assert type(clone) is type(eng)
+        assert clone._source_dir == src_dir
+        assert clone._inference_required is True
+
+    # Shutdown during active PersonaLive hot-swap MUST NOT call on_recreate_base_visual or load a cloned base.
+    recreate_calls: list[Any] = []
+    base_vis = ColabOneSyntheticVisualEngine(width=32, height=32)
+    base_vis.load()
+    active_vis = ColabOneSyntheticVisualEngine(width=32, height=32)
+    active_vis.load()
+    app = create_colabone_live_app(
+        verify_token=constant_time_token_verifier("tok-shutdown-no-reload"),
+        visual_engine=active_vis,
+        frame_pump_enabled=False,
+        on_recreate_base_visual=lambda old: recreate_calls.append(old) or ColabOneSyntheticVisualEngine(width=32, height=32),
+    )
+    app.state.base_visual_engine = base_vis
+    app.state.base_visual_hot_swapped = True
+    with TestClient(app):
+        pass
+    assert recreate_calls == []
+    assert active_vis.is_disposed is True
+    assert base_vis.is_disposed is True
+
+
+def test_companion_page_webaudio_playout_no_2s_cut_and_server_interruptible_pacing():
+    from server.live_companion_page import render_colabone_live_companion_html
+
+    html = render_colabone_live_companion_html(
+        ws_path=COLABONE_LIVE_WS_PATH,
+    )
+    assert "nextPlayTime > now + 2.0" not in html
+    assert "nextPlayTime < now + 0.015" not in html
+    assert "nextPlayTime > now + 12.0" in html
+    assert "nextPlayTime <= now" in html
+
+    # Verify live_server paces audio in interruptible slices and guards windowed broadcast lead.
+    srv_src = (Path(__file__).resolve().parents[1] / "server" / "live_server.py").read_text(encoding="utf-8")
+    assert "async def _sleep_interruptible(" in srv_src
+    assert "broadcast_ahead = projected_end_s" in srv_src
+
+
 

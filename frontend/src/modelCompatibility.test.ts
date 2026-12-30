@@ -594,6 +594,50 @@ describe("ColabOne remote disk fit evaluation", () => {
     );
     expect(tinyCacheFit.insufficient).toBe(true);
     expect(tinyCacheFit.warning).not.toContain("0 MB");
+
+    // Concurrent public_chat task ahead of a running download task for the same model
+    // must NOT shadow the download task's downloaded_bytes progress (A13-3).
+    const concurrentFit = evaluateColabOneModelDiskFit(
+      untouched,
+      makeRuntime({
+        tasks: [
+          {
+            id: "chat-1",
+            kind: "public_chat",
+            model_id: untouched.id,
+            state: "running",
+            progress: 0,
+            message: "streaming response",
+            error: "",
+          },
+          {
+            id: "dl-concurrent",
+            kind: "download",
+            model_id: untouched.id,
+            state: "running",
+            progress: 0.96,
+            message: "shard 6",
+            error: "",
+            download: {
+              downloaded_bytes: Math.round(167.6 * GIB),
+              total_bytes: Math.round(175.3 * GIB),
+              speed_bps: 200 * MIB,
+              eta_seconds: 35,
+              elapsed_seconds: 800,
+              resumed_bytes: 0,
+              threads: 32,
+              connections: 32,
+              phase: "downloading",
+              filename: "shard-6.gguf",
+              file_index: 6,
+              file_count: 6,
+            },
+          },
+        ],
+      }),
+    );
+    expect(concurrentFit.insufficient).toBe(false);
+    expect(concurrentFit.cachedBytes).toBe(Math.round(167.6 * GIB));
   });
 });
 
@@ -630,17 +674,53 @@ describe("Copy & VRAM edge-case consistency", () => {
   it("never suggests the same GPU tier for a live GPU with slightly lower reported VRAM", () => {
     const liveT4 = resolveColabOneGpuTarget("CURRENT", {
       state: "ready",
-      gpu: { name: "Tesla T4", total_mib: 15360, used_mib: 0 },
+      gpu: { name: "Tesla T4", total_mib: 15000, used_mib: 0 },
     });
-    // Weight ~13.3 GiB -> est ~15.4 GiB: exceeds 15360 * 0.98 (hybrid on live 15 GiB T4),
-    // and fits static 16 GiB * 0.98 (minGpu.id === "T4"). Must NOT suggest "Switch to T4 16G".
+    // Weight ~12.3 GiB yields est ~14887 MiB: exceeds 15000 * 0.98 (14700 MiB, hybrid on live T4),
+    // and fits static usable T4 15360 * 0.98 (15052.8 MiB, minGpu.id === "T4"). Must NOT suggest "Switch to T4 16G".
     const planOnLiveT4 = planColabOneVersionOptions(
-      [makeFile("Model-Q4.gguf", 13.3, "Q4_K_M")],
+      [makeFile("Model-Q4.gguf", 12.3, "Q4_K_M")],
       liveT4,
       8192,
     );
     expect(planOnLiveT4.hybridCount).toBe(1);
     expect(planOnLiveT4.suggestedGpuId).toBeNull();
+  });
+
+  it("aligns static GPU usable VRAM with STATIC_TIER_USABLE_VRAM_MIB while preserving nominal display labels", () => {
+    const t4 = resolveColabOneGpuTarget("T4");
+    const l4 = resolveColabOneGpuTarget("L4");
+    const h100 = resolveColabOneGpuTarget("H100");
+    const g4 = resolveColabOneGpuTarget("G4");
+
+    expect(t4.vramMib).toBe(15360);
+    expect(t4.vramGb).toBe(16);
+    expect(l4.vramMib).toBe(23034);
+    expect(l4.vramGb).toBe(24);
+    expect(h100.vramMib).toBe(81559);
+    expect(h100.vramGb).toBe(80);
+    expect(g4.vramMib).toBe(97887);
+    expect(g4.vramGb).toBe(96);
+
+    // 13.3 GiB model (~15972 MiB) exceeds usable T4 VRAM (15360 MiB) on BOTH static T4 and live T4
+    const liveT4 = resolveColabOneGpuTarget("CURRENT", {
+      state: "ready",
+      gpu: { name: "Tesla T4", total_mib: 15360, used_mib: 0 },
+    });
+    const staticPlan = planColabOneVersionOptions(
+      [makeFile("Model-Q4.gguf", 13.3, "Q4_K_M")],
+      t4,
+      8192,
+    );
+    const livePlan = planColabOneVersionOptions(
+      [makeFile("Model-Q4.gguf", 13.3, "Q4_K_M")],
+      liveT4,
+      8192,
+    );
+    expect(staticPlan.hybridCount).toBe(1);
+    expect(staticPlan.suggestedGpuId).toBe("L4");
+    expect(livePlan.hybridCount).toBe(1);
+    expect(livePlan.suggestedGpuId).toBe("L4");
   });
 
   it("classifies UD-IQ4_XS as compact 4-bit instead of generic standard version", () => {

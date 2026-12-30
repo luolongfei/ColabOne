@@ -336,6 +336,8 @@ function openLibraryDrawer() {
 }
 
 async function selectCastItemFromDrawer(item: ColabOneAnimeCastRecord) {
+  if (generationBusy.value) return;
+  if (!(await confirmDiscardIfDirty("打开其他资产"))) return;
   const cat = (item.category || "character") as ColabOneAnimeCastCategory;
   setActiveCategorySilently(cat);
   libraryDrawerOpen.value = false;
@@ -343,16 +345,32 @@ async function selectCastItemFromDrawer(item: ColabOneAnimeCastRecord) {
 }
 
 async function duplicateCastItemFromDrawer(item: ColabOneAnimeCastRecord) {
+  if (generationBusy.value) return;
+  if (!(await confirmDiscardIfDirty("复制其他资产"))) return;
   const cat = (item.category || "character") as ColabOneAnimeCastCategory;
   setActiveCategorySilently(cat);
   libraryDrawerOpen.value = false;
   await duplicateCastItem(item);
 }
 
-function startNewAssetFromDrawer(cat: ColabOneAnimeCastCategory = drawerCategory.value) {
+async function startNewAssetFromDrawer(cat: ColabOneAnimeCastCategory = drawerCategory.value) {
+  if (generationBusy.value) return;
+  if (!(await confirmDiscardIfDirty("新建空白资产"))) return;
   setActiveCategorySilently(cat);
   libraryDrawerOpen.value = false;
   resetDraft(cat);
+}
+
+async function switchCategoryTab(cat: ColabOneAnimeCastCategory) {
+  if (generationBusy.value || activeCategory.value === cat) return;
+  if (!(await confirmDiscardIfDirty("切换分类"))) return;
+  activeCategory.value = cat;
+}
+
+async function handleNewAssetClick() {
+  if (generationBusy.value) return;
+  if (!(await confirmDiscardIfDirty("新建空白资产"))) return;
+  resetDraft(activeCategory.value);
 }
 
 const availableTtsEngines = computed<ComfyTtsEngineSpec[]>(() =>
@@ -601,6 +619,69 @@ const hasDraftContent = computed(() =>
   ),
 );
 
+const lastCleanFingerprint = ref("");
+
+function summarizeUrlForFingerprint(val?: string): string {
+  const s = String(val || "");
+  if (s.length <= 96) return s;
+  return `${s.length}:${s.slice(0, 32)}:${s.slice(-24)}`;
+}
+
+function computeDraftFingerprint(): string {
+  return JSON.stringify({
+    id: editId.value,
+    category: editCategory.value,
+    name: editName.value.trim(),
+    style: editStyle.value,
+    promptZh: editPromptZh.value.trim(),
+    promptEn: editPromptEn.value.trim(),
+    aspectRatio: editAspectRatio.value,
+    ttsEngine: editTtsEngine.value,
+    voicePreset: editVoicePreset.value,
+    voiceLanguage: editVoiceLanguage.value,
+    voicePrompt: editVoicePrompt.value.trim(),
+    voiceRefText: editVoiceRefText.value.trim(),
+    hasVoiceRef: editHasVoiceRef.value,
+    clearVoiceRef: editClearVoiceRef.value,
+    voiceRefData: summarizeUrlForFingerprint(editVoiceRefDataUrl.value),
+    images: editImages.value.map((img) => ({
+      id: img.id,
+      role: img.role,
+      filename: img.filename,
+      data: summarizeUrlForFingerprint(img.data_url),
+    })),
+    candidates: heroCandidates.value.map((c) => c.id),
+  });
+}
+
+function markDraftClean() {
+  lastCleanFingerprint.value = computeDraftFingerprint();
+}
+
+const isDirty = computed(
+  () =>
+    Boolean(lastCleanFingerprint.value) &&
+    computeDraftFingerprint() !== lastCleanFingerprint.value,
+);
+
+function confirmDiscardIfDirty(actionLabel: string): Promise<boolean> {
+  if (!isDirty.value) return Promise.resolve(true);
+  const confirmFn = (AModal as unknown as { confirm?: (opts: Record<string, unknown>) => void })?.confirm;
+  if (typeof confirmFn !== "function") return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    confirmFn({
+      title: "当前草稿尚未保存",
+      content: `检测到未保存的定妆修改，确定放弃当前修改并${actionLabel}吗？`,
+      okText: "放弃并继续",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      zIndex: 1090,
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false),
+    });
+  });
+}
+
 const selectedVoicePresetLabel = computed(() => {
   const found = sortedVoicePresets.value.find(
     (p) => p.id === editVoicePreset.value,
@@ -825,6 +906,11 @@ function refreshOfflineInspirations() {
   ];
 }
 
+function onInspKeywordsPressEnter(ev?: KeyboardEvent) {
+  if (ev && (ev.isComposing || ev.keyCode === 229)) return;
+  refreshOfflineInspirations();
+}
+
 async function refreshAIInspirations() {
   if (aiChipsLoading.value || generationBusy.value) return;
   if (!anyPromptLLMReady.value) {
@@ -837,21 +923,23 @@ async function refreshAIInspirations() {
     emit("open-provider-config");
     return;
   }
+  const myDraftGen = draftSessionGen;
+  const snapCategory = editCategory.value;
   aiChipsLoading.value = true;
   inspFeedback.value = null;
   try {
     const domain =
-      editCategory.value === "scene"
+      snapCategory === "scene"
         ? "anime_scene"
-        : editCategory.value === "prop"
+        : snapCategory === "prop"
           ? "anime_prop"
           : "anime_character";
     const directionText = formatColabOneAnimeDirectionPrompt(
-      editCategory.value,
+      snapCategory,
       currentDirectionFilter.value,
     );
     const audienceHint =
-      editCategory.value === "character"
+      snapCategory === "character"
         ? resolveColabOneAnimeArchetypeHint(currentDirectionFilter.value)
         : "all";
     const res = await colabOneCommand<{ ok?: boolean; chips?: string[] }>(
@@ -867,6 +955,7 @@ async function refreshAIInspirations() {
         exclude: recentChipsHistory.value.slice(-12),
       },
     );
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     const chips = Array.isArray(res?.chips) ? res.chips.filter(Boolean) : [];
     if (!chips.length) {
       throw new Error("大模型未返回有效灵感词，请重试");
@@ -874,7 +963,7 @@ async function refreshAIInspirations() {
     const dirLabel = activeDirectionCount.value > 0 ? "AI 定向" : "AI 灵感";
     inspirationChips.value = chips.map((text, idx) => ({
       text,
-      suggestedName: `${editCategory.value === "scene" ? "AI 场景" : editCategory.value === "prop" ? "AI 道具" : "AI 角色"} ${idx + 1}`,
+      suggestedName: `${snapCategory === "scene" ? "AI 场景" : snapCategory === "prop" ? "AI 道具" : "AI 角色"} ${idx + 1}`,
       styleTag: dirLabel,
     }));
     recentChipsHistory.value = [...recentChipsHistory.value.slice(-18), ...chips];
@@ -883,6 +972,7 @@ async function refreshAIInspirations() {
       text: `AI 已按当前方向生成 ${chips.length} 条全新灵感，点卡片填入提示词或直接「填入并抽一批」`,
     };
   } catch (err) {
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     inspFeedback.value = {
       tone: "error",
       text: err instanceof Error ? err.message : "调用 AI 生成灵感失败",
@@ -929,6 +1019,7 @@ async function handleAIExpandPrompt() {
     emit("open-provider-config");
     return;
   }
+  const myDraftGen = draftSessionGen;
   aiExpandLoading.value = true;
   feedback.value = null;
   try {
@@ -955,6 +1046,7 @@ async function handleAIExpandPrompt() {
       user_input: raw,
       target_engine: selectedEngine.value,
     });
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     if (res?.summary_zh && !editName.value.trim()) {
       editName.value = res.summary_zh.trim();
     }
@@ -972,6 +1064,7 @@ async function handleAIExpandPrompt() {
       text: "AI 已完成人设细节扩写与中英双语提示词润色，现在可以直接生成定妆照！",
     };
   } catch (err) {
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     feedback.value = {
       tone: "error",
       text: err instanceof Error ? err.message : "AI 扩写提示词失败",
@@ -1035,8 +1128,13 @@ async function refreshList() {
   }
 }
 
+let selectItemReqId = 0;
+let draftSessionGen = 0;
+let openReqGen = 0;
+
 function resetDraft(category: ColabOneAnimeCastCategory = activeCategory.value) {
   selectItemReqId += 1;
+  draftSessionGen += 1;
   stopAudition();
   const prevCategory = editCategory.value;
   editId.value = "";
@@ -1078,12 +1176,12 @@ function resetDraft(category: ColabOneAnimeCastCategory = activeCategory.value) 
   currentStep.value = "hero";
   scrollEditorToTop();
   refreshOfflineInspirations();
+  markDraftClean();
 }
 
-let selectItemReqId = 0;
-
-async function selectCastItem(item: ColabOneAnimeCastRecord) {
+async function selectCastItem(item: ColabOneAnimeCastRecord): Promise<boolean> {
   const reqId = ++selectItemReqId;
+  draftSessionGen += 1;
   stopAudition();
   const prevCategory = editCategory.value;
   editId.value = item.id;
@@ -1129,16 +1227,17 @@ async function selectCastItem(item: ColabOneAnimeCastRecord) {
         : "front";
   currentStep.value = "views";
   scrollEditorToTop();
+  markDraftClean();
 
   const hydrated: Array<ColabOneAnimeCastImageItem & { data_url?: string }> = [];
   for (const img of item.images || []) {
-    if (reqId !== selectItemReqId) return;
+    if (reqId !== selectItemReqId) return false;
     let dataUrl = img.data_url || "";
     const fname = img.filename || img.id;
     if (!dataUrl && item.id && fname) {
       try {
         const res = await colabOneGetAnimeCastImage(item.id, fname);
-        if (reqId !== selectItemReqId) return;
+        if (reqId !== selectItemReqId) return false;
         dataUrl = res?.data_url || "";
       } catch {
         dataUrl = "";
@@ -1146,13 +1245,16 @@ async function selectCastItem(item: ColabOneAnimeCastRecord) {
     }
     hydrated.push({ ...img, data_url: dataUrl });
   }
-  if (reqId !== selectItemReqId) return;
+  if (reqId !== selectItemReqId) return false;
   editImages.value = hydrated;
   refreshOfflineInspirations();
+  markDraftClean();
+  return true;
 }
 
 async function duplicateCastItem(item: ColabOneAnimeCastRecord) {
-  await selectCastItem(item);
+  const ok = await selectCastItem(item);
+  if (!ok) return;
   editId.value = "";
   editName.value = `${item.name || "角色"}（副本）`;
   feedback.value = {
@@ -1164,12 +1266,14 @@ async function duplicateCastItem(item: ColabOneAnimeCastRecord) {
 watch(
   () => props.open,
   async (isOpen) => {
+    const myOpenGen = ++openReqGen;
     if (isOpen) {
       if (props.initialCategory) {
         setActiveCategorySilently(props.initialCategory);
       }
       pickSmartDefaultEngine();
       await refreshList();
+      if (!props.open || myOpenGen !== openReqGen) return;
       if (props.startNewDraft) {
         resetDraft(activeCategory.value);
       } else {
@@ -1183,6 +1287,8 @@ watch(
         }
       }
     } else {
+      draftSessionGen += 1;
+      selectItemReqId += 1;
       stopAudition();
       closeLightbox();
       libraryDrawerOpen.value = false;
@@ -1198,7 +1304,7 @@ watch(activeCategory, async (cat) => {
     suppressedCategoryTarget = null;
     return;
   }
-  if (!props.open) return;
+  if (!props.open || generationBusy.value) return;
   if (editCategory.value !== cat) {
     const firstInCat = castItems.value.find(
       (item) => (item.category || "character") === cat,
@@ -1457,6 +1563,7 @@ async function handleGenerateHeroCandidates() {
     };
     return;
   }
+  const myDraftGen = draftSessionGen;
   const snapEngineId = selectedEngine.value;
   const snapEngineTitle = selectedEngineTitle.value;
   const snapPromptZh = editPromptZh.value;
@@ -1480,6 +1587,7 @@ async function handleGenerateHeroCandidates() {
       count: heroCount.value,
       seed: Math.floor(Math.random() * 900000) + 10000,
     });
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     const ts = Date.now();
     const list: CastHeroCandidate[] = (res?.views || [])
       .filter((v) => Boolean(v.data_url))
@@ -1522,6 +1630,7 @@ async function handleGenerateHeroCandidates() {
             text: `已用 ${snapEngineTitle} 新抽 ${list.length} 张候选（候选池共 ${merged.length}/${MAX_HERO_CANDIDATE_POOL} 张）！点选最满意的 1 张锁定主锚点，或继续改词/换模型抽卡。`,
           };
   } catch (err) {
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     feedback.value = {
       tone: "error",
       text: err instanceof Error ? err.message : "生成主定妆候选失败",
@@ -1550,6 +1659,7 @@ async function handleGenerateTurnaroundViews() {
     feedback.value = { tone: "warning", text: "请至少勾选 1 个需要生成的视角" };
     return;
   }
+  const myDraftGen = draftSessionGen;
   viewsGenerating.value = true;
   feedback.value = null;
   emit("sync");
@@ -1566,6 +1676,7 @@ async function handleGenerateTurnaroundViews() {
       reference_images: anchor ? [anchor] : [],
       seed: Math.floor(Math.random() * 900000) + 10000,
     });
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     const views = Array.isArray(res?.views) ? res.views : [];
     for (const v of views) {
       if (!v.data_url) continue;
@@ -1592,6 +1703,7 @@ async function handleGenerateTurnaroundViews() {
           : `已锁定主图生成 ${views.length} 张补充视角！满意后点右下角「保存资产」即可入库。`,
     };
   } catch (err) {
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     feedback.value = {
       tone: "error",
       text: err instanceof Error ? err.message : "AI 生成多视角定妆照失败",
@@ -1607,6 +1719,7 @@ async function handleRegenerateSingleView(idx: number) {
   if (!item || generationBusy.value || !ensureSelectedEngineReady()) return;
   const prompt = (editPromptEn.value || editPromptZh.value || editName.value).trim();
   const anchor = idx === 0 ? "" : primaryAnchorImage.value;
+  const myDraftGen = draftSessionGen;
   regenViewIdx.value = idx;
   feedback.value = null;
   try {
@@ -1622,16 +1735,20 @@ async function handleRegenerateSingleView(idx: number) {
       reference_images: anchor ? [anchor] : [],
       seed: Math.floor(Math.random() * 900000) + 10000,
     });
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     const next = res?.views?.[0];
     if (next?.data_url) {
-      editImages.value.splice(idx, 1, {
+      const targetIdx = editImages.value.findIndex((img) => img.id === item.id);
+      const writeIdx = targetIdx >= 0 ? targetIdx : idx;
+      if (writeIdx < 0 || writeIdx >= editImages.value.length) return;
+      editImages.value.splice(writeIdx, 1, {
         ...item,
         id: item.id || `regen_${Date.now()}`,
         filename: next.filename || item.filename,
         mime: next.mime || "image/png",
         data_url: next.data_url,
       });
-      if (idx === 0 && selectedHero.value) {
+      if (writeIdx === 0 && selectedHero.value && item.id === selectedHero.value.id) {
         const hIdx = heroCandidates.value.findIndex((c) => c.id === selectedHero.value?.id);
         if (hIdx >= 0) {
           heroCandidates.value.splice(hIdx, 1, {
@@ -1646,6 +1763,7 @@ async function handleRegenerateSingleView(idx: number) {
       };
     }
   } catch (err) {
+    if (myDraftGen !== draftSessionGen || !props.open) return;
     feedback.value = {
       tone: "error",
       text: err instanceof Error ? err.message : "单视角重绘失败",
@@ -1698,7 +1816,7 @@ function handleApplyFineTunedImage(newDataUrl: string) {
         id: existing.id || `edited_${Date.now()}`,
         data_url: newDataUrl,
       });
-      if (target.idx === 0 && selectedHero.value) {
+      if (target.idx === 0 && selectedHero.value && existing.id === selectedHero.value.id) {
         const hIdx = heroCandidates.value.findIndex((c) => c.id === selectedHero.value?.id);
         if (hIdx >= 0) {
           heroCandidates.value.splice(hIdx, 1, {
@@ -1811,6 +1929,7 @@ async function handleSaveAsset(pickAfterSave = false): Promise<ColabOneAnimeCast
       editVoiceRefDataUrl.value = "";
       editHasVoiceRef.value = Boolean(res.item.has_voice_ref);
       editVoiceRefFilename.value = res.item.voice_ref_filename || "";
+      markDraftClean();
     }
     emit("notify", `已保存资产「${cleanName}」`, "success");
     if (pickAfterSave && res?.item) {
@@ -1945,7 +2064,6 @@ async function handleAuditionVoice() {
     }
     const audio = new Audio(`data:${mime};base64,${b64}`);
     auditionAudioEl = audio;
-    auditionPlaying.value = true;
     audio.onended = () => {
       if (auditionAudioEl === audio) auditionPlaying.value = false;
     };
@@ -1953,8 +2071,19 @@ async function handleAuditionVoice() {
       if (auditionAudioEl === audio) auditionPlaying.value = false;
     };
     await audio.play();
+    if (myGen === auditionGen && auditionAudioEl === audio) {
+      auditionPlaying.value = true;
+    } else {
+      try {
+        audio.pause();
+        audio.src = "";
+      } catch {
+        // ignore
+      }
+    }
   } catch (err) {
     if (myGen === auditionGen) {
+      stopAudition();
       emit(
         "notify",
         err instanceof Error ? err.message : "试听角色声线失败",
@@ -2098,7 +2227,6 @@ function filterVoicePresetOption(
       <ColabOneWizardStepper
         :steps="wizardSteps"
         :active-id="activeStepId"
-        aria-label="定妆创建步骤"
         test-id="anime-cast-stepper"
         step-test-id-prefix="anime-cast-step"
         @select="(id) => goToStep(id as CastWizardStepId)"
@@ -2114,7 +2242,8 @@ function filterVoicePresetOption(
               type="button"
               class="co-anime-cast-tab"
               :class="{ 'is-active': activeCategory === 'character' }"
-              @click="activeCategory = 'character'"
+              :disabled="generationBusy"
+              @click="switchCategoryTab('character')"
             >
               <PhUserFocus :size="14" />
               <span>{{ t("anime.castTabCharacter") }}</span>
@@ -2124,7 +2253,8 @@ function filterVoicePresetOption(
               type="button"
               class="co-anime-cast-tab"
               :class="{ 'is-active': activeCategory === 'scene' }"
-              @click="activeCategory = 'scene'"
+              :disabled="generationBusy"
+              @click="switchCategoryTab('scene')"
             >
               <PhImage :size="14" />
               <span>{{ t("anime.castTabScene") }}</span>
@@ -2134,7 +2264,8 @@ function filterVoicePresetOption(
               type="button"
               class="co-anime-cast-tab"
               :class="{ 'is-active': activeCategory === 'prop' }"
-              @click="activeCategory = 'prop'"
+              :disabled="generationBusy"
+              @click="switchCategoryTab('prop')"
             >
               <PhSparkle :size="14" />
               <span>{{ t("anime.castTabProp") }}</span>
@@ -2165,8 +2296,9 @@ function filterVoicePresetOption(
             type="primary"
             ghost
             size="small"
+            :disabled="generationBusy"
             data-testid="anime-cast-new-asset-btn"
-            @click="resetDraft(activeCategory)"
+            @click="handleNewAssetClick"
           >
             <template #icon><PhPlus :size="13" /></template>
             {{ newAssetBtnLabel }}
@@ -3450,6 +3582,7 @@ function filterVoicePresetOption(
                     size="small"
                     type="text"
                     title="打开编辑"
+                    :disabled="generationBusy"
                     @click="selectCastItemFromDrawer(item)"
                   >
                     <template #icon><PhPencilSimple :size="12" /></template>
@@ -3458,6 +3591,7 @@ function filterVoicePresetOption(
                     size="small"
                     type="text"
                     title="复制一份创建变体"
+                    :disabled="generationBusy"
                     @click="duplicateCastItemFromDrawer(item)"
                   >
                     <template #icon><PhCopy :size="12" /></template>
@@ -3646,7 +3780,7 @@ function filterVoicePresetOption(
                     : '可选：如 银发、太刀、蓝白配、猫耳耳机（按回车刷新内置词，或点 AI 定向换一批）'
               "
               data-testid="anime-cast-insp-keywords"
-              @press-enter="refreshOfflineInspirations"
+              @press-enter="onInspKeywordsPressEnter"
             />
           </div>
 

@@ -157,6 +157,57 @@ func TestListRollbackReleasesFallsBackToManifestPreviousOnRateLimit(t *testing.T
 	if len(got) != 2 || got[0].Version != "0.1.12" || !got[0].CanRollback || got[1].Version != "0.1.11" {
 		t.Fatalf("unexpected fallback rollback list: %+v", got)
 	}
+
+	// For releases >= 0.1.65, manifest previous entries must include signature2 to be rollback-eligible,
+	// while pre-0.1.65 entries remain eligible with legacy signature only.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/test/repo/releases":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		case "/test/repo/releases/latest/download/update-windows-amd64.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"version": "0.1.67",
+				"url": "https://example.invalid/0.1.67.tar.gz",
+				"size": 100,
+				"signature": "sig67",
+				"signature2": "sig2-67",
+				"previous": [
+					{"version":"0.1.66","url":"https://example.invalid/0.1.66.tar.gz","size":95,"signature":"sig66","signature2":"sig2-66"},
+					{"version":"0.1.65","url":"https://example.invalid/0.1.65.tar.gz","size":90,"signature":"sig65"},
+					{"version":"0.1.64","url":"https://example.invalid/0.1.64.tar.gz","size":85,"signature":"sig64"}
+				]
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv2.Close()
+
+	checker2 := &ColabOneReadOnlyFeedChecker{
+		Repo:       "test/repo",
+		Target:     "windows-amd64",
+		GitHubBase: srv2.URL,
+		APIBase:    srv2.URL,
+		Client:     srv2.Client(),
+	}
+	got2, err := checker2.ListRollbackReleases(context.Background(), false, "0.1.67", true, 3)
+	if err != nil {
+		t.Fatalf("expected >=0.1.65 fallback to succeed: %v", err)
+	}
+	if len(got2) != 3 {
+		t.Fatalf("len(got2) = %d, want 3 (%+v)", len(got2), got2)
+	}
+	if got2[0].Version != "0.1.66" || !got2[0].CanRollback {
+		t.Fatalf("expected 0.1.66 with signature2 CanRollback=true, got %+v", got2[0])
+	}
+	if got2[1].Version != "0.1.65" || got2[1].CanRollback {
+		t.Fatalf("expected 0.1.65 missing signature2 CanRollback=false, got %+v", got2[1])
+	}
+	if got2[2].Version != "0.1.64" || !got2[2].CanRollback {
+		t.Fatalf("expected legacy 0.1.64 without signature2 CanRollback=true, got %+v", got2[2])
+	}
 }
 
 func TestRollbackInstallerVerifiesEd25519SignatureAndSwapsFiles(t *testing.T) {
@@ -1164,21 +1215,21 @@ func TestRollbackInstallerVerifiesMyGo10Signature2AndRejectsTamperedStatement(t 
 	wrongTargetStmt := colabOneUpdateStatement2("app.colabone.desktop", "archive", "darwin-arm64", "0.1.65", "", sum[:])
 	wrongTargetSig2 := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, wrongTargetStmt))
 
-	runCase := func(name, sig2 string, wantErr bool) {
+	runCase := func(name, version, sig2 string, wantPrepareErr, wantInstallErr bool) {
 		t.Helper()
 		var srv *httptest.Server
 		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/test/repo/releases/download/v0.1.65/update-windows-amd64.json":
+			case "/test/repo/releases/download/v" + version + "/update-windows-amd64.json":
 				_ = json.NewEncoder(w).Encode(ColabOneSignedManifest{
-					Version:    "0.1.65",
+					Version:    version,
 					Date:       "2026-12-28T00:00:00Z",
-					URL:        srv.URL + "/downloads/colabone-0.1.65.tar.gz",
+					URL:        srv.URL + "/downloads/colabone-" + version + ".tar.gz",
 					Size:       int64(len(archiveBytes)),
 					Signature:  sig,
 					Signature2: sig2,
 				})
-			case "/downloads/colabone-0.1.65.tar.gz":
+			case "/downloads/colabone-" + version + ".tar.gz":
 				_, _ = w.Write(archiveBytes)
 			default:
 				http.NotFound(w, r)
@@ -1205,12 +1256,35 @@ func TestRollbackInstallerVerifiesMyGo10Signature2AndRejectsTamperedStatement(t 
 			PlatformOS:        "linux",
 			allowLoopbackHTTP: true,
 		}
-		handle, err := installer.PrepareRollback(context.Background(), "0.1.65")
+		handle, err := installer.PrepareRollback(context.Background(), version)
+		if wantPrepareErr {
+			if err == nil {
+				t.Fatalf("%s: expected PrepareRollback signature2 error, got nil", name)
+			}
+			if code, _ := ClassifyUpdateError(err); code != ErrCodeSignature {
+				t.Fatalf("%s: PrepareRollback error code = %q, want %q (err=%v)", name, code, ErrCodeSignature, err)
+			}
+			// Defense in depth: downloadAndVerify must also reject missing signature2 directly.
+			directErr := installer.downloadAndVerify(context.Background(), srv.Client(), ColabOneSignedManifest{
+				Version:    version,
+				URL:        srv.URL + "/downloads/colabone-" + version + ".tar.gz",
+				Size:       int64(len(archiveBytes)),
+				Signature:  sig,
+				Signature2: sig2,
+			}, pub, filepath.Join(t.TempDir(), "direct.tar.gz"), nil)
+			if directErr == nil {
+				t.Fatalf("%s: expected direct downloadAndVerify signature2 error, got nil", name)
+			}
+			if code, _ := ClassifyUpdateError(directErr); code != ErrCodeSignature {
+				t.Fatalf("%s: downloadAndVerify error code = %q, want %q (err=%v)", name, code, ErrCodeSignature, directErr)
+			}
+			return
+		}
 		if err != nil {
 			t.Fatalf("%s: PrepareRollback failed: %v", name, err)
 		}
 		err = handle.Install(context.Background(), nil)
-		if wantErr {
+		if wantInstallErr {
 			if err == nil {
 				t.Fatalf("%s: expected signature2 error, got nil", name)
 			}
@@ -1224,9 +1298,65 @@ func TestRollbackInstallerVerifiesMyGo10Signature2AndRejectsTamperedStatement(t 
 		}
 	}
 
-	runCase("valid_signature2", goodSig2, false)
-	runCase("wrong_target_signature2", wrongTargetSig2, true)
-	runCase("corrupt_signature2", "not-valid-signature2==", true)
+	runCase("valid_signature2", "0.1.65", goodSig2, false, false)
+	runCase("wrong_target_signature2", "0.1.65", wrongTargetSig2, false, true)
+	runCase("corrupt_signature2", "0.1.65", "not-valid-signature2==", false, true)
+	runCase("missing_signature2", "0.1.65", "", true, false)
+	runCase("legacy_0_1_64_without_signature2", "0.1.64", "", false, false)
+}
+
+func TestRollbackFallbackClientHasResponseHeaderTimeoutAndMacOSRelaunchHardening(t *testing.T) {
+	// 1. Default fallback HTTP client (when Client == nil) configures ResponseHeaderTimeout.
+	installer := &ColabOneRollbackInstaller{}
+	_, _, _, _, client := installer.resolvedConfig()
+	if client == nil || client.CheckRedirect == nil {
+		t.Fatalf("expected non-nil fallback client with CheckRedirect")
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected cloned *http.Transport on fallback client, got %T", client.Transport)
+	}
+	if tr.ResponseHeaderTimeout != 30*time.Second {
+		t.Fatalf("fallback ResponseHeaderTimeout = %v, want 30s", tr.ResponseHeaderTimeout)
+	}
+
+	// 2. macOS rollback helper script includes MyGo's 2s ps verification loop and second open retry.
+	for _, snippet := range []string{
+		`/usr/bin/open -- "$target"`,
+		`while [ $n -lt 20 ]; do`,
+		`LC_ALL=en_US.UTF-8 /bin/ps -xww -o comm= | grep -Fq -- "$target/Contents/MacOS/"`,
+		`exec /usr/bin/open -- "$target"`,
+	} {
+		if !strings.Contains(colabOneMacOSRollbackScript, snippet) {
+			t.Fatalf("macOS rollback script missing %q", snippet)
+		}
+	}
+
+	// 3. ClearPendingMacOSRelaunch removes a staged relaunch marker safely.
+	work := t.TempDir()
+	marker := filepath.Join(work, "relaunch")
+	var quitCalled bool
+	rb := &ColabOneRollbackInstaller{
+		PlatformOS: "darwin",
+		OnMacOSQuit: func() {
+			quitCalled = true
+		},
+		stagedMacOS: &colabOneStagedMacOSBundle{work: work},
+	}
+	handled, err := rb.RelaunchRollback()
+	if !handled || err != nil || !quitCalled {
+		t.Fatalf("RelaunchRollback = (%v, %v) quitCalled=%v", handled, err, quitCalled)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("expected relaunch marker created: %v", err)
+	}
+	rb.ClearPendingMacOSRelaunch()
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("expected ClearPendingMacOSRelaunch to remove marker, stat err=%v", err)
+	}
+	// Idempotent when already cleared or nil receiver.
+	rb.ClearPendingMacOSRelaunch()
+	(*ColabOneRollbackInstaller)(nil).ClearPendingMacOSRelaunch()
 }
 
 func TestRollbackLeftoverNamingMatchesMyGo10CleanupPattern(t *testing.T) {

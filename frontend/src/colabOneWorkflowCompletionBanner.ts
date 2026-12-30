@@ -81,6 +81,19 @@ export function formatColabOneCompletionClockTime(
   return `${mon}-${day} ${hh}:${mm}:${ss}`;
 }
 
+function groupMatchesTaskId(
+  group: ColabOneOutputGroup,
+  taskId: string,
+): boolean {
+  if (!taskId) return false;
+  if (group.taskId && group.taskId === taskId) {
+    return true;
+  }
+  return group.items.some(
+    (item) => Boolean(item.task_id) && item.task_id === taskId,
+  );
+}
+
 export function findColabOneGroupForCompletedBanner(
   banner: Pick<
     ColabOneCompletedWorkflowRecord,
@@ -99,8 +112,8 @@ export function findColabOneGroupForCompletedBanner(
     if (exact) return exact;
   }
   if (banner.taskId) {
-    const byTask = groupedOutputs.find(
-      (g) => g.taskId && g.taskId === banner.taskId,
+    const byTask = groupedOutputs.find((g) =>
+      groupMatchesTaskId(g, banner.taskId),
     );
     if (byTask) return byTask;
   }
@@ -108,8 +121,8 @@ export function findColabOneGroupForCompletedBanner(
     for (let i = banner.batchTaskIds.length - 1; i >= 0; i -= 1) {
       const batchTaskId = banner.batchTaskIds[i];
       if (!batchTaskId) continue;
-      const byBatchTask = groupedOutputs.find(
-        (g) => g.taskId && g.taskId === batchTaskId,
+      const byBatchTask = groupedOutputs.find((g) =>
+        groupMatchesTaskId(g, batchTaskId),
       );
       if (byBatchTask) return byBatchTask;
     }
@@ -226,8 +239,9 @@ export function resolveColabOneLatestCompletedWorkflow(params: {
     );
     const hasTaskMismatch = Boolean(
       sessionLatest.taskId &&
-        matchedGroup?.taskId &&
-        matchedGroup.taskId !== sessionLatest.taskId,
+        matchedGroup &&
+        matchedGroup.taskId &&
+        !groupMatchesTaskId(matchedGroup, sessionLatest.taskId),
     );
     const exactMatch = Boolean(
       matchedGroup &&
@@ -235,8 +249,7 @@ export function resolveColabOneLatestCompletedWorkflow(params: {
         !hasTaskMismatch &&
         ((sessionLatest.groupId && matchedGroup.id === sessionLatest.groupId) ||
           (sessionLatest.taskId &&
-            matchedGroup.taskId &&
-            matchedGroup.taskId === sessionLatest.taskId) ||
+            groupMatchesTaskId(matchedGroup, sessionLatest.taskId)) ||
           (sessionLatest.workflowId &&
             matchedGroup.workflowId === sessionLatest.workflowId &&
             isValidUnixSeconds(matchedGroup.createdAt) &&
@@ -437,8 +450,8 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
     defaultWorkflowName: string,
     nowSec: number,
   ): ColabOneCompletedWorkflowRecord {
-    const matchedGroup = groupedOutputs.find(
-      (g) => g.taskId && g.taskId === task.id,
+    const matchedGroup = groupedOutputs.find((g) =>
+      groupMatchesTaskId(g, task.id),
     );
     const completedAt = resolveColabOneTaskCompletedAt(
       task,
@@ -676,8 +689,8 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
     if (observedActiveTasks.size > 0) {
       for (const [tid, activeMeta] of Array.from(observedActiveTasks.entries())) {
         if (currentTaskIds.has(tid)) continue;
-        const matchedGroup = groupedOutputs.find(
-          (g) => g.taskId && g.taskId === tid,
+        const matchedGroup = groupedOutputs.find((g) =>
+          groupMatchesTaskId(g, tid),
         );
         if (matchedGroup) {
           observedActiveTasks.delete(tid);
@@ -740,7 +753,7 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
         const existingGroup =
           groupedOutputs.find((g) => g.id === record.groupId) ||
           (record.taskId
-            ? groupedOutputs.find((g) => g.taskId === record.taskId)
+            ? groupedOutputs.find((g) => groupMatchesTaskId(g, record.taskId))
             : undefined);
         if (!existingGroup || existingGroup.items.length === 0) {
           clearBatchState();
@@ -764,7 +777,7 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
           groupedOutputs,
         );
         const taskMatches = Boolean(
-          matched && record.taskId && matched.taskId === record.taskId,
+          matched && record.taskId && groupMatchesTaskId(matched, record.taskId),
         );
         const workflowHeuristicMatches = Boolean(
           matched &&
@@ -814,17 +827,27 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
     const batchIdSet = new Set<string>(batchTaskIds);
     const groupByTaskId = new Map<string, ColabOneOutputGroup>();
     for (const group of groupedOutputs) {
+      if (group.items.length === 0) continue;
       if (
         group.taskId &&
         batchIdSet.has(group.taskId) &&
-        group.items.length > 0 &&
         !groupByTaskId.has(group.taskId)
       ) {
         groupByTaskId.set(group.taskId, group);
       }
+      for (const item of group.items) {
+        if (
+          item.task_id &&
+          batchIdSet.has(item.task_id) &&
+          !groupByTaskId.has(item.task_id)
+        ) {
+          groupByTaskId.set(item.task_id, group);
+        }
+      }
     }
 
     let totalOutputCount = 0;
+    const countedGroupIds = new Set<string>();
     let matchedGroupCount = 0;
     let anchorEntry: ColabOneCompletedWorkflowRecord = batchEntries[0][1];
     let latestMatchedGroup: ColabOneOutputGroup | null = null;
@@ -836,7 +859,10 @@ export function createColabOneCompletionBannerTracker(): ColabOneCompletionBanne
       if (matchedGroup) {
         matchedGroupCount += 1;
         const groupOutputCount = getGroupOutputCount(matchedGroup);
-        totalOutputCount += groupOutputCount;
+        if (!countedGroupIds.has(matchedGroup.id)) {
+          countedGroupIds.add(matchedGroup.id);
+          totalOutputCount += groupOutputCount;
+        }
         updatedEntry = {
           ...entry,
           groupId: matchedGroup.id,

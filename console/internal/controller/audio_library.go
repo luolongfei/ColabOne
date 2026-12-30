@@ -275,37 +275,21 @@ func extAndMIMEFromAudioInput(filename, mimeHint string) (string, string, error)
 	return "", "", errors.New("不支持的音频格式，仅支持 WAV / FLAC / MP3 / OGG / M4A")
 }
 
-func decodeAudioBase64Payload(raw string, filenameHint string) ([]byte, string, string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, "", "", errors.New("音频数据为空")
+type colabOneBoundedBufferWriter struct {
+	buf      bytes.Buffer
+	maxBytes int64
+	errLimit error
+}
+
+func (w *colabOneBoundedBufferWriter) Write(p []byte) (int, error) {
+	if int64(w.buf.Len())+int64(len(p)) > w.maxBytes {
+		return 0, w.errLimit
 	}
-	mimeHint := ""
-	b64Part := trimmed
-	if strings.HasPrefix(trimmed, "data:") {
-		idx := strings.Index(trimmed, ",")
-		if idx < 0 {
-			return nil, "", "", errors.New("音频 DataURL 格式无效")
-		}
-		header := trimmed[5:idx]
-		if semi := strings.Index(header, ";"); semi >= 0 {
-			mimeHint = header[:semi]
-		} else {
-			mimeHint = header
-		}
-		b64Part = trimmed[idx+1:]
-	}
-	if len(b64Part) > ((colabOneAudioLibraryMaxFileBytes+2)/3)*4+64 {
-		return nil, "", "", errors.New("单个音频素材体积不能超过 64 MiB")
-	}
-	data, err := base64.StdEncoding.DecodeString(b64Part)
-	if err != nil {
-		return nil, "", "", errors.New("音频 Base64 编码不合法")
-	}
-	if len(data) == 0 || len(data) > colabOneAudioLibraryMaxFileBytes {
-		return nil, "", "", errors.New("音频素材大小超出允许范围（1 B 至 64 MiB）")
-	}
-	ext, mimeType, err := extAndMIMEFromAudioInput(filenameHint, mimeHint)
+	return w.buf.Write(p)
+}
+
+func decodeAudioBase64Payload(raw string, _ string) ([]byte, string, string, error) {
+	data, mimeType, ext, err := decodeBase64AudioInputWithLimit(raw, colabOneAudioLibraryMaxFileBytes)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -321,7 +305,13 @@ func (c *ColabOneController) safeAudioAssetDirForScope(shareID, assetID string) 
 	if root == "" {
 		return "", errors.New("本地配置目录未初始化")
 	}
-	if !isSafeCacheDir(c.directory) || !isSafeCacheDir(root) {
+	if !isSafeCacheDir(c.directory) {
+		return "", errors.New("声音素材库目录状态异常")
+	}
+	if shareID != "" && !isSafeCacheDir(filepath.Join(c.directory, colabOneShareAudioLibraryDirName)) {
+		return "", errors.New("分享声音素材库目录状态异常")
+	}
+	if !isSafeCacheDir(root) {
 		return "", errors.New("声音素材库目录状态异常")
 	}
 	target := filepath.Join(root, cleanID)
@@ -449,19 +439,22 @@ func (c *ColabOneController) lockAudioLibraryMutation(ctx context.Context) (func
 
 func (c *ColabOneController) cleanupShareAudioLibrary(shareID string) error {
 	cleanID := strings.TrimSpace(shareID)
-	if cleanID == "" || !reColabOneShareScopeID.MatchString(cleanID) {
-		return nil
+	if !reColabOneShareScopeID.MatchString(cleanID) {
+		return errors.New("分享编号无效")
 	}
+	dir := c.audioLibraryDirForScope(cleanID)
 	c.audioLibraryMu.Lock()
+	defer c.audioLibraryMu.Unlock()
+	if dir == "" || !isSafeCacheDir(c.directory) || !isSafeCacheDir(filepath.Join(c.directory, colabOneShareAudioLibraryDirName)) || !isSafeCacheDir(dir) {
+		return errors.New("分享声音素材库目录状态异常，无法安全清理")
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("清理分享声音素材库文件失败：%w", err)
+	}
 	if c.shareAudioLibrary != nil {
 		delete(c.shareAudioLibrary, cleanID)
 	}
-	c.audioLibraryMu.Unlock()
-	dir := c.audioLibraryDirForScope(cleanID)
-	if dir == "" || !isSafeCacheDir(dir) {
-		return nil
-	}
-	return os.RemoveAll(dir)
+	return nil
 }
 
 func (c *ColabOneController) commitAudioAssetForScope(
@@ -515,13 +508,26 @@ func (c *ColabOneController) commitAudioAssetForScope(
 		}
 		return fmt.Errorf("声音素材数量已达上限（%d 条），请先清理旧素材", audioLibraryMaxCountForScope(shareID))
 	}
+	prevDel, hadDel := idx.Deleted[rec.ID]
 	delete(idx.Deleted, rec.ID)
 	idx.Items[rec.ID] = cloneAudioAssetRecord(rec)
 	err = c.persistAudioLibraryIndexForScopeLocked(shareID, idx)
-	c.audioLibraryMu.Unlock()
 	if err != nil {
+		if prev != nil {
+			idx.Items[rec.ID] = prev
+		} else {
+			delete(idx.Items, rec.ID)
+		}
+		if hadDel {
+			idx.Deleted[rec.ID] = prevDel
+		}
+		c.audioLibraryMu.Unlock()
+		if wroteNewFile && (prev == nil || prev.Filename != rec.Filename) {
+			_ = os.Remove(dst)
+		}
 		return err
 	}
+	c.audioLibraryMu.Unlock()
 	if wroteNewFile && prev != nil && prev.Filename != "" && prev.Filename != rec.Filename && validAudioAssetFilename(prev.Filename) {
 		_ = os.Remove(filepath.Join(itemDir, prev.Filename))
 	}
@@ -542,9 +548,12 @@ func (c *ColabOneController) readAudioAssetBytesForScope(shareID, assetID string
 		return nil, nil, errors.New("未找到指定的声音素材")
 	}
 	fpath := filepath.Join(itemDir, rec.Filename)
-	data, _, err := readRegularFileBounded(fpath, colabOneAudioLibraryMaxFileBytes)
+	data, exists, err := readRegularFileBounded(fpath, colabOneAudioLibraryMaxFileBytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("读取声音素材文件失败：%w", err)
+	}
+	if !exists {
+		return nil, nil, errors.New("声音素材文件不存在")
 	}
 	return data, rec, nil
 }
@@ -803,10 +812,21 @@ func (c *ColabOneController) handleAudioLibraryDelete(ctx context.Context, paylo
 	c.audioLibraryMu.Lock()
 	idx = c.ensureAudioLibraryIndexForScopeLocked(shareID)
 	if previous != nil {
+		prevDel, hadDel := idx.Deleted[assetID]
 		delete(idx.Items, assetID)
+		if idx.Deleted == nil {
+			idx.Deleted = make(map[string]float64)
+		}
 		idx.Deleted[assetID] = nowUnixFloat()
 		err = c.persistAudioLibraryIndexForScopeLocked(shareID, idx)
-		if err == nil {
+		if err != nil {
+			idx.Items[assetID] = previous
+			if hadDel {
+				idx.Deleted[assetID] = prevDel
+			} else {
+				delete(idx.Deleted, assetID)
+			}
+		} else {
 			err = os.RemoveAll(itemDir)
 		}
 	}
@@ -843,122 +863,49 @@ func (c *ColabOneController) handleAudioLibraryAsset(payload map[string]any) (an
 	}, nil
 }
 
-func (c *ColabOneController) fetchOutputAudioBytes(ctx context.Context, outputID string) ([]byte, string, error) {
+func (c *ColabOneController) fetchOutputAudioBytes(
+	ctx context.Context,
+	shareID string,
+	shareEndpoint string,
+	outputID string,
+) ([]byte, string, error) {
 	cleanID := strings.ToLower(strings.TrimSpace(outputID))
 	if !reHex32ID.MatchString(cleanID) {
 		return nil, "", errors.New("输出编号无效")
 	}
-	const maxAudioChunks = 512
-
-	// 1. Try local persisted output cache first (fast, works offline even after GPU release!)
-	var buf []byte
-	offset := 0
-	filename := ""
-	localHit := false
-	for i := 0; i < maxAudioChunks; i++ {
-		chunkRes, ok := c.readLocalAPIOutputAssetChunk(cleanID, offset)
-		if !ok {
-			if cached, found := c.readLocalOutputCacheChunk(cleanID, offset, nil, "runtime"); found {
-				chunkRes = cached
-				ok = true
-			} else if cachedDrive, foundDrive := c.readLocalOutputCacheChunk(cleanID, offset, nil, "drive"); foundDrive {
-				chunkRes = cachedDrive
-				ok = true
-			}
-		}
-		if !ok {
-			break
-		}
-		localHit = true
-		if filename == "" {
-			filename = strings.TrimSpace(asString(chunkRes["filename"]))
-		}
-		b64 := asString(chunkRes["data"])
-		if b64 == "" {
-			break
-		}
-		part, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			return nil, "", errors.New("读取本地缓存音频失败")
-		}
-		if len(part) == 0 {
-			break
-		}
-		buf = append(buf, part...)
-		if len(buf) > colabOneAudioLibraryMaxFileBytes {
-			return nil, "", errors.New("目标音频超过 64 MiB 入库上限")
-		}
-		totalSize, _ := asInt64(chunkRes["size"])
-		nextOff, hasNext := asInt(chunkRes["next_offset"])
-		if hasNext && nextOff > offset {
-			offset = nextOff
-		} else {
-			offset += len(part)
-		}
-		if asBool(chunkRes["eof"]) || (totalSize > 0 && int64(offset) >= totalSize) {
-			return buf, filename, nil
+	opts := ColabOneOutputMediaOptions{
+		RuntimeOnly:   shareID != "",
+		AllowLocalAPI: true,
+		Endpoint:      strings.TrimSpace(shareEndpoint),
+	}
+	meta, err := c.ResolveOutputMediaMetaWithOptions(ctx, cleanID, opts)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取音频输出失败：%w", err)
+	}
+	if meta == nil || meta.Size <= 0 {
+		return nil, "", errors.New("音频输出内容为空")
+	}
+	if meta.Size > colabOneAudioLibraryMaxFileBytes {
+		return nil, "", errors.New("目标音频超过 64 MiB 入库上限")
+	}
+	if ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(meta.Extension), ".")); ext != "" {
+		if _, ok := validAudioLibraryExts["."+ext]; !ok {
+			return nil, "", errors.New("该输出并非受支持的音频文件格式")
 		}
 	}
-	if localHit && len(buf) > 0 {
-		return buf, filename, nil
+	bw := &colabOneBoundedBufferWriter{
+		maxBytes: colabOneAudioLibraryMaxFileBytes,
+		errLimit: errors.New("目标音频超过 64 MiB 入库上限"),
 	}
-
-	// 2. Fallback: pull directly from matching live remote runtime output store
-	sessions := c.vaultSessions()
-	c.mu.Lock()
-	foundEP, _, _ := c.findLiveOutputEndpointLocked(sessions, cleanID, false)
-	c.mu.Unlock()
-	endpoint := strings.TrimSpace(foundEP)
-	if endpoint == "" {
-		endpoint = strings.TrimSpace(c.activeEndpoint())
+	streamMeta, err := c.StreamOutputMediaToWriter(ctx, cleanID, bw, opts)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取音频输出失败：%w", err)
 	}
-	if endpoint == "" {
-		return nil, "", errors.New("未在本地缓存中找到该音频，且当前无运行中的远端 GPU 实例")
+	filename := strings.TrimSpace(meta.Filename)
+	if streamMeta != nil && strings.TrimSpace(streamMeta.Filename) != "" {
+		filename = strings.TrimSpace(streamMeta.Filename)
 	}
-	buf = nil
-	offset = 0
-	for i := 0; i < maxAudioChunks; i++ {
-		res, err := c.remote(ctx, "GET", fmt.Sprintf("comfyui/outputs/%s/asset?offset=%d", cleanID, offset), nil, endpoint, 60*time.Second)
-		if err != nil {
-			return nil, "", fmt.Errorf("从远端拉取音频输出失败：%w", err)
-		}
-		rm := asMap(res)
-		if filename == "" {
-			filename = strings.TrimSpace(asString(rm["filename"]))
-		}
-		b64 := asString(rm["data"])
-		if b64 == "" {
-			if len(buf) > 0 {
-				return buf, filename, nil
-			}
-			return nil, "", errors.New("远端音频输出内容为空")
-		}
-		part, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			return nil, "", errors.New("远端音频输出解码失败")
-		}
-		if len(part) == 0 {
-			if len(buf) > 0 {
-				return buf, filename, nil
-			}
-			return nil, "", errors.New("远端音频输出内容为空")
-		}
-		buf = append(buf, part...)
-		if len(buf) > colabOneAudioLibraryMaxFileBytes {
-			return nil, "", errors.New("目标音频超过 64 MiB 入库上限")
-		}
-		totalSize, _ := asInt64(rm["size"])
-		nextOff, hasNext := asInt(rm["next_offset"])
-		if hasNext && nextOff > offset {
-			offset = nextOff
-		} else {
-			offset += len(part)
-		}
-		if asBool(rm["eof"]) || (totalSize > 0 && int64(offset) >= totalSize) {
-			return buf, filename, nil
-		}
-	}
-	return nil, "", errors.New("读取音频输出超时或分片过多")
+	return bw.buf.Bytes(), filename, nil
 }
 
 func (c *ColabOneController) handleAudioLibraryImportOutput(ctx context.Context, payload map[string]any) (any, error) {
@@ -977,6 +924,10 @@ func (c *ColabOneController) handleAudioLibraryImportOutput(ctx context.Context,
 	outputID := strings.TrimSpace(asString(payload["output_id"]))
 	rawData := strings.TrimSpace(asString(payload["data"]))
 	filenameHint := strings.TrimSpace(asString(payload["filename"]))
+	shareEndpoint := strings.TrimSpace(asString(payload["_share_endpoint"]))
+	if shareEndpoint == "" {
+		shareEndpoint = strings.TrimSpace(asString(payload["_share_runtime_id"]))
+	}
 	var data []byte
 	var ext, mimeType string
 	if rawData != "" {
@@ -986,22 +937,23 @@ func (c *ColabOneController) handleAudioLibraryImportOutput(ctx context.Context,
 		}
 	} else {
 		var detectedName string
-		data, detectedName, err = c.fetchOutputAudioBytes(ctx, outputID)
+		data, detectedName, err = c.fetchOutputAudioBytes(ctx, shareID, shareEndpoint, outputID)
 		if err != nil {
 			return nil, err
 		}
 		if len(data) == 0 {
 			return nil, errors.New("音频输出内容为空")
 		}
+		detectedMIME, detectedExt, ok := detectAllowlistedAudioMagic(data)
+		if !ok {
+			return nil, errors.New("不支持的音频格式（仅支持 WAV/MP3/FLAC/OGG/M4A 文件头）")
+		}
+		ext, mimeType = detectedExt, detectedMIME
 		if filenameHint == "" {
 			filenameHint = detectedName
 		}
 		if filenameHint == "" {
-			filenameHint = outputID + ".wav"
-		}
-		ext, mimeType, err = extAndMIMEFromAudioInput(filenameHint, asString(payload["mime"]))
-		if err != nil {
-			return nil, err
+			filenameHint = outputID + ext
 		}
 	}
 
@@ -1096,6 +1048,9 @@ func (c *ColabOneController) handleAudioLibraryApplyToAnimeCast(ctx context.Cont
 		sum := sha256.Sum256(data)
 		shaPrefix = hex.EncodeToString(sum[:])[:12]
 	}
+	prevProfile := castRec.VoiceProfile
+	prevUpdatedAt := castRec.UpdatedAt
+	prevDriveSynced := castRec.DriveSynced
 	prevRefFilename := castRec.VoiceProfile.RefAudioFilename
 	targetFname := fmt.Sprintf("voice_ref_%s%s", shaPrefix, ext)
 	if err := atomicWriteBytes(filepath.Join(castDir, targetFname), data, 0o600); err != nil {
@@ -1116,10 +1071,17 @@ func (c *ColabOneController) handleAudioLibraryApplyToAnimeCast(ctx context.Cont
 	castRec.UpdatedAt = nowUnixFloat()
 	castRec.DriveSynced = false
 	err = c.persistAnimeCastForScopeLocked(shareID)
-	c.animeCastMu.Unlock()
 	if err != nil {
+		castRec.VoiceProfile = prevProfile
+		castRec.UpdatedAt = prevUpdatedAt
+		castRec.DriveSynced = prevDriveSynced
+		c.animeCastMu.Unlock()
+		if prevRefFilename != targetFname {
+			_ = os.Remove(filepath.Join(castDir, targetFname))
+		}
 		return nil, err
 	}
+	c.animeCastMu.Unlock()
 	if prevRefFilename != "" && prevRefFilename != targetFname && validAnimeAssetFilename(prevRefFilename) {
 		_ = os.Remove(filepath.Join(castDir, prevRefFilename))
 	}

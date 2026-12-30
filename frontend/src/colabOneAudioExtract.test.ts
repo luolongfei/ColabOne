@@ -82,11 +82,16 @@ describe("colabOneAudioExtract helpers", () => {
     ).toBeNull();
   });
 
-  it("validates optional clip trim ranges", () => {
+  it("validates optional clip trim ranges with localized errors", () => {
     expect(validateColabOneClipRange(0, 0, 120).valid).toBe(true);
     expect(validateColabOneClipRange(10, 45, 120).valid).toBe(true);
-    expect(validateColabOneClipRange(40, 20, 120).valid).toBe(false);
-    expect(validateColabOneClipRange(150, 0, 120).valid).toBe(false);
+    const endBeforeStart = validateColabOneClipRange(40, 20, 120);
+    expect(endBeforeStart.valid).toBe(false);
+    expect(endBeforeStart.error.trim().length).toBeGreaterThan(0);
+    const startExceeds = validateColabOneClipRange(150, 0, 120);
+    expect(startExceeds.valid).toBe(false);
+    expect(startExceeds.error.trim().length).toBeGreaterThan(0);
+    expect(endBeforeStart.error).not.toBe(startExceeds.error);
   });
 
   it("serializes visual prompts and infers audio library field categories", () => {
@@ -245,15 +250,29 @@ describe("colabOneAudioExtract helpers", () => {
     // Returning to media and receiving a new run with the same stem count still jumps to results.
     state.goToStep("media");
     expect(state.activeStepId).toBe("media");
-    props.outputs = [
-      {
-        ...props.outputs[0],
-        id: "out_stem_2",
-        task_id: "t3",
-      },
-    ];
+    const stem1 = props.outputs[0];
+    const stem2 = {
+      ...stem1,
+      id: "out_stem_2",
+      task_id: "t3",
+    };
+    props.outputs = [stem2, stem1];
     await nextTick();
     expect(state.activeStepId).toBe("results");
+
+    // Returning to media and deleting an already-seen stem must NOT jump back to results.
+    state.goToStep("media");
+    expect(state.activeStepId).toBe("media");
+    props.outputs = [stem1];
+    await nextTick();
+    expect(state.activeStepId).toBe("media");
+
+    // reset() resets wizard back to media and clears local state.
+    state.goToStep("scene");
+    expect(state.activeStepId).toBe("scene");
+    state.reset();
+    await nextTick();
+    expect(state.activeStepId).toBe("media");
 
     app.unmount();
   });

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { t, tb } from "./i18n";
 import {
   Alert as AAlert,
@@ -105,6 +105,7 @@ const emit = defineEmits<{
 const showAllVersions = ref(false);
 const showParams = ref(false);
 const userManuallyPicked = ref(false);
+const radioGroupRef = ref<HTMLElement | null>(null);
 
 const PICKER_SKELETON_CARDS = [
   { titleW: 84, quantW: 62, fitW: 68, subW: "72%" },
@@ -445,7 +446,24 @@ const paramSummary = computed(() =>
 
 const effectiveLoadDisabledReason = computed(() => {
   if (!selectedOption.value) return t("models.pickerSelectVersionHint");
-  return props.downloadDisabledReason || "";
+  if (selectedOption.value.disabled) {
+    return (
+      tb(selectedOption.value.disabledReason) || t("models.pickerUnavailable")
+    );
+  }
+  if (props.downloadDisabledReason) return props.downloadDisabledReason;
+  if (props.disabled) return t("models.disabledWaitTask");
+  return "";
+});
+
+const effectiveSaveDisabledReason = computed(() => {
+  if (!selectedOption.value) return t("models.pickerSelectVersionHint");
+  if (selectedOption.value.disabled) {
+    return (
+      tb(selectedOption.value.disabledReason) || t("models.pickerUnavailable")
+    );
+  }
+  return "";
 });
 
 const canDownloadOrLoad = computed(
@@ -501,10 +519,63 @@ const canUseLoaded = computed(
         (props.runtime?.active_options?.parallel_slots ?? 0)),
 );
 
+const enabledVisibleOptions = computed(() =>
+  visibleOptions.value.filter((o) => !o.disabled),
+);
+
+const tabbableFilename = computed(() => {
+  const enabled = enabledVisibleOptions.value;
+  if (!enabled.length) return "";
+  if (enabled.some((o) => o.file.filename === props.selectedFilename)) {
+    return props.selectedFilename;
+  }
+  return enabled[0]!.file.filename;
+});
+
 function selectOption(opt: ColabOneVersionOption) {
   if (opt.disabled || isComfyOnly.value) return;
   userManuallyPicked.value = true;
   emit("update:selectedFilename", opt.file.filename);
+}
+
+function focusRadioOption(filename: string) {
+  const root = radioGroupRef.value;
+  if (!root) return;
+  const buttons = root.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+  for (const btn of buttons) {
+    if (btn.dataset.coFilename === filename) {
+      btn.focus();
+      return;
+    }
+  }
+}
+
+function onRadioKeydown(event: KeyboardEvent, currentOpt: ColabOneVersionOption) {
+  const enabled = enabledVisibleOptions.value;
+  if (!enabled.length) return;
+  let nextIdx = -1;
+  const curIdx = enabled.findIndex(
+    (o) => o.file.filename === currentOpt.file.filename,
+  );
+  if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+    nextIdx = curIdx >= 0 ? (curIdx + 1) % enabled.length : 0;
+  } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+    nextIdx =
+      curIdx >= 0
+        ? (curIdx - 1 + enabled.length) % enabled.length
+        : enabled.length - 1;
+  } else if (event.key === "Home") {
+    nextIdx = 0;
+  } else if (event.key === "End") {
+    nextIdx = enabled.length - 1;
+  } else {
+    return;
+  }
+  const target = enabled[nextIdx];
+  if (!target) return;
+  event.preventDefault();
+  selectOption(target);
+  void nextTick(() => focusRadioOption(target.file.filename));
 }
 
 function fitTagColor(opt: ColabOneVersionOption): string {
@@ -906,6 +977,7 @@ async function openRepoHome() {
 
       <!-- Beginner-Friendly Curated / Full Version Cards -->
       <div
+        ref="radioGroupRef"
         class="co-version-grid co-sk-reveal"
         role="radiogroup"
         :aria-label="t('models.pickerQuantListAria')"
@@ -915,6 +987,7 @@ async function openRepoHome() {
           :key="opt.file.filename"
           type="button"
           role="radio"
+          :data-co-filename="opt.file.filename"
           class="co-version-card"
           :class="{
             'is-selected': selectedFilename === opt.file.filename,
@@ -935,9 +1008,17 @@ async function openRepoHome() {
             'is-disabled': opt.disabled,
           }"
           :disabled="opt.disabled"
+          :tabindex="
+            opt.disabled
+              ? -1
+              : opt.file.filename === tabbableFilename
+                ? 0
+                : -1
+          "
           :aria-checked="selectedFilename === opt.file.filename"
           :aria-disabled="opt.disabled"
           @click="selectOption(opt)"
+          @keydown="onRadioKeydown($event, opt)"
         >
           <div class="co-vc-top">
             <span
@@ -1374,16 +1455,20 @@ async function openRepoHome() {
               {{ t("models.downloadOnly") }}
             </AButton>
           </ColabOneTooltip>
-          <AButton
+          <ColabOneTooltip
             v-if="showSaveButton"
-            size="small"
-            :loading="isSaveSubmitting"
-            :disabled="!canSave"
-            @click="emit('install', 'save')"
+            :title="effectiveSaveDisabledReason"
           >
-            <template #icon><PhPushPin :size="14" /></template>
-            {{ t("models.addToMine") }}
-          </AButton>
+            <AButton
+              size="small"
+              :loading="isSaveSubmitting"
+              :disabled="!canSave"
+              @click="emit('install', 'save')"
+            >
+              <template #icon><PhPushPin :size="14" /></template>
+              {{ t("models.addToMine") }}
+            </AButton>
+          </ColabOneTooltip>
           <AButton
             v-if="canUseLoaded"
             type="primary"
@@ -1397,16 +1482,18 @@ async function openRepoHome() {
         </template>
         <template v-else>
           <template v-if="showSaveButton">
-            <AButton
-              type="primary"
-              size="small"
-              :loading="isSaveSubmitting"
-              :disabled="!canSave"
-              @click="emit('install', 'save')"
-            >
-              <template #icon><PhPushPin :size="14" /></template>
-              {{ t("models.addToMine") }}
-            </AButton>
+            <ColabOneTooltip :title="effectiveSaveDisabledReason">
+              <AButton
+                type="primary"
+                size="small"
+                :loading="isSaveSubmitting"
+                :disabled="!canSave"
+                @click="emit('install', 'save')"
+              >
+                <template #icon><PhPushPin :size="14" /></template>
+                {{ t("models.addToMine") }}
+              </AButton>
+            </ColabOneTooltip>
           </template>
           <template v-else>
             <ColabOneTooltip

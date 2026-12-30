@@ -170,6 +170,7 @@ type colabOneOutputShareUnlockCopy struct {
 	hidePassword         string
 	submitButton         string
 	submittingButton     string
+	refreshButton        string
 	emptyPasswordError   string
 	invalidPasswordError string
 	rateLimitError       string
@@ -195,6 +196,7 @@ var colabOneOutputShareUnlockCopyByLocale = map[string]colabOneOutputShareUnlock
 		hidePassword:         "隐藏密码",
 		submitButton:         "解锁并查看相册",
 		submittingButton:     "正在验证...",
+		refreshButton:        "刷新页面",
 		emptyPasswordError:   "请输入访问密码",
 		invalidPasswordError: "访问密码错误，请重试",
 		rateLimitError:       "验证尝试过于频繁，请稍后再试",
@@ -218,6 +220,7 @@ var colabOneOutputShareUnlockCopyByLocale = map[string]colabOneOutputShareUnlock
 		hidePassword:         "Hide password",
 		submitButton:         "Unlock Gallery",
 		submittingButton:     "Verifying...",
+		refreshButton:        "Refresh Page",
 		emptyPasswordError:   "Please enter the access password",
 		invalidPasswordError: "Incorrect access password; please try again",
 		rateLimitError:       "Too many attempts; please try again later",
@@ -241,6 +244,7 @@ var colabOneOutputShareUnlockCopyByLocale = map[string]colabOneOutputShareUnlock
 		hidePassword:         "隱藏密碼",
 		submitButton:         "解鎖並檢視相簿",
 		submittingButton:     "正在驗證...",
+		refreshButton:        "重新整理頁面",
 		emptyPasswordError:   "請輸入存取密碼",
 		invalidPasswordError: "存取密碼錯誤，請重試",
 		rateLimitError:       "驗證嘗試過於頻繁，請稍後再試",
@@ -264,6 +268,7 @@ var colabOneOutputShareUnlockCopyByLocale = map[string]colabOneOutputShareUnlock
 		hidePassword:         "隱藏密碼",
 		submitButton:         "解鎖並瀏覽相簿",
 		submittingButton:     "正在驗證...",
+		refreshButton:        "重新整理頁面",
 		emptyPasswordError:   "請輸入存取密碼",
 		invalidPasswordError: "存取密碼錯誤，請再試",
 		rateLimitError:       "驗證嘗試過於頻繁，請稍後再試",
@@ -287,6 +292,7 @@ var colabOneOutputShareUnlockCopyByLocale = map[string]colabOneOutputShareUnlock
 		hidePassword:         "パスワードを隠す",
 		submitButton:         "ロック解除して閲覧",
 		submittingButton:     "確認中...",
+		refreshButton:        "ページを再読み込み",
 		emptyPasswordError:   "アクセスパスワードを入力してください",
 		invalidPasswordError: "アクセスパスワードが正しくありません。再試行してください",
 		rateLimitError:       "試行回数が多すぎます。しばらくしてから再試行してください",
@@ -310,6 +316,7 @@ var colabOneOutputShareUnlockCopyByLocale = map[string]colabOneOutputShareUnlock
 		hidePassword:         "비밀번호 숨기기",
 		submitButton:         "잠금 해제 후 보기",
 		submittingButton:     "확인 중...",
+		refreshButton:        "페이지 새로고침",
 		emptyPasswordError:   "접근 비밀번호를 입력해 주세요.",
 		invalidPasswordError: "접근 비밀번호가 올바르지 않습니다. 다시 시도해 주세요.",
 		rateLimitError:       "시도 횟수가 너무 많습니다. 잠시 후 다시 시도해 주세요.",
@@ -354,6 +361,9 @@ const colabOneOutputShareUnlockJS = `
   var msgGeneric = form.getAttribute("data-err-generic") || "";
   var labelSubmit = submitBtn.getAttribute("data-label-idle") || submitBtn.textContent;
   var labelBusy = submitBtn.getAttribute("data-label-busy") || labelSubmit;
+  var labelRefresh = submitBtn.getAttribute("data-label-refresh") || labelSubmit;
+  var challengeExpired = false;
+  var cooldownTimer = null;
 
   function showError(msg) {
     alertBox.textContent = msg || msgGeneric;
@@ -363,6 +373,32 @@ const colabOneOutputShareUnlockJS = `
   function clearError() {
     alertBox.textContent = "";
     alertBox.classList.add("is-hidden");
+  }
+
+  function clearCooldown() {
+    if (cooldownTimer !== null) {
+      window.clearInterval(cooldownTimer);
+      cooldownTimer = null;
+    }
+  }
+
+  function startCooldown(seconds) {
+    clearCooldown();
+    var remaining = Math.max(1, Math.ceil(seconds));
+    submitBtn.disabled = true;
+    submitBtn.textContent = labelSubmit + " (" + remaining + "s)";
+    cooldownTimer = window.setInterval(function () {
+      remaining -= 1;
+      if (remaining <= 0) {
+        clearCooldown();
+        if (!challengeExpired) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = labelSubmit;
+        }
+        return;
+      }
+      submitBtn.textContent = labelSubmit + " (" + remaining + "s)";
+    }, 1000);
   }
 
   if (toggle) {
@@ -380,6 +416,13 @@ const colabOneOutputShareUnlockJS = `
 
   form.addEventListener("submit", function (ev) {
     ev.preventDefault();
+    if (challengeExpired) {
+      window.location.reload();
+      return;
+    }
+    if (cooldownTimer !== null) {
+      return;
+    }
     var password = input.value.trim();
     if (!password) {
       showError(msgEmpty);
@@ -388,6 +431,7 @@ const colabOneOutputShareUnlockJS = `
     }
     clearError();
     var redirecting = false;
+    var coolingDown = false;
     submitBtn.disabled = true;
     submitBtn.textContent = labelBusy;
 
@@ -407,10 +451,27 @@ const colabOneOutputShareUnlockJS = `
           return null;
         }
         var status = resp.status;
+        var retryHeader = Number(resp.headers.get("Retry-After") || "0");
         return resp.json().catch(function () { return {}; }).then(function (data) {
           var errMsg = (data && data.error) ? String(data.error) : msgGeneric;
-          if (status === 429 && data && typeof data.retry_after === "number" && data.retry_after > 0) {
-            errMsg = errMsg + " (" + Math.ceil(data.retry_after) + "s)";
+          var retrySecs = (data && typeof data.retry_after === "number" && data.retry_after > 0)
+            ? data.retry_after
+            : (retryHeader > 0 ? retryHeader : 0);
+          if (status === 410) {
+            clearCooldown();
+            challengeExpired = true;
+            input.disabled = true;
+            showError(errMsg);
+            submitBtn.disabled = false;
+            submitBtn.textContent = labelRefresh;
+            return;
+          }
+          if (status === 429 && retrySecs > 0) {
+            errMsg = errMsg + " (" + Math.ceil(retrySecs) + "s)";
+            coolingDown = true;
+            showError(errMsg);
+            startCooldown(retrySecs);
+            return;
           }
           showError(errMsg);
           if (status !== 429) {
@@ -423,7 +484,7 @@ const colabOneOutputShareUnlockJS = `
         showError(msgNet);
       })
       .finally(function () {
-        if (!redirecting) {
+        if (!redirecting && !coolingDown && !challengeExpired) {
           submitBtn.disabled = false;
           submitBtn.textContent = labelSubmit;
         }
@@ -563,13 +624,15 @@ func renderColabOneOutputShareUnlockPage(locale, challenge, errCode, nonce strin
 	b.WriteString("\" data-label-hide=\"")
 	b.WriteString(html.EscapeString(copySet.hidePassword))
 	b.WriteString("\">\n              <span class=\"co-icon-show\">")
-	b.WriteString(colabOneWebEyeSVG)
-	b.WriteString("</span>\n              <span class=\"co-icon-hide\">")
 	b.WriteString(colabOneWebEyeOffSVG)
+	b.WriteString("</span>\n              <span class=\"co-icon-hide\">")
+	b.WriteString(colabOneWebEyeSVG)
 	b.WriteString("</span>\n            </button>\n          </div>\n        </div>\n        <button id=\"co-submit-btn\" class=\"co-btn\" type=\"submit\" data-label-idle=\"")
 	b.WriteString(html.EscapeString(copySet.submitButton))
 	b.WriteString("\" data-label-busy=\"")
 	b.WriteString(html.EscapeString(copySet.submittingButton))
+	b.WriteString("\" data-label-refresh=\"")
+	b.WriteString(html.EscapeString(copySet.refreshButton))
 	b.WriteString("\">")
 	b.WriteString(html.EscapeString(copySet.submitButton))
 	b.WriteString("</button>\n      </form>\n    </section>\n    <footer class=\"co-footer\">")

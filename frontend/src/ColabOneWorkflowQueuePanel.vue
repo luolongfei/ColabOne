@@ -314,7 +314,7 @@ function handleClearConfirm() {
               <span v-if="isShareMode && taskAheadCount(item, idx) > 0">
                 {{ t("comfy.queueAheadHint", { count: taskAheadCount(item, idx) }) }}
               </span>
-              <span v-else-if="idx === 0 && !hasOtherRunningWorkflow">
+              <span v-else-if="taskPositionNumber(item, idx) === 1 && !hasOtherRunningWorkflow">
                 {{ t("comfy.queueNextWillStartHint") }}
               </span>
               <span v-else>

@@ -715,8 +715,7 @@ func (c *ColabOneController) populateRangeBlockFromDrive(
 	startGen uint64,
 	startResetGen uint64,
 ) (int64, error) {
-	blockStart, blockEnd, expectedLen, boundsOK := expectedRangeBlockBounds(meta.Size, blockIdx)
-	if !boundsOK {
+	if _, _, _, boundsOK := expectedRangeBlockBounds(meta.Size, blockIdx); !boundsOK {
 		return meta.Size, &colabOneUnsatisfiableMediaRangeError{totalSize: meta.Size}
 	}
 	parentDir, blocksDir, dirsOK := c.isSafeRangeCacheDirs()
@@ -758,144 +757,197 @@ func (c *ColabOneController) populateRangeBlockFromDrive(
 		return 0, err
 	}
 	reqURL := c.driveAPIBase() + "/files/" + url.PathEscape(meta.DriveFileID) + "?alt=media"
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if meta.QuotaProject != "" {
-		req.Header.Set("X-Goog-User-Project", meta.QuotaProject)
-	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", blockStart, blockEnd))
 
-	if err := reqCtx.Err(); err != nil {
-		return 0, err
-	}
-	resp, err := c.driveStreamClient().Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		return 0, ErrNotFound
-	}
-	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		if total := parseContentRangeTotal(resp.Header.Get("Content-Range")); total > 0 {
-			return total, &colabOneUnsatisfiableMediaRangeError{totalSize: total}
+	doAttempt := func(curSize int64, allowRetry bool) (actualFileSize int64, retrySize int64, written int64, attemptErr error) {
+		blockStart, blockEnd, expectedLen, boundsOK := expectedRangeBlockBounds(curSize, blockIdx)
+		if !boundsOK {
+			return curSize, 0, 0, &colabOneUnsatisfiableMediaRangeError{totalSize: curSize}
 		}
-		return 0, errUnsatisfiableMediaRange
-	}
-	if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
-		return 0, &ColabOneHTTPError{
-			StatusCode: resp.StatusCode,
-			Message:    fmt.Sprintf("从 Google 云盘读取作品失败（HTTP %d）", resp.StatusCode),
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
+		if reqErr != nil {
+			return 0, 0, 0, reqErr
 		}
-	}
-	if resp.ContentLength == 0 {
-		return 0, errors.New("作品大小不合法")
-	}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if meta.QuotaProject != "" {
+			req.Header.Set("X-Goog-User-Project", meta.QuotaProject)
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", blockStart, blockEnd))
 
-	actualFileSize := meta.Size
-	wantEnd := blockEnd
-	wantLen := expectedLen
-	authoritativeTotal := int64(0)
-	var reader io.Reader = resp.Body
+		if err := reqCtx.Err(); err != nil {
+			return 0, 0, 0, err
+		}
+		resp, doErr := c.driveStreamClient().Do(req)
+		if doErr != nil {
+			return 0, 0, 0, doErr
+		}
+		defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusOK {
-		if resp.ContentLength > 0 {
-			actualFileSize = resp.ContentLength
-			authoritativeTotal = resp.ContentLength
-			if blockStart >= actualFileSize {
-				return actualFileSize, &colabOneUnsatisfiableMediaRangeError{totalSize: actualFileSize}
+		if resp.StatusCode == http.StatusNotFound {
+			return 0, 0, 0, ErrNotFound
+		}
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			if total := parseContentRangeTotal(resp.Header.Get("Content-Range")); total > 0 {
+				c.backfillDriveOutputSize(meta.ID, total)
+				return total, 0, 0, &colabOneUnsatisfiableMediaRangeError{totalSize: total}
 			}
-			if wantEnd >= actualFileSize {
-				wantEnd = actualFileSize - 1
-				wantLen = wantEnd - blockStart + 1
+			return 0, 0, 0, errUnsatisfiableMediaRange
+		}
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			return 0, 0, 0, &ColabOneHTTPError{
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("从 Google 云盘读取作品失败（HTTP %d）", resp.StatusCode),
 			}
 		}
-		if blockStart > 0 {
-			if skipped, skipErr := io.CopyN(io.Discard, resp.Body, blockStart); skipErr != nil {
-				if errors.Is(skipErr, io.EOF) || errors.Is(skipErr, io.ErrUnexpectedEOF) {
-					if skipped > 0 {
-						return skipped, &colabOneUnsatisfiableMediaRangeError{totalSize: skipped}
-					}
-					return 0, errUnsatisfiableMediaRange
+		if resp.ContentLength == 0 {
+			return 0, 0, 0, errors.New("作品大小不合法")
+		}
+
+		actualFileSize = curSize
+		wantEnd := blockEnd
+		wantLen := expectedLen
+		authoritativeTotal := int64(0)
+		var reader io.Reader = resp.Body
+
+		if resp.StatusCode == http.StatusOK {
+			if resp.ContentLength > 0 {
+				actualFileSize = resp.ContentLength
+				authoritativeTotal = resp.ContentLength
+				if blockStart >= actualFileSize {
+					c.backfillDriveOutputSize(meta.ID, authoritativeTotal)
+					return actualFileSize, 0, 0, &colabOneUnsatisfiableMediaRangeError{totalSize: actualFileSize}
 				}
-				return 0, skipErr
-			}
-		}
-		reader = io.LimitReader(resp.Body, wantLen)
-	} else {
-		crHdr := resp.Header.Get("Content-Range")
-		if crStart, crEnd, crTotal, parsed := parseContentRangeSpec(crHdr); parsed {
-			if crTotal > 0 {
-				actualFileSize = crTotal
-				authoritativeTotal = crTotal
-				if blockStart >= crTotal {
-					return crTotal, &colabOneUnsatisfiableMediaRangeError{totalSize: crTotal}
-				}
-				if wantEnd >= crTotal {
-					wantEnd = crTotal - 1
+				if wantEnd >= actualFileSize {
+					wantEnd = actualFileSize - 1
 					wantLen = wantEnd - blockStart + 1
 				}
 			}
-			if crStart != blockStart || crEnd < wantEnd {
-				return actualFileSize, errors.New("输出文件分片数据不完整")
+			if blockStart > 0 {
+				if skipped, skipErr := io.CopyN(io.Discard, resp.Body, blockStart); skipErr != nil {
+					if errors.Is(skipErr, io.EOF) || errors.Is(skipErr, io.ErrUnexpectedEOF) {
+						if skipped > 0 {
+							return skipped, 0, 0, &colabOneUnsatisfiableMediaRangeError{totalSize: skipped}
+						}
+						return 0, 0, 0, errUnsatisfiableMediaRange
+					}
+					return 0, 0, 0, skipErr
+				}
 			}
-		} else if total := parseContentRangeTotal(crHdr); total > 0 {
-			actualFileSize = total
-			authoritativeTotal = total
-			if blockStart >= total {
-				return total, &colabOneUnsatisfiableMediaRangeError{totalSize: total}
+			reader = io.LimitReader(resp.Body, wantLen)
+		} else {
+			crHdr := resp.Header.Get("Content-Range")
+			if crStart, crEnd, crTotal, parsed := parseContentRangeSpec(crHdr); parsed {
+				if crTotal > 0 {
+					actualFileSize = crTotal
+					authoritativeTotal = crTotal
+					if blockStart >= crTotal {
+						c.backfillDriveOutputSize(meta.ID, authoritativeTotal)
+						return crTotal, 0, 0, &colabOneUnsatisfiableMediaRangeError{totalSize: crTotal}
+					}
+					if wantEnd >= crTotal {
+						wantEnd = crTotal - 1
+						wantLen = wantEnd - blockStart + 1
+					}
+				}
+				if crStart != blockStart || crEnd < wantEnd {
+					return actualFileSize, 0, 0, errors.New("输出文件分片数据不完整")
+				}
+			} else if total := parseContentRangeTotal(crHdr); total > 0 {
+				actualFileSize = total
+				authoritativeTotal = total
+				if blockStart >= total {
+					c.backfillDriveOutputSize(meta.ID, authoritativeTotal)
+					return total, 0, 0, &colabOneUnsatisfiableMediaRangeError{totalSize: total}
+				}
+				if wantEnd >= total {
+					wantEnd = total - 1
+					wantLen = wantEnd - blockStart + 1
+				}
 			}
-			if wantEnd >= total {
-				wantEnd = total - 1
-				wantLen = wantEnd - blockStart + 1
+			if resp.ContentLength > 0 && resp.ContentLength < wantLen {
+				return actualFileSize, 0, 0, errors.New("输出文件分片数据不完整")
+			}
+			if wantLen <= 0 {
+				return actualFileSize, 0, 0, &colabOneUnsatisfiableMediaRangeError{totalSize: actualFileSize}
+			}
+			reader = io.LimitReader(resp.Body, wantLen)
+		}
+
+		if authoritativeTotal > 0 {
+			c.backfillDriveOutputSize(meta.ID, authoritativeTotal)
+		}
+		_, _, calcLen, validBounds := expectedRangeBlockBounds(actualFileSize, blockIdx)
+		if !validBounds {
+			if actualFileSize > 0 && blockStart >= actualFileSize {
+				return actualFileSize, 0, 0, &colabOneUnsatisfiableMediaRangeError{totalSize: actualFileSize}
+			}
+			return actualFileSize, 0, 0, errors.New("输出文件分片数据不完整")
+		}
+		if calcLen != wantLen {
+			if actualFileSize > curSize && wantLen < calcLen {
+				if allowRetry {
+					return actualFileSize, actualFileSize, 0, nil
+				}
+				return actualFileSize, 0, 0, errOutputCacheSkipped
+			}
+			return actualFileSize, 0, 0, errors.New("输出文件分片数据不完整")
+		}
+
+		buf := make([]byte, 64*1024)
+		for {
+			if err := reqCtx.Err(); err != nil {
+				return actualFileSize, 0, written, err
+			}
+			n, rErr := reader.Read(buf)
+			if n > 0 {
+				if _, wErr := tmp.Write(buf[:n]); wErr != nil {
+					return actualFileSize, 0, written, errOutputCacheSkipped
+				}
+				written += int64(n)
+			}
+			if rErr != nil {
+				if errors.Is(rErr, io.EOF) {
+					break
+				}
+				return actualFileSize, 0, written, rErr
 			}
 		}
-		if resp.ContentLength > 0 && resp.ContentLength < wantLen {
-			return actualFileSize, errors.New("输出文件分片数据不完整")
+		if written != wantLen {
+			return actualFileSize, 0, written, errors.New("输出文件分片数据不完整")
 		}
-		if wantLen <= 0 {
-			return actualFileSize, &colabOneUnsatisfiableMediaRangeError{totalSize: actualFileSize}
+		if resp.StatusCode == http.StatusPartialContent && resp.ContentLength > 0 && wantLen == resp.ContentLength {
+			_, _ = io.CopyN(io.Discard, resp.Body, 1)
 		}
-		reader = io.LimitReader(resp.Body, wantLen)
+		return actualFileSize, 0, written, nil
 	}
 
-	_, _, calcLen, validBounds := expectedRangeBlockBounds(actualFileSize, blockIdx)
-	if !validBounds || calcLen != wantLen {
-		return actualFileSize, errors.New("输出文件分片数据不完整")
-	}
-	if authoritativeTotal > 0 {
-		c.backfillDriveOutputSize(meta.ID, authoritativeTotal)
-	}
-
-	buf := make([]byte, 64*1024)
-	var written int64
-	for {
-		if err := reqCtx.Err(); err != nil {
-			return actualFileSize, err
-		}
-		n, rErr := reader.Read(buf)
-		if n > 0 {
-			if _, wErr := tmp.Write(buf[:n]); wErr != nil {
+	curSize := meta.Size
+	var (
+		actualFileSize int64
+		written        int64
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			if err := tmp.Truncate(0); err != nil {
 				return actualFileSize, errOutputCacheSkipped
 			}
-			written += int64(n)
-		}
-		if rErr != nil {
-			if errors.Is(rErr, io.EOF) {
-				break
+			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+				return actualFileSize, errOutputCacheSkipped
 			}
-			return actualFileSize, rErr
 		}
-	}
-	if written != wantLen {
-		return actualFileSize, errors.New("输出文件分片数据不完整")
-	}
-	if resp.StatusCode == http.StatusPartialContent && resp.ContentLength > 0 && wantLen == resp.ContentLength {
-		_, _ = io.CopyN(io.Discard, resp.Body, 1)
+		var (
+			retrySize  int64
+			attemptErr error
+		)
+		actualFileSize, retrySize, written, attemptErr = doAttempt(curSize, attempt == 0)
+		if attemptErr != nil {
+			return actualFileSize, attemptErr
+		}
+		if retrySize > 0 {
+			curSize = retrySize
+			meta.Size = retrySize
+			continue
+		}
+		break
 	}
 	if err := tmp.Sync(); err != nil {
 		return actualFileSize, errOutputCacheSkipped
@@ -930,8 +982,7 @@ func (c *ColabOneController) populateRangeBlockFromRuntime(
 	startGen uint64,
 	startResetGen uint64,
 ) (int64, error) {
-	blockStart, blockEnd, _, boundsOK := expectedRangeBlockBounds(meta.Size, blockIdx)
-	if !boundsOK {
+	if _, _, _, boundsOK := expectedRangeBlockBounds(meta.Size, blockIdx); !boundsOK {
 		return meta.Size, &colabOneUnsatisfiableMediaRangeError{totalSize: meta.Size}
 	}
 	parentDir, blocksDir, dirsOK := c.isSafeRangeCacheDirs()
@@ -964,34 +1015,70 @@ func (c *ColabOneController) populateRangeBlockFromRuntime(
 	}()
 	_ = tmp.Chmod(0o600)
 
-	var written int64
-	actualSize, firstMeta, err := c.fetchRuntimeOutputChunksFromEndpoint(
-		ctx,
-		meta.RuntimeEndpoint,
-		meta.ID,
-		blockStart,
-		blockEnd,
-		func(chunk []byte, _ int64, _ map[string]any) error {
-			if written+int64(len(chunk)) > colabOneMediaRangeBlockBytes {
-				return errors.New("输出文件分片数据不完整")
-			}
-			if _, wErr := tmp.Write(chunk); wErr != nil {
-				return errOutputCacheSkipped
-			}
-			written += int64(len(chunk))
-			return nil
-		},
+	curSize := meta.Size
+	var (
+		written       int64
+		finalFileSize int64
+		firstMeta     map[string]any
 	)
-	if err != nil {
-		return actualSize, err
-	}
-	finalFileSize := actualSize
-	if finalFileSize <= 0 {
-		finalFileSize = meta.Size
-	}
-	_, _, calcLen, validBounds := expectedRangeBlockBounds(finalFileSize, blockIdx)
-	if !validBounds || written != calcLen {
-		return finalFileSize, errors.New("输出文件分片数据不完整")
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			if err := tmp.Truncate(0); err != nil {
+				return finalFileSize, errOutputCacheSkipped
+			}
+			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+				return finalFileSize, errOutputCacheSkipped
+			}
+		}
+		blockStart, blockEnd, expectedLen, boundsOK := expectedRangeBlockBounds(curSize, blockIdx)
+		if !boundsOK {
+			return curSize, &colabOneUnsatisfiableMediaRangeError{totalSize: curSize}
+		}
+		written = 0
+		var actualSize int64
+		actualSize, firstMeta, err = c.fetchRuntimeOutputChunksFromEndpoint(
+			ctx,
+			meta.RuntimeEndpoint,
+			meta.ID,
+			blockStart,
+			blockEnd,
+			func(chunk []byte, _ int64, _ map[string]any) error {
+				if written+int64(len(chunk)) > colabOneMediaRangeBlockBytes {
+					return errors.New("输出文件分片数据不完整")
+				}
+				if _, wErr := tmp.Write(chunk); wErr != nil {
+					return errOutputCacheSkipped
+				}
+				written += int64(len(chunk))
+				return nil
+			},
+		)
+		if err != nil {
+			return actualSize, err
+		}
+		finalFileSize = actualSize
+		if finalFileSize <= 0 {
+			finalFileSize = curSize
+		}
+		_, _, calcLen, validBounds := expectedRangeBlockBounds(finalFileSize, blockIdx)
+		if !validBounds {
+			if finalFileSize > 0 && blockStart >= finalFileSize {
+				return finalFileSize, &colabOneUnsatisfiableMediaRangeError{totalSize: finalFileSize}
+			}
+			return finalFileSize, errors.New("输出文件分片数据不完整")
+		}
+		if written != calcLen {
+			if finalFileSize > curSize && written == expectedLen && written < calcLen {
+				if attempt == 0 {
+					curSize = finalFileSize
+					meta.Size = finalFileSize
+					continue
+				}
+				return finalFileSize, errOutputCacheSkipped
+			}
+			return finalFileSize, errors.New("输出文件分片数据不完整")
+		}
+		break
 	}
 
 	wantSHA := sanitizeDriveSHA256(meta.SHA256)
@@ -1327,6 +1414,7 @@ func (c *ColabOneController) serveOutputMediaFromRangeCache(
 	firstBlock := start / colabOneMediaRangeBlockBytes
 	lastBlock := end / colabOneMediaRangeBlockBytes
 	origSize := meta.Size
+	committedSize := int64(0)
 	source := meta.Source
 	prefetchSource := source
 
@@ -1372,9 +1460,13 @@ func (c *ColabOneController) serveOutputMediaFromRangeCache(
 					lastBlock = end / colabOneMediaRangeBlockBytes
 				}
 			}
+			committedSize = meta.Size
 			writeOutputMediaHeaders(rw, meta, start, end, true)
 			rw.WriteHeader(http.StatusPartialContent)
 			wroteHeaders = true
+		} else if meta.Size != committedSize {
+			_ = f.Close()
+			return wroteHeaders, errors.New("输出文件大小在流式读取过程中发生变化")
 		}
 
 		blockStart, blockEnd, _, boundsOK := expectedRangeBlockBounds(meta.Size, blockIdx)

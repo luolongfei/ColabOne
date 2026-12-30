@@ -94,10 +94,11 @@ type ColabOneDesktop struct {
 	splashRevealDropped   bool
 	splashFadeDropped     bool
 	mainVisibleBeforeQuit bool
-	startup               *colabOneStartupCoordinator
-	outboundLog           *outboundlog.ColabOneOutboundLogger
-	updater               *updater.ColabOneUpdater
-	showMain         func()
+	startup                 *colabOneStartupCoordinator
+	outboundLog             *outboundlog.ColabOneOutboundLogger
+	updater                 *updater.ColabOneUpdater
+	clearRollbackRelaunchFn func()
+	showMain                func()
 
 	closeBehaviorWriteMu sync.Mutex
 	closeBehaviorMu      sync.RWMutex
@@ -144,7 +145,9 @@ type ColabOneDesktop struct {
 	mainPageReady          atomic.Bool
 	pendingNavMu           sync.Mutex
 	pendingNavigate        *ColabOneNavigateRequest
+	pendingUpdateOpen      bool
 	emitNavigateFn         func(*mygo.Window, ColabOneNavigateRequest) error
+	emitUpdateOpenFn       func() error
 }
 
 const colabOneMaxNotifTargets = 64
@@ -175,6 +178,8 @@ func (d *ColabOneDesktop) notifyInitialSnapshotSettled() {
 	d.mainPageReady.Store(true)
 	pending := d.pendingNavigate
 	d.pendingNavigate = nil
+	pendingUpdateOpen := d.pendingUpdateOpen
+	d.pendingUpdateOpen = false
 	d.pendingNavMu.Unlock()
 
 	d.splashMu.Lock()
@@ -184,31 +189,34 @@ func (d *ColabOneDesktop) notifyInitialSnapshotSettled() {
 		startup.MarkSnapshotSettled()
 	}
 
-	if pending == nil || d.appQuitting.Load() || !d.isAppReady() {
+	if (pending == nil && !pendingUpdateOpen) || d.appQuitting.Load() || !d.isAppReady() {
 		return
 	}
-	req := *pending
-	if d.runOnMainFn != nil {
-		d.runOnMainFn(func() {
-			if d.appQuitting.Load() || !d.isAppReady() {
-				return
+	flushOnMain := func() {
+		if d.appQuitting.Load() || !d.isAppReady() {
+			return
+		}
+		if pending != nil {
+			req := *pending
+			if d.emitNavigateFn != nil {
+				d.emitNavigateEvent(d.mainWindow(), req)
+			} else if mainWin := d.mainWindow(); mainWin != nil && !mainWin.IsDestroyed() {
+				d.emitNavigateEvent(mainWin, req)
 			}
-			d.emitNavigateEvent(d.mainWindow(), req)
-		})
+		}
+		if pendingUpdateOpen {
+			d.emitUpdateOpenEvent()
+		}
+	}
+	if d.runOnMainFn != nil {
+		d.runOnMainFn(flushOnMain)
 		return
 	}
 	go func() {
 		if d.appQuitting.Load() || !d.isAppReady() {
 			return
 		}
-		mygo.RunOnMain(func() {
-			if d.appQuitting.Load() || !d.isAppReady() {
-				return
-			}
-			if mainWin := d.mainWindow(); mainWin != nil && !mainWin.IsDestroyed() {
-				d.emitNavigateEvent(mainWin, req)
-			}
-		})
+		mygo.RunOnMain(flushOnMain)
 	}()
 }
 
@@ -767,7 +775,10 @@ func (d *ColabOneDesktop) SetAppearance(value string) error {
 			d.appearanceMu.Unlock()
 		} else {
 			d.appearanceMu.Unlock()
-			_ = d.appearanceStore.Save(value)
+			if err := d.appearanceStore.Save(value); err != nil {
+				d.invalidateSplash()
+				return err
+			}
 		}
 	}
 	d.invalidateSplash()
@@ -1193,7 +1204,6 @@ func (d *ColabOneDesktop) ExportWorkflowOutputsZip(
 	usedNames := make(map[string]bool, len(cleanIDs))
 	now := time.Now()
 	writtenCount := 0
-	var lastErr error
 
 	for _, id := range cleanIDs {
 		if err := ctx.Err(); err != nil {
@@ -1210,11 +1220,7 @@ func (d *ColabOneDesktop) ExportWorkflowOutputsZip(
 		}
 		_, streamErr := d.bridge.streamOutputMedia(ctx, id, entryW, controller.ColabOneOutputMediaOptions{})
 		if streamErr != nil {
-			if entryW.started || entryW.headerAttempted || limitedW.exceeded || errors.Is(streamErr, errColabOneDesktopZipLimit) || ctx.Err() != nil {
-				return "", streamErr
-			}
-			lastErr = streamErr
-			continue
+			return "", streamErr
 		}
 		if entryW.started {
 			writtenCount++
@@ -1228,9 +1234,6 @@ func (d *ColabOneDesktop) ExportWorkflowOutputsZip(
 		return "", errColabOneDesktopZipLimit
 	}
 	if writtenCount == 0 {
-		if lastErr != nil {
-			return "", lastErr
-		}
 		return "", errors.New("作品不存在")
 	}
 
@@ -1329,9 +1332,11 @@ func (d *ColabOneDesktop) handleWillQuit() {
 	d.stopNotifClearTimer()
 	d.pendingNavMu.Lock()
 	d.pendingNavigate = nil
+	d.pendingUpdateOpen = false
 	d.pendingNavMu.Unlock()
 	d.destroyTray()
 	d.cancelStartup()
+	d.closePrevis(3500 * time.Millisecond)
 	d.clearMigrationSessions()
 	d.closeWebConsole()
 	d.closeOutputMediaServer()
@@ -1509,6 +1514,7 @@ func main() {
 				d.pendingNavMu.Lock()
 				d.mainPageReady.Store(false)
 				d.pendingNavigate = nil
+				d.pendingUpdateOpen = false
 				d.pendingNavMu.Unlock()
 			}
 			d.clearMainWindow(current)
@@ -1572,7 +1578,6 @@ func main() {
 		})
 		applyWindowIcon(splashWin)
 
-		mainWin := ensureMainWindow(true)
 		startup := newColabOneStartupCoordinator(colabOneStartupConfig{
 			OnReveal: func() {
 				if d.appQuitting.Load() {
@@ -1597,15 +1602,15 @@ func main() {
 					d.splashMu.Lock()
 					d.splashRevealDropped = false
 					d.splashMu.Unlock()
-					if mainWin != nil && !mainWin.IsDestroyed() {
-						revealColabOneWindow(mainWin)
+					if curMain := d.mainWindow(); curMain != nil && !curMain.IsDestroyed() {
+						revealColabOneWindow(curMain)
 					}
 					d.beginSplashFadeOutOnMain(func() {
 						if d.appQuitting.Load() || !d.isAppReady() {
 							return
 						}
-						if mainWin != nil && !mainWin.IsDestroyed() {
-							mainWin.Focus()
+						if curMain := d.mainWindow(); curMain != nil && !curMain.IsDestroyed() {
+							curMain.Focus()
 						}
 					})
 				})
@@ -1627,9 +1632,15 @@ func main() {
 			d.splashMu.Unlock()
 			startup.ForceReveal()
 		})
+
+		mainWin := ensureMainWindow(true)
 		mainWin.OnReadyToShow(func() {
 			startup.MarkPageReady()
 		})
+		if d.mainPageReady.Load() {
+			startup.MarkPageReady()
+			startup.MarkSnapshotSettled()
+		}
 		startup.Start()
 	}
 	d.showMain = show
@@ -1680,6 +1691,7 @@ func main() {
 	})
 	mygo.App.OnQuitCanceled(func() {
 		d.appQuitting.Store(false)
+		d.clearPendingMacOSRollbackRelaunch()
 		// If quit was canceled while startup/splash was aborted or main window stayed hidden/closed, restore visibility.
 		d.splashMu.Lock()
 		startup := d.startup

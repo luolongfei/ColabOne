@@ -322,22 +322,92 @@ class ColabOneSenseVoiceAsrAdapter:
     ) -> None:
         self.model_dir = str(model_dir or "").strip()
         self.device = device
+        self._venv_python = str(venv_python or "").strip()
         self._transcribe_fn = transcribe_fn
         self._require_model = require_model
         self._model: Any = None
         self._model_load_attempted = False
         self._lock = threading.Lock()
-        self._worker = None
-        if venv_python and self.model_dir:
-            from server.live_asr_runtime import ColabOneResidentAsrWorker
-            self._worker = ColabOneResidentAsrWorker(
-                [venv_python, "-u", str(Path(__file__).with_name("live_asr_runtime.py")),
-                 "--model-dir", self.model_dir, "--device", device],
-                env=_sanitized_live_subprocess_env())
+        self._worker: Any = None
+        self._worker_closed = False
+        self._worker_restart_attempts = 0
+        self._worker_max_restarts = 3
+        self._worker_next_restart_at = 0.0
+        if self._venv_python and self.model_dir:
+            self._worker = self._create_asr_worker()
+
+    def _create_asr_worker(self) -> Any:
+        from server.live_asr_runtime import ColabOneResidentAsrWorker
+
+        return ColabOneResidentAsrWorker(
+            [
+                self._venv_python,
+                "-u",
+                str(Path(__file__).with_name("live_asr_runtime.py")),
+                "--model-dir",
+                self.model_dir,
+                "--device",
+                self.device,
+            ],
+            env=_sanitized_live_subprocess_env(),
+        )
 
     def close(self) -> None:
-        if self._worker is not None:
-            self._worker.close()
+        with self._lock:
+            self._worker_closed = True
+            worker = self._worker
+        if worker is not None:
+            worker.close()
+
+    def _transcribe_with_resident_worker(self, pcm_16k: bytes, language: str) -> str:
+        with self._lock:
+            if self._worker_closed:
+                raise RuntimeError("语音识别进程已关闭")
+            worker = self._worker
+            if (
+                worker is not None
+                and getattr(worker, "is_closed", False)
+                and self._venv_python
+                and self.model_dir
+            ):
+                if self._worker_restart_attempts >= self._worker_max_restarts:
+                    raise RuntimeError("语音识别进程连续异常，已达重启上限")
+                now = time.monotonic()
+                if now < self._worker_next_restart_at:
+                    raise RuntimeError("语音识别进程正在冷却重启")
+                self._worker_restart_attempts += 1
+                backoff = min(2.0, 0.25 * (2 ** (self._worker_restart_attempts - 1)))
+                self._worker_next_restart_at = now + backoff
+                self._worker = self._create_asr_worker()
+                worker = self._worker
+        if worker is None:
+            raise RuntimeError("语音识别独立运行环境尚未就绪，请重新准备直播依赖")
+        try:
+            raw_text = worker.transcribe(pcm_16k, language)
+            with self._lock:
+                self._worker_restart_attempts = 0
+                self._worker_next_restart_at = 0.0
+            return raw_text
+        except Exception:
+            with self._lock:
+                can_restart = (
+                    not self._worker_closed
+                    and bool(self._venv_python and self.model_dir)
+                    and getattr(worker, "is_closed", False)
+                    and self._worker_restart_attempts < self._worker_max_restarts
+                )
+                if not can_restart:
+                    raise
+                self._worker_restart_attempts += 1
+                backoff = min(2.0, 0.25 * (2 ** (self._worker_restart_attempts - 1)))
+                self._worker_next_restart_at = time.monotonic() + backoff
+                self._worker = self._create_asr_worker()
+                restarted = self._worker
+            raw_text = restarted.transcribe(pcm_16k, language)
+            with self._lock:
+                self._worker_restart_attempts = 0
+                self._worker_next_restart_at = 0.0
+            return raw_text
 
     def _ensure_model(self) -> Any:
         if self._model is not None:
@@ -418,7 +488,7 @@ class ColabOneSenseVoiceAsrAdapter:
                 }
 
         if self._worker is not None:
-            raw_text = self._worker.transcribe(pcm_16k, language)
+            raw_text = self._transcribe_with_resident_worker(pcm_16k, language)
             text, emotion, detected = self._parse_sensevoice_output(raw_text, language)
             return {"text": text, "emotion": emotion, "language": detected,
                     "elapsed_ms": round((time.monotonic() - started) * 1000, 2)}
@@ -1804,15 +1874,16 @@ def _recreate_visual_engine_clone(
     old_engine: ColabOneVisualEngineBase,
 ) -> ColabOneVisualEngineBase:
     """Create a fresh, non-disposed visual engine instance with matching parameters."""
+    clone: ColabOneVisualEngineBase
     if isinstance(old_engine, ColabOneSyntheticVisualEngine):
-        return ColabOneSyntheticVisualEngine(
+        clone = ColabOneSyntheticVisualEngine(
             width=old_engine.width,
             height=old_engine.height,
             fps=old_engine.fps,
             default_action=old_engine.default_action,
         )
-    if isinstance(old_engine, ColabOneFlashHeadVisualEngine):
-        return ColabOneFlashHeadVisualEngine(
+    elif isinstance(old_engine, ColabOneFlashHeadVisualEngine):
+        clone = ColabOneFlashHeadVisualEngine(
             width=old_engine.width,
             height=old_engine.height,
             fps=old_engine.fps,
@@ -1821,17 +1892,18 @@ def _recreate_visual_engine_clone(
             model_dir=old_engine.model_dir,
             allow_fallback=old_engine.allow_fallback,
         )
-    if isinstance(old_engine, ColabOneAvatarMiniVisualEngine):
-        clone = ColabOneAvatarMiniVisualEngine(width=old_engine.width, height=old_engine.height,
-            fps=old_engine.fps, portrait_path=old_engine.portrait_path,
-            venv_python=old_engine.venv_python, model_dir=old_engine.model_dir,
-            avatar_mini_description=old_engine.avatar_mini_description)
-        if old_engine._source_dir is not None:
-            clone.configure_model_runtime(source_dir=old_engine._source_dir,
-                                          required=old_engine._inference_required)
-        return clone
-    if isinstance(old_engine, ColabOneMuseTalkVisualEngine):
-        return ColabOneMuseTalkVisualEngine(
+    elif isinstance(old_engine, ColabOneAvatarMiniVisualEngine):
+        clone = ColabOneAvatarMiniVisualEngine(
+            width=old_engine.width,
+            height=old_engine.height,
+            fps=old_engine.fps,
+            portrait_path=old_engine.portrait_path,
+            venv_python=old_engine.venv_python,
+            model_dir=old_engine.model_dir,
+            avatar_mini_description=old_engine.avatar_mini_description,
+        )
+    elif isinstance(old_engine, ColabOneMuseTalkVisualEngine):
+        clone = ColabOneMuseTalkVisualEngine(
             width=old_engine.width,
             height=old_engine.height,
             fps=old_engine.fps,
@@ -1840,8 +1912,8 @@ def _recreate_visual_engine_clone(
             model_dir=old_engine.model_dir,
             default_crossfade_frames=old_engine.default_crossfade_frames,
         )
-    if isinstance(old_engine, ColabOnePersonaLiveVisualEngine):
-        return ColabOnePersonaLiveVisualEngine(
+    elif isinstance(old_engine, ColabOnePersonaLiveVisualEngine):
+        clone = ColabOnePersonaLiveVisualEngine(
             width=old_engine.width,
             height=old_engine.height,
             fps=old_engine.fps,
@@ -1850,12 +1922,20 @@ def _recreate_visual_engine_clone(
             venv_python=old_engine.venv_python,
             model_dir=old_engine.model_dir,
         )
-    return ColabOneSyntheticVisualEngine(
-        width=old_engine.width,
-        height=old_engine.height,
-        fps=old_engine.fps,
-        default_action=old_engine.default_action,
-    )
+    else:
+        clone = ColabOneSyntheticVisualEngine(
+            width=old_engine.width,
+            height=old_engine.height,
+            fps=old_engine.fps,
+            default_action=old_engine.default_action,
+        )
+    old_source_dir = getattr(old_engine, "_source_dir", None)
+    old_required = bool(getattr(old_engine, "_inference_required", False))
+    if old_source_dir is not None:
+        clone.configure_model_runtime(source_dir=old_source_dir, required=old_required)
+    elif old_required:
+        clone._inference_required = True
+    return clone
 
 
 def create_colabone_live_app(
@@ -2344,6 +2424,7 @@ def create_colabone_live_app(
                         if (
                             cur_visual is None
                             or cur_encoder is None
+                            or getattr(app.state, "visual_engine_switching", False)
                             or getattr(cur_visual, "is_disposed", False)
                             or getattr(cur_encoder, "_closed", False)
                         ):
@@ -2617,6 +2698,42 @@ def create_colabone_live_app(
             companion_info["connected_at"] = None
         _clear_camera_state()
 
+    async def _shutdown_engines() -> None:
+        """Directly unload active/base visual & TTS engines and close encoders without reloading."""
+        async with _get_engine_op_lock():
+            vis_candidates: list[Any] = []
+            for attr in ("visual_engine", "base_visual_engine"):
+                cand = getattr(app.state, attr, None)
+                if cand is not None and not any(cand is existing for existing in vis_candidates):
+                    vis_candidates.append(cand)
+            enc_candidates: list[ColabOneLiveVideoEncoder] = []
+            for attr in ("encoder", "base_encoder"):
+                enc_obj = getattr(app.state, attr, None)
+                if isinstance(enc_obj, ColabOneLiveVideoEncoder) and not any(
+                    enc_obj is existing for existing in enc_candidates
+                ):
+                    enc_candidates.append(enc_obj)
+            tts_obj = getattr(app.state, "tts_engine", None)
+            app.state.base_visual_engine = None
+            app.state.base_visual_hot_swapped = False
+            app.state.base_encoder = None
+        for vis_obj in vis_candidates:
+            if callable(getattr(vis_obj, "unload", None)):
+                try:
+                    await asyncio.to_thread(vis_obj.unload)
+                except Exception:
+                    pass
+        if tts_obj is not None and callable(getattr(tts_obj, "unload", None)):
+            try:
+                await asyncio.to_thread(tts_obj.unload)
+            except Exception:
+                pass
+        for enc_obj in enc_candidates:
+            try:
+                await asyncio.to_thread(enc_obj.close)
+            except Exception:
+                pass
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         event_loop_box["loop"] = asyncio.get_running_loop()
@@ -2636,14 +2753,7 @@ def create_colabone_live_app(
             except Exception:
                 pass
         await _drain_tts_producers(timeout_s=1.5)
-        await _restore_base_visual_engine()
-        for enc_attr in ("encoder", "base_encoder"):
-            enc_obj = getattr(app.state, enc_attr, None)
-            if isinstance(enc_obj, ColabOneLiveVideoEncoder):
-                try:
-                    await asyncio.to_thread(enc_obj.close)
-                except Exception:
-                    pass
+        await _shutdown_engines()
         authed_sockets.clear()
         sockets = list(active_sockets)
         active_sockets.clear()
@@ -2663,6 +2773,7 @@ def create_colabone_live_app(
     app.state.director = director
     app.state.tts_engine = tts
     app.state.visual_engine = visual
+    app.state.visual_engine_switching = False
     app.state.base_visual_engine = None
     app.state.base_visual_hot_swapped = False
     app.state.encoder = eff_encoder
@@ -3007,6 +3118,17 @@ def create_colabone_live_app(
                 visual_audio_origin_pts_ms: int | None = None
                 video_clock = ColabOnePcmFrameClock(app.state.config.target_fps)
 
+                async def _sleep_interruptible(total_delay_s: float) -> bool:
+                    assert epoch is not None and sync_cancel is not None
+                    deadline = time.monotonic() + max(0.0, float(total_delay_s))
+                    while True:
+                        if sync_cancel.is_set() or director.turn_epoch != epoch:
+                            return False
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0.005:
+                            return True
+                        await asyncio.sleep(min(remaining, 0.05))
+
                 async def _render_and_broadcast_video_window(
                     pcm_window: bytes,
                     v_pts_ms: int,
@@ -3025,12 +3147,16 @@ def create_colabone_live_app(
                     window_frames = int(getattr(app.state.visual_engine, "audio_window_frames", 1))
                     if (frame_pump_enabled and window_frames > 1 and audio_wall_origin is not None
                             and not isinstance(cur_tts_ref, ColabOneMockStreamingTtsEngine)):
-                        # Generate one window ahead of playback. Pacing incoming
-                        # TTS pieces here would add playback time to inference time.
-                        next_start = audio_wall_origin + video_clock.sample_index / 24000
-                        delay = next_start - window_frames / app.state.config.target_fps - time.monotonic()
-                        if delay > 0:
-                            await asyncio.sleep(delay)
+                        # Generate up to one bounded window ahead of playback in interruptible
+                        # slices so barge-in stays responsive and playout stays well under 2.5s.
+                        lead_s = min(window_frames / float(app.state.config.target_fps), 0.9)
+                        next_start = audio_wall_origin + video_clock.sample_index / 24000.0
+                        delay = next_start - lead_s - time.monotonic()
+                        if delay > 0.005:
+                            if not await _sleep_interruptible(delay):
+                                clause_cancel_ev.set()
+                                cur_tts_ref.abort(epoch)
+                                return False
                     render_lock = _get_render_lock()
                     async with render_lock:
                         if (
@@ -3045,6 +3171,7 @@ def create_colabone_live_app(
                         if (
                             cur_visual is None
                             or cur_encoder is None
+                            or getattr(app.state, "visual_engine_switching", False)
                             or getattr(cur_visual, "is_disposed", False)
                             or getattr(cur_encoder, "_closed", False)
                         ):
@@ -3071,6 +3198,19 @@ def create_colabone_live_app(
                             visual_audio_origin_pts_ms = _now_pts_ms()
                             audio_wall_origin = time.monotonic()
                             first_audio_ms = round((time.monotonic() - turn_started) * 1000, 1)
+                        elif (
+                            frame_pump_enabled
+                            and audio_wall_origin is not None
+                            and not isinstance(cur_tts_ref, ColabOneMockStreamingTtsEngine)
+                        ):
+                            # Keep queued playout comfortably below desktop's 2.5s drop cap.
+                            projected_end_s = (video_clock.sample_index + padded_samples) / 24000.0
+                            broadcast_ahead = projected_end_s - (time.monotonic() - audio_wall_origin) - 1.8
+                            if broadcast_ahead > 0.005:
+                                if not await _sleep_interruptible(broadcast_ahead):
+                                    clause_cancel_ev.set()
+                                    cur_tts_ref.abort(epoch)
+                                    return False
                         offset = v_pts_ms - (audio_base_pts_ms if audio_base_pts_ms is not None else v_pts_ms)
                         v_pts_ms = visual_audio_origin_pts_ms + offset
                         await _broadcast_bytes(pack_colabone_live_frame(
@@ -3316,10 +3456,12 @@ def create_colabone_live_app(
 
                                     if should_pace_live and visual_window_frames == 1 and audio_wall_origin is not None:
                                         audio_elapsed_s = audio_samples_sent / float(sample_rate)
-                                        wall_elapsed_s = time.monotonic() - audio_wall_origin
-                                        ahead_s = audio_elapsed_s - wall_elapsed_s - 0.06
+                                        ahead_s = audio_elapsed_s - (time.monotonic() - audio_wall_origin) - 0.06
                                         if ahead_s > 0.005:
-                                            await asyncio.sleep(min(ahead_s, 0.05))
+                                            if not await _sleep_interruptible(ahead_s):
+                                                clause_cancel.set()
+                                                cur_tts.abort(epoch)
+                                                return
                                     else:
                                         await asyncio.sleep(0)
 
@@ -4477,6 +4619,12 @@ def create_colabone_live_app(
                                     await _restore_base_visual_engine_locked()
 
                             if on_switch_engine is not None:
+                                prev_cfg = app.state.config
+                                prev_vram_budget = app.state.vram_budget
+                                prev_avatar = app.state.avatar
+                                prev_visual = app.state.visual_engine
+                                prev_encoder = app.state.encoder
+                                prev_tts_ref = app.state.tts_engine
                                 try:
                                     result = await asyncio.to_thread(
                                         on_switch_engine, switch_req
@@ -4493,20 +4641,39 @@ def create_colabone_live_app(
                                 old_visuals_to_unload: list[Any] = []
                                 old_encoders_to_close: list[ColabOneLiveVideoEncoder] = []
                                 old_tts_to_unload = None
+                                new_vis: Any = None
+                                new_enc_installed: ColabOneLiveVideoEncoder | None = None
+                                new_tts: Any = None
+                                load_visual_fn: Callable[[], Any] | None = None
+                                rollback_fn: Callable[[], Any] | None = None
                                 if isinstance(result, dict):
-                                    # Atomically swap all references on the event loop FIRST.
+                                    load_visual_fn = (
+                                        result.get("load_visual")
+                                        if callable(result.get("load_visual"))
+                                        else None
+                                    )
+                                    rollback_fn = (
+                                        result.get("rollback")
+                                        if callable(result.get("rollback"))
+                                        else None
+                                    )
+                                    # Atomically swap all references on the event loop FIRST while
+                                    # pausing frame rendering so old GPU models unload BEFORE new
+                                    # GPU models allocate VRAM (avoiding OOM on 16-24 GB GPUs).
                                     if isinstance(
                                         result.get("config"), ColabOneLiveSessionConfig
                                     ):
                                         app.state.config = result["config"]
                                     if isinstance(result.get("vram_budget"), dict):
                                         app.state.vram_budget = result["vram_budget"]
-                                    new_vis = result.get("visual_engine") or result.get(
+                                    cand_new_vis = result.get("visual_engine") or result.get(
                                         "visual_engine_obj"
                                     )
-                                    if isinstance(new_vis, ColabOneVisualEngineBase):
+                                    if isinstance(cand_new_vis, ColabOneVisualEngineBase):
+                                        new_vis = cand_new_vis
                                         render_lock = _get_render_lock()
                                         async with render_lock:
+                                            app.state.visual_engine_switching = True
                                             for cand_vis in (
                                                 result.get("old_visual"),
                                                 app.state.visual_engine,
@@ -4560,10 +4727,12 @@ def create_colabone_live_app(
                                                         prev_enc_ref, "enable_ffmpeg", False
                                                     ),
                                                 )
-                                    new_tts = result.get("tts_engine") or result.get(
+                                            new_enc_installed = app.state.encoder
+                                    cand_new_tts = result.get("tts_engine") or result.get(
                                         "tts_engine_obj"
                                     )
-                                    if isinstance(new_tts, ColabOneStreamingTtsBase):
+                                    if isinstance(cand_new_tts, ColabOneStreamingTtsBase):
+                                        new_tts = cand_new_tts
                                         prev_tts = result.get(
                                             "old_tts", app.state.tts_engine
                                         )
@@ -4573,37 +4742,127 @@ def create_colabone_live_app(
                                     if isinstance(result.get("avatar"), dict):
                                         app.state.avatar = dict(result["avatar"])
 
-                                # ONLY AFTER atomic swap (and waiting for any in-flight render_frame /
-                                # TTS producer), unload old visual/TTS engines off the event loop.
-                                if old_visuals_to_unload or old_encoders_to_close:
-                                    render_lock = _get_render_lock()
-                                    async with render_lock:
-                                        pass
-                                    for old_vis in old_visuals_to_unload:
-                                        if callable(getattr(old_vis, "unload", None)):
-                                            try:
-                                                await asyncio.to_thread(old_vis.unload)
-                                            except Exception:
-                                                pass
-                                    for old_enc in old_encoders_to_close:
-                                        if old_enc is not app.state.encoder:
-                                            try:
-                                                await asyncio.to_thread(old_enc.close)
-                                            except Exception:
-                                                pass
-                                if old_tts_to_unload is not None:
-                                    try:
-                                        old_tts_to_unload.abort(director.turn_epoch)
-                                    except Exception:
-                                        pass
-                                    await _drain_tts_producers(timeout_s=2.0)
-                                    if callable(getattr(old_tts_to_unload, "unload", None)):
+                                try:
+                                    # Step 1: Unload old visual/TTS engines FIRST to reclaim CUDA VRAM.
+                                    if old_visuals_to_unload or old_encoders_to_close:
+                                        render_lock = _get_render_lock()
+                                        async with render_lock:
+                                            pass
+                                        for old_vis in old_visuals_to_unload:
+                                            if callable(getattr(old_vis, "unload", None)):
+                                                try:
+                                                    await asyncio.to_thread(old_vis.unload)
+                                                except Exception:
+                                                    pass
+                                        for old_enc in old_encoders_to_close:
+                                            if old_enc is not app.state.encoder:
+                                                try:
+                                                    await asyncio.to_thread(old_enc.close)
+                                                except Exception:
+                                                    pass
+                                    if old_tts_to_unload is not None:
                                         try:
-                                            await asyncio.to_thread(
-                                                old_tts_to_unload.unload
-                                            )
+                                            old_tts_to_unload.abort(director.turn_epoch)
                                         except Exception:
                                             pass
+                                        await _drain_tts_producers(timeout_s=2.0)
+                                        if callable(getattr(old_tts_to_unload, "unload", None)):
+                                            try:
+                                                await asyncio.to_thread(
+                                                    old_tts_to_unload.unload
+                                                )
+                                            except Exception:
+                                                pass
+
+                                    # Step 2: Load new visual engine AFTER old GPU models are released.
+                                    if (
+                                        isinstance(new_vis, ColabOneVisualEngineBase)
+                                        and not new_vis.is_loaded
+                                    ):
+                                        try:
+                                            if load_visual_fn is not None:
+                                                await asyncio.to_thread(load_visual_fn)
+                                            else:
+                                                await asyncio.to_thread(new_vis.load)
+                                        except Exception as load_exc:
+                                            # Roll back cleanly: dispose failed new engine and restore previous engine.
+                                            if callable(getattr(new_vis, "unload", None)):
+                                                try:
+                                                    await asyncio.to_thread(new_vis.unload)
+                                                except Exception:
+                                                    pass
+                                            if isinstance(new_enc_installed, ColabOneLiveVideoEncoder):
+                                                try:
+                                                    await asyncio.to_thread(new_enc_installed.close)
+                                                except Exception:
+                                                    pass
+                                            if new_tts is not None and callable(getattr(new_tts, "unload", None)):
+                                                try:
+                                                    await asyncio.to_thread(new_tts.unload)
+                                                except Exception:
+                                                    pass
+                                            restored_vis: Any = prev_visual
+                                            if (
+                                                isinstance(prev_visual, ColabOneVisualEngineBase)
+                                                and getattr(prev_visual, "is_disposed", False)
+                                            ):
+                                                if on_recreate_base_visual is not None:
+                                                    try:
+                                                        restored_vis = await asyncio.to_thread(
+                                                            on_recreate_base_visual, prev_visual
+                                                        )
+                                                    except Exception:
+                                                        restored_vis = _recreate_visual_engine_clone(prev_visual)
+                                                else:
+                                                    restored_vis = _recreate_visual_engine_clone(prev_visual)
+                                                if callable(getattr(restored_vis, "load", None)):
+                                                    try:
+                                                        await asyncio.to_thread(restored_vis.load)
+                                                    except Exception:
+                                                        pass
+                                            restored_enc = prev_encoder
+                                            if (
+                                                isinstance(prev_encoder, ColabOneLiveVideoEncoder)
+                                                and getattr(prev_encoder, "_closed", False)
+                                                and isinstance(restored_vis, ColabOneVisualEngineBase)
+                                            ):
+                                                restored_enc = ColabOneLiveVideoEncoder(
+                                                    width=restored_vis.width,
+                                                    height=restored_vis.height,
+                                                    fps=prev_cfg.target_fps,
+                                                    mode=prev_encoder.mode,
+                                                    rtmp_url=prev_cfg.rtmp_url if prev_cfg.enable_rtmp else "",
+                                                    enable_ffmpeg=getattr(prev_encoder, "enable_ffmpeg", False),
+                                                )
+                                            restored_tts = prev_tts_ref
+                                            if rollback_fn is not None:
+                                                try:
+                                                    rb_res = await asyncio.to_thread(rollback_fn)
+                                                    if isinstance(rb_res, dict) and isinstance(
+                                                        rb_res.get("tts_engine"),
+                                                        ColabOneStreamingTtsBase,
+                                                    ):
+                                                        restored_tts = rb_res["tts_engine"]
+                                                except Exception:
+                                                    pass
+                                            render_lock = _get_render_lock()
+                                            async with render_lock:
+                                                app.state.visual_engine = restored_vis
+                                                app.state.encoder = restored_enc
+                                                app.state.tts_engine = restored_tts
+                                                app.state.config = prev_cfg
+                                                app.state.vram_budget = prev_vram_budget
+                                                app.state.avatar = prev_avatar
+                                            await _send_json_safe(
+                                                {
+                                                    "type": "error",
+                                                    "code": "switch_engine_failed",
+                                                    "detail": _scrub_text(str(load_exc)),
+                                                }
+                                            )
+                                            continue
+                                finally:
+                                    app.state.visual_engine_switching = False
                             else:
                                 cur_cfg = app.state.config
                                 updates: dict[str, Any] = {}

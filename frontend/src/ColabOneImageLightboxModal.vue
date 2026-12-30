@@ -24,11 +24,13 @@ import {
   Tag as ATag,
 } from "ant-design-vue";
 import {
+  PhArrowsClockwise,
   PhArrowsIn,
   PhCaretLeft,
   PhCaretRight,
   PhMagnifyingGlassMinus,
   PhMagnifyingGlassPlus,
+  PhWarningCircle,
   PhX,
 } from "@phosphor-icons/vue";
 import ColabOneTooltip from "./ColabOneTooltip.vue";
@@ -77,6 +79,8 @@ const stageRef = ref<HTMLElement | null>(null);
 const stageImageRef = ref<HTMLImageElement | null>(null);
 const thumbsRef = ref<HTMLElement | null>(null);
 const immersiveChromeHidden = ref(false);
+const imageError = ref(false);
+const imageRetryNonce = ref(0);
 
 let keyboardBound = false;
 let releaseOverlayBack: (() => void) | null = null;
@@ -157,7 +161,7 @@ const gesture = createColabOneStageGestureController({
     width: stageImageRef.value?.offsetWidth || 0,
     height: stageImageRef.value?.offsetHeight || 0,
   }),
-  canZoom: () => Boolean(props.open && activeItem.value?.src),
+  canZoom: () => Boolean(props.open && activeItem.value?.src && !imageError.value),
   canSwipe: () => Boolean(props.open && canSwitch.value),
   canDismiss: () => Boolean(props.open),
   minZoom: COLABONE_IMAGE_MIN_ZOOM,
@@ -261,6 +265,23 @@ function onWindowResize() {
   }
 }
 
+function onStageImageLoad() {
+  imageError.value = false;
+  if (props.open && zoom.value > 1) {
+    gesture.clampCurrentPan();
+  }
+}
+
+function onStageImageError() {
+  imageError.value = true;
+  resetZoom();
+}
+
+function retryStageImage() {
+  imageError.value = false;
+  imageRetryNonce.value += 1;
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
@@ -268,10 +289,62 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
+function hasHigherVisibleOverlay(): boolean {
+  if (typeof document === "undefined") return false;
+  const popups = document.querySelectorAll<HTMLElement>(
+    ".ant-popconfirm:not(.ant-popover-hidden), .ant-popover:not(.ant-popover-hidden)",
+  );
+  for (const el of popups) {
+    if (/\bant-[\w-]+-leave(?:-active|-to)?\b/.test(el.className)) continue;
+    const style = window.getComputedStyle(el);
+    if (
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      style.pointerEvents !== "none" &&
+      el.getBoundingClientRect().height > 0
+    ) {
+      return true;
+    }
+  }
+  const modals = document.querySelectorAll<HTMLElement>(
+    ".ant-modal-wrap:not(.co-lightbox-modal-wrap)",
+  );
+  for (const el of modals) {
+    if (/\bant-[\w-]+-leave(?:-active|-to)?\b/.test(el.className)) continue;
+    const style = window.getComputedStyle(el);
+    if (
+      style.display !== "none" &&
+      style.visibility !== "hidden" &&
+      style.pointerEvents !== "none" &&
+      el.getBoundingClientRect().height > 0
+    ) {
+      const z = Number.parseInt(style.zIndex || "0", 10);
+      if (Number.isFinite(z) && z >= props.zIndex) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function onKeydown(ev: KeyboardEvent) {
   if (!props.open || !activeItem.value) return;
-  if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey) return;
+  if (
+    ev.defaultPrevented ||
+    ev.isComposing ||
+    ev.keyCode === 229 ||
+    ev.altKey ||
+    ev.ctrlKey ||
+    ev.metaKey
+  ) {
+    return;
+  }
+  if (hasHigherVisibleOverlay()) return;
   if (ev.key === "Escape") {
+    if (typeof document !== "undefined") {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      if (doc.fullscreenElement || doc.webkitFullscreenElement) return;
+    }
     ev.preventDefault();
     ev.stopImmediatePropagation();
     emit("close");
@@ -280,18 +353,23 @@ function onKeydown(ev: KeyboardEvent) {
   if (isEditableTarget(ev.target)) return;
   if (ev.key === "ArrowLeft" && canSwitch.value) {
     ev.preventDefault();
+    ev.stopPropagation();
     stepItem(-1);
   } else if (ev.key === "ArrowRight" && canSwitch.value) {
     ev.preventDefault();
+    ev.stopPropagation();
     stepItem(1);
-  } else if (ev.key === "+" || ev.key === "=") {
+  } else if ((ev.key === "+" || ev.key === "=") && !imageError.value) {
     ev.preventDefault();
+    ev.stopPropagation();
     gesture.zoomIn();
-  } else if (ev.key === "-" || ev.key === "_") {
+  } else if ((ev.key === "-" || ev.key === "_") && !imageError.value) {
     ev.preventDefault();
+    ev.stopPropagation();
     gesture.zoomOut();
-  } else if (ev.key === "0") {
+  } else if (ev.key === "0" && !imageError.value) {
     ev.preventDefault();
+    ev.stopPropagation();
     resetZoom();
   }
 }
@@ -325,20 +403,30 @@ watch(
     bindListeners(isOpen);
     bindOverlayBack(isOpen);
     immersiveChromeHidden.value = false;
+    imageError.value = false;
+    imageRetryNonce.value = 0;
     resetZoom();
   },
   { immediate: true },
 );
 
 watch(
-  () => activeItem.value?.key ?? "",
-  async (nextKey, prevKey) => {
+  () => [activeItem.value?.key ?? "", activeItem.value?.src ?? ""] as const,
+  async ([nextKey, nextSrc], prev) => {
+    const prevKey = prev?.[0] ?? "";
+    const prevSrc = prev?.[1] ?? "";
+    if (nextKey !== prevKey || nextSrc !== prevSrc) {
+      imageError.value = false;
+      imageRetryNonce.value = 0;
+    }
     if (nextKey && prevKey && nextKey !== prevKey) {
       if (lastHandledActiveKey === nextKey) {
         lastHandledActiveKey = null;
       } else {
         gesture.resetTransform();
       }
+    } else if (nextKey === prevKey && nextSrc && prevSrc && nextSrc !== prevSrc) {
+      gesture.resetTransform();
     } else if (lastHandledActiveKey === nextKey) {
       lastHandledActiveKey = null;
     }
@@ -527,15 +615,37 @@ onBeforeUnmount(() => {
         </button>
 
         <div class="co-lightbox-viewport" :style="stageViewportStyle">
+          <div
+            v-if="imageError"
+            class="co-lightbox-error"
+            role="alert"
+            :data-testid="`${testIdPrefix}-error`"
+          >
+            <PhWarningCircle :size="32" weight="duotone" class="co-lightbox-error-icon" />
+            <p class="co-lightbox-error-text">{{ t("outputGallery.loadFailedRetry") }}</p>
+            <AButton
+              size="small"
+              type="primary"
+              ghost
+              :data-testid="`${testIdPrefix}-retry`"
+              @click.stop="retryStageImage"
+            >
+              <template #icon><PhArrowsClockwise :size="14" /></template>
+              {{ t("outputGallery.retryLoadBtn") }}
+            </AButton>
+          </div>
           <img
+            v-else
             ref="stageImageRef"
-            :key="activeItem.key"
+            :key="`${activeItem.key}:${activeItem.src}${imageRetryNonce ? `:${imageRetryNonce}` : ''}`"
             :src="activeItem.src"
             :alt="activeItem.filename"
             draggable="false"
             class="co-lightbox-img"
             :style="stageImageStyle"
             :data-testid="`${testIdPrefix}-img`"
+            @load="onStageImageLoad"
+            @error="onStageImageError"
           />
         </div>
 
@@ -588,6 +698,8 @@ onBeforeUnmount(() => {
             <img
               :src="item.src"
               :alt="item.filename"
+              loading="lazy"
+              decoding="async"
               draggable="false"
               class="co-lightbox-thumb-img"
             />
@@ -846,6 +958,26 @@ onBeforeUnmount(() => {
   border-radius: 6px;
   user-select: none;
   will-change: transform;
+}
+
+.co-lightbox-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  text-align: center;
+  color: var(--co-secondary-text);
+}
+
+.co-lightbox-error-icon {
+  color: var(--co-muted);
+}
+
+.co-lightbox-error-text {
+  margin: 0;
+  font-size: 13px;
 }
 
 .co-lightbox-nav {

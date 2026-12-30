@@ -451,3 +451,62 @@ func TestCreatePublicRuntime_MarksCompletedLROFailureTerminalAndParsesRetryAfter
 		t.Fatalf("expected direct HTTP 503 gateway error to remain non-terminal (preserve requestId), got %v", err503)
 	}
 }
+
+func TestCreatePublicRuntime_IncompleteOperationResponseFallsBackToGet(t *testing.T) {
+	getHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1beta/runtimes":
+			// Operation completes immediately with name + URL, but missing Token.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "operations/op-partial",
+				"done": true,
+				"response": map[string]any{
+					"name": "runtimes/r-partial-1",
+					"connectionInfo": map[string]any{
+						"url":   "https://8080-m-s-partial.prod.colab.dev",
+						"token": "",
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1beta/runtimes/r-partial-1":
+			getHits++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "runtimes/r-partial-1",
+				"connectionInfo": map[string]any{
+					"endpoint":   "m-s-partial",
+					"url":        "https://8080-m-s-partial.prod.colab.dev",
+					"token":      "complete-proxy-token",
+					"expireTime": time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
+				},
+				"runtimeSpec": map[string]any{
+					"variant":     "VARIANT_GPU",
+					"accelerator": "L4",
+					"shape":       "SHAPE_STANDARD",
+				},
+			})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewColabOneColabClient(
+		func(ctx context.Context) (string, error) { return "tok-pub", nil },
+		WithHTTPClient(srv.Client()),
+		WithColabPublicAPIDomain(srv.URL),
+		WithPublicAPIWaitTimeout(2*time.Second),
+	)
+
+	rt, err := client.CreatePublicRuntime(context.Background(), "r-partial-1", "req-partial", "GPU", "L4", PublicAPIShapeStandard, "qp-1")
+	if err != nil {
+		t.Fatalf("CreatePublicRuntime failed: %v", err)
+	}
+	if getHits != 1 {
+		t.Fatalf("expected fallback GetPublicRuntime to be called once, got %d", getHits)
+	}
+	if rt.ConnectionInfo.URL != "https://8080-m-s-partial.prod.colab.dev" || rt.ConnectionInfo.Token != "complete-proxy-token" {
+		t.Fatalf("unexpected connectionInfo after GetPublicRuntime fallback: %+v", rt.ConnectionInfo)
+	}
+}

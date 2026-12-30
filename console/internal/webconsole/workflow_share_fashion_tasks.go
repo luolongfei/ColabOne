@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"strings"
 )
 
 type ColabOneShareFashionRequest struct {
@@ -16,12 +17,16 @@ type ColabOneShareFashionRequest struct {
 
 // Register synchronous generation before its remote request starts so monitor
 // ticks can attribute and cancel the task while the HTTP response is pending.
-func (w *ColabOneWebConsole) beginShareFashionModelTask(ctx context.Context, shareID, runtimeID string, localAPI bool) (context.Context, string, error) {
+func (w *ColabOneWebConsole) beginShareFashionModelTask(ctx context.Context, shareID, workflowID, runtimeID string, localAPI bool) (context.Context, string, error) {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, "", err
 	}
 	taskID := hex.EncodeToString(token[:])
+	wfID := strings.TrimSpace(workflowID)
+	if wfID == "" {
+		wfID = "fashion-tryon-h3"
+	}
 	now := w.now()
 	requestCtx, cancel := context.WithCancel(ctx)
 	w.mu.Lock()
@@ -47,7 +52,7 @@ func (w *ColabOneWebConsole) beginShareFashionModelTask(ctx context.Context, sha
 	}
 	w.pruneShareTasksCapLocked(now)
 	w.shareTasks[taskID] = colabOneShareTrackedTask{
-		TaskID: taskID, ShareID: shareID, WorkflowID: "fashion-tryon-h3",
+		TaskID: taskID, ShareID: shareID, WorkflowID: wfID,
 		HostRuntimeID: runtimeID, StartedAt: now.Unix(), FallbackClosed: true,
 		LocalAPI: localAPI,
 	}

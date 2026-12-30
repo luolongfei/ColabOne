@@ -6,6 +6,7 @@ import {
   colabOneBuildDramaASS,
   colabOneBuildDramaSRT,
   colabOneCleanDramaCues,
+  colabOneDistributeWords,
   colabOneDramaDefaultCardStyle,
   colabOneDramaDefaultSubtitles,
   colabOneDramaSubtitlePlanSignature,
@@ -377,5 +378,110 @@ describe("colabOneDramaSubtitles", () => {
     expect(sorted[0].id).toBe("v");
     const covers = resolveColabOneCoverItems(sorted, 1);
     expect(covers[0].id).toBe("v");
+  });
+
+  it("clamps/sorts nudged cues without overlap, preserves aligned word timings/emphasis, bounds word distribution, and eliminates karaoke_fill drift", () => {
+    // 1. colabOneDistributeWords never exceeds cueEndMs even for dense tokens in short windows
+    const tightWords = colabOneDistributeWords("一二三四五六七八九十甲乙丙丁戊", 1000, 1180, "zh");
+    expect(tightWords.length).toBe(15);
+    expect(tightWords[0].startMs).toBe(1000);
+    expect(tightWords[tightWords.length - 1].endMs).toBe(1180);
+    for (let i = 0; i < tightWords.length; i += 1) {
+      expect(tightWords[i].startMs).toBeGreaterThanOrEqual(1000);
+      expect(tightWords[i].endMs).toBeLessThanOrEqual(1180);
+      expect(tightWords[i].endMs).toBeGreaterThanOrEqual(tightWords[i].startMs);
+      if (i > 0) {
+        expect(tightWords[i].startMs).toBeGreaterThanOrEqual(tightWords[i - 1].endMs);
+      }
+    }
+
+    // 2. colabOneNudgeSubtitleCue clamps against neighbors, sorts chronologically, and scales aligned words + per-index emphasis
+    const cues = [
+      {
+        id: "c1",
+        shotId: "s1",
+        speaker: "甲",
+        text: "前一句",
+        language: "zh" as const,
+        startMs: 0,
+        endMs: 1000,
+        words: [
+          { text: "前", startMs: 0, endMs: 300 },
+          { text: "一句", startMs: 300, endMs: 1000 },
+        ],
+      },
+      {
+        id: "c2",
+        shotId: "s1",
+        speaker: "甲",
+        text: "好好的好",
+        language: "zh" as const,
+        startMs: 1200,
+        endMs: 2200,
+        words: [
+          { text: "好", startMs: 1250, endMs: 1400 },
+          { text: "好", startMs: 1450, endMs: 1700, emphasis: true },
+          { text: "的", startMs: 1700, endMs: 1900 },
+          { text: "好", startMs: 1950, endMs: 2150 },
+        ],
+      },
+      {
+        id: "c3",
+        shotId: "s1",
+        speaker: "甲",
+        text: "后一句",
+        language: "zh" as const,
+        startMs: 2500,
+        endMs: 3500,
+        words: [{ text: "后一句", startMs: 2500, endMs: 3500 }],
+      },
+    ];
+
+    // Overlapping both neighbors clamps cleanly to [1000, 2500] and scales Qwen3 offsets by 1.5x
+    const clamped = colabOneNudgeSubtitleCue(cues, "c2", 800, 2800);
+    expect(clamped.map((c) => [c.id, c.startMs, c.endMs])).toEqual([
+      ["c1", 0, 1000],
+      ["c2", 1000, 2500],
+      ["c3", 2500, 3500],
+    ]);
+    // Per-index emphasis preserved ONLY on index 1 (not spread to repeated "好" at index 0 or 3)
+    expect(clamped[1].words.map((w) => Boolean(w.emphasis))).toEqual([
+      false,
+      true,
+      false,
+      false,
+    ]);
+    expect(clamped[1].words[0]).toMatchObject({ startMs: 1075, endMs: 1300 });
+    expect(clamped[1].words[1]).toMatchObject({ startMs: 1375, endMs: 1750 });
+
+    // Moving c2 past c3 reorders chronologically without overlap
+    const reordered = colabOneNudgeSubtitleCue(cues, "c2", 3600, 4600);
+    expect(reordered.map((c) => c.id)).toEqual(["c1", "c3", "c2"]);
+    expect(reordered[2].words[0]).toMatchObject({ startMs: 3650, endMs: 3800 });
+
+    // 3. karaoke_fill centisecond cursor eliminates cumulative rounding drift
+    const driftCue = {
+      id: "kf",
+      shotId: "s1",
+      speaker: "",
+      text: "一二三四五六七八九十",
+      language: "zh" as const,
+      startMs: 0,
+      endMs: 150,
+      words: Array.from("一二三四五六七八九十").map((ch, i) => ({
+        text: ch,
+        startMs: i * 15,
+        endMs: (i + 1) * 15,
+      })),
+    };
+    const style = colabOneDramaDefaultSubtitles("16:9").style;
+    style.highlightMode = "karaoke_fill";
+    const ass = colabOneBuildDramaASS([driftCue], style, "16:9");
+    const dialogue = ass.split("\n").find((line) => line.startsWith("Dialogue:"))!;
+    const kfSum = [...dialogue.matchAll(/\\kf(\d+)/g)].reduce(
+      (sum, m) => sum + Number(m[1]),
+      0,
+    );
+    expect(kfSum).toBe(15);
   });
 });

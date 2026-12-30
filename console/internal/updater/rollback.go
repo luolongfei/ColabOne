@@ -37,7 +37,16 @@ const (
 	colabOneDefaultAppIdentifier         = "app.colabone.desktop"
 	colabOneDefaultStallTimeout          = time.Minute
 	colabOneMaxRetryAfterWait            = 30 * time.Second
+	colabOneSignature2MinVersion         = "0.1.65"
 )
+
+func colabOneRequiresSignature2(version string) bool {
+	norm := NormalizeVersion(version)
+	if norm == "" {
+		return true
+	}
+	return CompareVersions(norm, colabOneSignature2MinVersion) >= 0
+}
 
 var (
 	colabOneDefaultRetryDelays = []time.Duration{time.Second, 3 * time.Second}
@@ -230,7 +239,10 @@ func (c *ColabOneReadOnlyFeedChecker) listRollbackFromManifestPrevious(
 			continue
 		}
 		seen[ver] = struct{}{}
-		signed := strings.TrimSpace(prev.URL) != "" && prev.Size > 0 && strings.TrimSpace(prev.Signature) != ""
+		signed := strings.TrimSpace(prev.URL) != "" &&
+			prev.Size > 0 &&
+			strings.TrimSpace(prev.Signature) != "" &&
+			(!colabOneRequiresSignature2(ver) || strings.TrimSpace(prev.Signature2) != "")
 		out = append(out, ColabOneRollbackVersion{
 			Version:      ver,
 			Tag:          "v" + ver,
@@ -309,7 +321,19 @@ func (r *ColabOneRollbackInstaller) resolvedConfig() (repo, target, ghBase, goos
 	}
 	client = r.Client
 	if client == nil {
+		var transport http.RoundTripper
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			cloned := base.Clone()
+			cloned.ResponseHeaderTimeout = 30 * time.Second
+			transport = cloned
+		} else {
+			transport = &http.Transport{
+				Proxy:                 http.ProxyFromEnvironment,
+				ResponseHeaderTimeout: 30 * time.Second,
+			}
+		}
 		client = &http.Client{
+			Transport:     transport,
 			Timeout:       0,
 			CheckRedirect: r.checkRedirectFunc(),
 		}
@@ -363,6 +387,9 @@ func (r *ColabOneRollbackInstaller) PrepareRollback(ctx context.Context, targetV
 	if CompareVersions(gotVer, norm) != 0 {
 		return nil, fmt.Errorf("rollback manifest version %q does not match requested %q", gotVer, norm)
 	}
+	if colabOneRequiresSignature2(norm) && strings.TrimSpace(manifest.Signature2) == "" {
+		return nil, errors.New("the update is not signed with the app's key (missing signature2)")
+	}
 	if manifest.Size <= 0 || manifest.Size > colabOneMaxArchiveBytes {
 		return nil, fmt.Errorf("invalid rollback archive size %d", manifest.Size)
 	}
@@ -400,6 +427,22 @@ func (r *ColabOneRollbackInstaller) RelaunchRollback() (bool, error) {
 		r.OnMacOSQuit()
 	}
 	return true, nil
+}
+
+// ClearPendingMacOSRelaunch removes any staged macOS relaunch marker written by
+// RelaunchRollback (for example, when OnBeforeQuit is canceled by the user) so
+// a subsequent normal quit swaps the staged bundle without unexpectedly reopening.
+func (r *ColabOneRollbackInstaller) ClearPendingMacOSRelaunch() {
+	if r == nil {
+		return
+	}
+	r.stageMu.Lock()
+	staged := r.stagedMacOS
+	r.stageMu.Unlock()
+	if staged == nil || staged.work == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(staged.work, "relaunch"))
 }
 
 type colabOneRollbackInstallable struct {
@@ -541,7 +584,11 @@ func (r *ColabOneRollbackInstaller) downloadAndVerify(
 	if err := verifyColabOneUpdateSignature(pub, digest, m.Signature); err != nil {
 		return err
 	}
-	if sig2 := strings.TrimSpace(m.Signature2); sig2 != "" {
+	sig2 := strings.TrimSpace(m.Signature2)
+	if colabOneRequiresSignature2(m.Version) && sig2 == "" {
+		return errors.New("the update is not signed with the app's key (missing signature2)")
+	}
+	if sig2 != "" {
 		appID := strings.TrimSpace(r.AppID)
 		if appID == "" {
 			appID = colabOneDefaultAppIdentifier
@@ -703,6 +750,33 @@ func (b *colabOneStalledBody) Close() error {
 	return b.body.Close()
 }
 
+const colabOneMacOSRollbackScript = `pid=$1 target=$2 new=$3 work=$4
+trap '' HUP
+while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
+safe_cleanup=1
+if mv -- "$target" "$work/old"; then
+	if ! mv -- "$new" "$target"; then
+		if ! mv -- "$work/old" "$target"; then
+			safe_cleanup=0
+		fi
+	fi
+fi
+relaunch=
+if [ -e "$work/relaunch" ]; then relaunch=1; fi
+if [ "$safe_cleanup" = "1" ]; then
+	rm -rf -- "$work"
+fi
+if [ -z "$relaunch" ] || [ ! -e "$target" ]; then exit; fi
+/usr/bin/open -- "$target"
+n=0
+while [ $n -lt 20 ]; do
+	if LC_ALL=en_US.UTF-8 /bin/ps -xww -o comm= | grep -Fq -- "$target/Contents/MacOS/"; then exit; fi
+	sleep 0.1
+	n=$((n+1))
+done
+exec /usr/bin/open -- "$target"
+`
+
 func (r *ColabOneRollbackInstaller) stageMacOSBundle(work, unpacked, target string) error {
 	entries, err := os.ReadDir(unpacked)
 	if err != nil {
@@ -720,25 +794,7 @@ func (r *ColabOneRollbackInstaller) stageMacOSBundle(work, unpacked, target stri
 		bundle: filepath.Join(unpacked, entries[0].Name()),
 		target: target,
 	}
-	const script = `pid=$1 target=$2 new=$3 work=$4
-trap '' HUP
-while kill -0 "$pid" 2>/dev/null; do sleep 0.05; done
-safe_cleanup=1
-if mv -- "$target" "$work/old"; then
-	if ! mv -- "$new" "$target"; then
-		if ! mv -- "$work/old" "$target"; then
-			safe_cleanup=0
-		fi
-	fi
-fi
-relaunch=
-if [ -e "$work/relaunch" ]; then relaunch=1; fi
-if [ "$safe_cleanup" = "1" ]; then
-	rm -rf -- "$work"
-fi
-if [ -n "$relaunch" ] && [ -e "$target" ]; then exec /usr/bin/open -- "$target"; fi
-`
-	staged.helper = exec.Command("/bin/sh", "-c", script, "colabone-rollback", strconv.Itoa(pid), staged.target, staged.bundle, staged.work)
+	staged.helper = exec.Command("/bin/sh", "-c", colabOneMacOSRollbackScript, "colabone-rollback", strconv.Itoa(pid), staged.target, staged.bundle, staged.work)
 	if err := staged.helper.Start(); err != nil {
 		return err
 	}

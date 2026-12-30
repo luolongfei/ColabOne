@@ -18,12 +18,15 @@ import (
 )
 
 const (
-	colabOneAnimeProjectsDirName       = "anime-projects"
-	colabOneShareAnimeProjectsDirName  = "share-anime-projects"
-	colabOneAnimeProjectsIndexName     = "index.json"
-	colabOneAnimeProjectsMaxCount      = 80
-	colabOneShareAnimeProjectsMaxCount = 20
-	colabOneAnimeProjectMaxJSONBytes   = 8 * 1024 * 1024
+	colabOneAnimeProjectsDirName           = "anime-projects"
+	colabOneShareAnimeProjectsDirName      = "share-anime-projects"
+	colabOneAnimeProjectsIndexName         = "index.json"
+	colabOneAnimeProjectsMaxCount          = 80
+	colabOneShareAnimeProjectsMaxCount     = 20
+	colabOneAnimeProjectMaxJSONBytes       = 8 * 1024 * 1024
+	colabOneAnimeProjectMaxAssetsPerSave   = 64
+	colabOneAnimeProjectMaxTotalAssets     = 128
+	colabOneAnimeProjectMaxTotalAssetBytes = 256 * 1024 * 1024
 )
 
 var reAnimeProjectID = regexp.MustCompile(`^[a-z0-9_-]{4,64}$`)
@@ -85,7 +88,13 @@ func (c *ColabOneController) safeAnimeProjectDirForScope(shareID, projectID stri
 	if root == "" {
 		return "", errors.New("本地配置目录未初始化")
 	}
-	if !isSafeCacheDir(c.directory) || !isSafeCacheDir(root) {
+	if !isSafeCacheDir(c.directory) {
+		return "", errors.New("漫剧项目目录状态异常")
+	}
+	if shareID != "" && !isSafeCacheDir(filepath.Join(c.directory, colabOneShareAnimeProjectsDirName)) {
+		return "", errors.New("分享漫剧项目目录状态异常")
+	}
+	if !isSafeCacheDir(root) {
 		return "", errors.New("漫剧项目目录状态异常")
 	}
 	target := filepath.Join(root, cleanID)
@@ -93,6 +102,52 @@ func (c *ColabOneController) safeAnimeProjectDirForScope(shareID, projectID stri
 		return "", errors.New("漫剧项目子目录不安全")
 	}
 	return target, nil
+}
+
+func (c *ColabOneController) cleanupShareAnimeProjects(shareID string) error {
+	if !reColabOneShareScopeID.MatchString(shareID) {
+		return errors.New("分享编号无效")
+	}
+	dir := c.animeProjectsDirForScope(shareID)
+	c.animeProjectsMu.Lock()
+	defer c.animeProjectsMu.Unlock()
+	if dir == "" || !isSafeCacheDir(c.directory) || !isSafeCacheDir(filepath.Join(c.directory, colabOneShareAnimeProjectsDirName)) || !isSafeCacheDir(dir) {
+		return errors.New("分享漫剧项目目录状态异常，无法安全清理")
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("清理分享漫剧项目文件失败：%w", err)
+	}
+	if c.shareAnimeProjects != nil {
+		delete(c.shareAnimeProjects, shareID)
+	}
+	return nil
+}
+
+func collectReferencedAnimeProjectAssets(v any, keep map[string]bool) {
+	switch cur := v.(type) {
+	case string:
+		trimmed := strings.TrimSpace(cur)
+		if strings.HasPrefix(trimmed, "project_asset:") {
+			fname := strings.TrimSpace(strings.TrimPrefix(trimmed, "project_asset:"))
+			if validAnimeAssetFilename(fname) {
+				keep[fname] = true
+			}
+		} else if validAnimeAssetFilename(trimmed) {
+			keep[trimmed] = true
+		}
+	case []any:
+		for _, item := range cur {
+			collectReferencedAnimeProjectAssets(item, keep)
+		}
+	case []map[string]any:
+		for _, item := range cur {
+			collectReferencedAnimeProjectAssets(item, keep)
+		}
+	case map[string]any:
+		for _, val := range cur {
+			collectReferencedAnimeProjectAssets(val, keep)
+		}
+	}
 }
 
 func (c *ColabOneController) loadAnimeProjectsIndexFromDisk(shareID string) *colabOneAnimeProjectsIndex {
@@ -194,9 +249,12 @@ func (c *ColabOneController) handleAnimeProjectsGet(_ context.Context, payload m
 	if err != nil {
 		return nil, err
 	}
-	raw, _, err := readRegularFileBounded(filepath.Join(projDir, "project.json"), colabOneAnimeProjectMaxJSONBytes)
+	raw, exists, err := readRegularFileBounded(filepath.Join(projDir, "project.json"), colabOneAnimeProjectMaxJSONBytes)
 	if err != nil {
 		return nil, fmt.Errorf("读取漫剧项目失败：%w", err)
+	}
+	if !exists {
+		return nil, errors.New("未找到指定的漫剧项目")
 	}
 	var proj map[string]any
 	if err := json.Unmarshal(raw, &proj); err != nil {
@@ -216,7 +274,7 @@ func (c *ColabOneController) handleAnimeProjectsSave(_ context.Context, payload 
 	}
 	projectID := strings.ToLower(strings.TrimSpace(asString(proj["id"])))
 	if projectID == "" {
-		projectID = fmt.Sprintf("ep_%d", time.Now().UnixNano()/1e6)
+		projectID = "ep_" + newRandomHex32ID()[:12]
 	}
 	if !reAnimeProjectID.MatchString(projectID) {
 		return nil, errors.New("漫剧项目 ID 仅允许小写字母、数字、下划线或连字符（4-64 位）")
@@ -243,50 +301,73 @@ func (c *ColabOneController) handleAnimeProjectsSave(_ context.Context, payload 
 	}
 	now := float64(time.Now().UnixMilli()) / 1000.0
 
+	// Decode and validate inline binary media attachments OUTSIDE animeProjectsMu.
+	type pendingProjectAsset struct {
+		fname string
+		data  []byte
+		sha   string
+	}
+	rawAssets := asAnySlice(payload["assets"])
+	if len(rawAssets) > colabOneAnimeProjectMaxAssetsPerSave {
+		return nil, fmt.Errorf("单次保存最多上传 %d 个项目素材文件", colabOneAnimeProjectMaxAssetsPerSave)
+	}
+	decodedAssets := make([]pendingProjectAsset, 0, len(rawAssets))
+	decodedByName := make(map[string]int, len(rawAssets))
+	var decodedBytes int64
+	for _, item := range rawAssets {
+		am := asMap(item)
+		if am == nil {
+			continue
+		}
+		fname := strings.TrimSpace(asString(am["filename"]))
+		dataURL := strings.TrimSpace(asString(am["data_url"]))
+		if !validAnimeAssetFilename(fname) || dataURL == "" {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(fname))
+		_, isAudioExt := validAnimeAudioExts[ext]
+		var rawBytes []byte
+		if isAudioExt || strings.HasPrefix(strings.ToLower(dataURL), "data:audio/") {
+			if !isAudioExt {
+				return nil, fmt.Errorf("素材文件名 %s 与音频内容类型不匹配", fname)
+			}
+			b, _, _, derr := decodeBase64AudioInput(dataURL)
+			if derr != nil {
+				return nil, derr
+			}
+			rawBytes = b
+		} else {
+			b, _, derr := decodeBase64ImageInput(dataURL)
+			if derr != nil {
+				return nil, derr
+			}
+			rawBytes = b
+		}
+		sum := sha256.Sum256(rawBytes)
+		entry := pendingProjectAsset{
+			fname: fname,
+			data:  rawBytes,
+			sha:   hex.EncodeToString(sum[:]),
+		}
+		if prevIdx, dup := decodedByName[fname]; dup {
+			decodedBytes -= int64(len(decodedAssets[prevIdx].data))
+			decodedAssets[prevIdx] = entry
+		} else {
+			decodedByName[fname] = len(decodedAssets)
+			decodedAssets = append(decodedAssets, entry)
+		}
+		decodedBytes += int64(len(rawBytes))
+		if decodedBytes > colabOneAnimeProjectMaxTotalAssetBytes {
+			return nil, errors.New("单个漫剧项目素材总大小不能超过 256 MiB")
+		}
+	}
+
 	c.animeProjectsMu.Lock()
 	defer c.animeProjectsMu.Unlock()
 	idx := c.ensureAnimeProjectsIndexForScopeLocked(shareID)
 	existing := idx.Projects[projectID]
 	if existing == nil && len(idx.Projects) >= animeProjectsMaxCountForScope(shareID) {
 		return nil, fmt.Errorf("漫剧项目数量已达上限（最多 %d 个）", animeProjectsMaxCountForScope(shareID))
-	}
-	if err := os.MkdirAll(projDir, 0o700); err != nil {
-		return nil, fmt.Errorf("创建漫剧项目目录失败：%w", err)
-	}
-
-	// Optional inline binary media attachments (e.g. shot keyframes saved right after review).
-	savedAssets := map[string]string{}
-	if assets := asAnySlice(payload["assets"]); len(assets) > 0 {
-		for _, item := range assets {
-			am := asMap(item)
-			if am == nil {
-				continue
-			}
-			fname := strings.TrimSpace(asString(am["filename"]))
-			dataURL := strings.TrimSpace(asString(am["data_url"]))
-			if !validAnimeAssetFilename(fname) || dataURL == "" {
-				continue
-			}
-			var rawBytes []byte
-			if strings.HasPrefix(strings.ToLower(dataURL), "data:audio/") {
-				b, _, _, derr := decodeBase64AudioInput(dataURL)
-				if derr != nil {
-					return nil, derr
-				}
-				rawBytes = b
-			} else {
-				b, _, derr := decodeBase64ImageInput(dataURL)
-				if derr != nil {
-					return nil, derr
-				}
-				rawBytes = b
-			}
-			if err := atomicWriteBytes(filepath.Join(projDir, fname), rawBytes, 0o600); err != nil {
-				return nil, fmt.Errorf("保存分镜素材 %s 失败：%w", fname, err)
-			}
-			sum := sha256.Sum256(rawBytes)
-			savedAssets[fname] = hex.EncodeToString(sum[:])
-		}
 	}
 
 	createdAt := now
@@ -312,7 +393,67 @@ func (c *ColabOneController) handleAnimeProjectsSave(_ context.Context, payload 
 	if len(rawJSON) > colabOneAnimeProjectMaxJSONBytes {
 		return nil, errors.New("漫剧项目 JSON 超过 8 MiB 上限")
 	}
+
+	// Build referenced keep set before writing so total surviving asset count & bytes stay bounded.
+	keepFiles := map[string]bool{"project.json": true}
+	collectReferencedAnimeProjectAssets(cleanProj, keepFiles)
+	for _, pa := range decodedAssets {
+		keepFiles[pa.fname] = true
+	}
+
+	survivingCount := len(decodedAssets)
+	survivingBytes := decodedBytes
+	existingDirFiles := make(map[string]bool)
+	if entries, readErr := os.ReadDir(projDir); readErr == nil {
+		for _, ent := range entries {
+			name := ent.Name()
+			if ent.IsDir() || name == "project.json" || strings.HasPrefix(name, ".save-") {
+				continue
+			}
+			existingDirFiles[name] = true
+			if !keepFiles[name] {
+				continue
+			}
+			if _, overwritten := decodedByName[name]; overwritten {
+				continue
+			}
+			survivingCount++
+			if info, infoErr := ent.Info(); infoErr == nil && info.Mode().IsRegular() {
+				survivingBytes += info.Size()
+			}
+		}
+	}
+	if survivingCount > colabOneAnimeProjectMaxTotalAssets {
+		return nil, fmt.Errorf("单个漫剧项目最多保留 %d 个素材文件", colabOneAnimeProjectMaxTotalAssets)
+	}
+	if survivingBytes > colabOneAnimeProjectMaxTotalAssetBytes {
+		return nil, errors.New("单个漫剧项目素材总大小不能超过 256 MiB")
+	}
+
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		return nil, fmt.Errorf("创建漫剧项目目录失败：%w", err)
+	}
+
+	savedAssets := map[string]string{}
+	newlyCreatedAssets := make([]string, 0, len(decodedAssets))
+	cleanupCreatedAssets := func() {
+		for _, fn := range newlyCreatedAssets {
+			_ = os.Remove(filepath.Join(projDir, fn))
+		}
+	}
+	for _, pa := range decodedAssets {
+		if err := atomicWriteBytes(filepath.Join(projDir, pa.fname), pa.data, 0o600); err != nil {
+			cleanupCreatedAssets()
+			return nil, fmt.Errorf("保存分镜素材 %s 失败：%w", pa.fname, err)
+		}
+		if !existingDirFiles[pa.fname] {
+			newlyCreatedAssets = append(newlyCreatedAssets, pa.fname)
+		}
+		savedAssets[pa.fname] = pa.sha
+	}
+
 	if err := atomicWriteBytes(filepath.Join(projDir, "project.json"), append(rawJSON, '\n'), 0o600); err != nil {
+		cleanupCreatedAssets()
 		return nil, fmt.Errorf("保存漫剧项目文件失败：%w", err)
 	}
 
@@ -334,11 +475,32 @@ func (c *ColabOneController) handleAnimeProjectsSave(_ context.Context, payload 
 	if summary.AspectRatio == "" {
 		summary.AspectRatio = "16:9"
 	}
+	prevDel, hadDel := idx.Deleted[projectID]
 	delete(idx.Deleted, projectID)
 	idx.Projects[projectID] = summary
 	if err := c.persistAnimeProjectsForScopeLocked(shareID); err != nil {
+		if existing != nil {
+			idx.Projects[projectID] = existing
+		} else {
+			delete(idx.Projects, projectID)
+		}
+		if hadDel {
+			idx.Deleted[projectID] = prevDel
+		}
+		cleanupCreatedAssets()
 		return nil, err
 	}
+
+	// Prune orphaned asset files ONLY after project.json and index persist succeed.
+	if entries, readErr := os.ReadDir(projDir); readErr == nil {
+		for _, ent := range entries {
+			name := ent.Name()
+			if !ent.IsDir() && !keepFiles[name] && !strings.HasPrefix(name, ".save-") {
+				_ = os.Remove(filepath.Join(projDir, name))
+			}
+		}
+	}
+
 	return map[string]any{
 		"project":      cleanProj,
 		"summary":      summary,
@@ -359,15 +521,25 @@ func (c *ColabOneController) handleAnimeProjectsDelete(_ context.Context, payloa
 	c.animeProjectsMu.Lock()
 	defer c.animeProjectsMu.Unlock()
 	idx := c.ensureAnimeProjectsIndexForScopeLocked(shareID)
+	prevSummary, hadPrev := idx.Projects[projectID]
+	prevDel, hadDel := idx.Deleted[projectID]
 	delete(idx.Projects, projectID)
 	if idx.Deleted == nil {
 		idx.Deleted = make(map[string]float64)
 	}
 	idx.Deleted[projectID] = float64(time.Now().UnixMilli()) / 1000.0
-	_ = os.RemoveAll(projDir)
 	if err := c.persistAnimeProjectsForScopeLocked(shareID); err != nil {
+		if hadPrev {
+			idx.Projects[projectID] = prevSummary
+		}
+		if hadDel {
+			idx.Deleted[projectID] = prevDel
+		} else {
+			delete(idx.Deleted, projectID)
+		}
 		return nil, err
 	}
+	_ = os.RemoveAll(projDir)
 	return map[string]any{"deleted": true, "id": projectID}, nil
 }
 
@@ -385,9 +557,12 @@ func (c *ColabOneController) handleAnimeProjectsAsset(_ context.Context, payload
 	if err != nil {
 		return nil, err
 	}
-	raw, _, err := readRegularFileBounded(filepath.Join(projDir, filename), colabOneAnimeCastMaxAudioBytes)
+	raw, exists, err := readRegularFileBounded(filepath.Join(projDir, filename), colabOneAnimeCastMaxAudioBytes)
 	if err != nil {
 		return nil, fmt.Errorf("读取分镜素材失败：%w", err)
+	}
+	if !exists {
+		return nil, errors.New("分镜素材不存在")
 	}
 	mime := "application/octet-stream"
 	ext := strings.ToLower(filepath.Ext(filename))

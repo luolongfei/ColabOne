@@ -754,3 +754,14 @@ func TestWireDefaultAssignMaxAttemptsParity(t *testing.T) {
 		)
 	}
 }
+
+func TestWireControllerProviderAdapterResetAccountState(t *testing.T) {
+	var adapter any = &wireControllerProviderAdapter{
+		p: provider.NewColabOneProvider(provider.ColabOneProviderConfig{}),
+	}
+	resetter, ok := adapter.(interface{ ResetAccountState() })
+	if !ok {
+		t.Fatal("wireControllerProviderAdapter must implement ResetAccountState()")
+	}
+	resetter.ResetAccountState()
+}

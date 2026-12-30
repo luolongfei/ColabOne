@@ -179,3 +179,68 @@ func TestMyGoUpdateBackendClientsAttachStrictCheckRedirect(t *testing.T) {
 		t.Fatal("expected downloadClient in rollback installer to attach strict CheckRedirect")
 	}
 }
+
+type stubClearableUpdateBackend struct {
+	*stubDesktopUpdateBackend
+	clearedMacOSRelaunch bool
+}
+
+func (b *stubClearableUpdateBackend) ClearPendingMacOSRelaunch() {
+	b.clearedMacOSRelaunch = true
+}
+
+func TestColabOneTrayUpdateClickBuffersUntilSnapshotSettled(t *testing.T) {
+	emitted := 0
+	showCalls := 0
+	backend := &stubClearableUpdateBackend{
+		stubDesktopUpdateBackend: &stubDesktopUpdateBackend{current: "0.1.6", canSelf: true},
+	}
+	d := &ColabOneDesktop{
+		bridge:       &colabOneBridge{},
+		isAppReadyFn: func() bool { return true },
+		runOnMainFn:  func(fn func()) { fn() },
+		showMain:     func() { showCalls++ },
+		emitUpdateOpenFn: func() error {
+			emitted++
+			return nil
+		},
+	}
+	d.initUpdater(t.TempDir(), backend)
+	defer d.closeUpdater()
+
+	// Seed an available update so handleTrayUpdateClick does not spawn an async check.
+	if _, err := d.CheckForUpdate(context.Background(), true); err != nil {
+		t.Fatalf("CheckForUpdate: %v", err)
+	}
+
+	// Cold / closed window (mainPageReady=false): event is buffered rather than dropped.
+	d.handleTrayUpdateClick()
+	if showCalls != 1 {
+		t.Fatalf("showCalls = %d, want 1", showCalls)
+	}
+	if emitted != 0 {
+		t.Fatalf("expected update-open deferred while mainPageReady=false, emitted=%d", emitted)
+	}
+
+	// Once initial snapshot settles, buffered update-open event flushes exactly once.
+	d.notifyInitialSnapshotSettled()
+	if emitted != 1 {
+		t.Fatalf("expected deferred update-open flushed once on snapshot settle, emitted=%d", emitted)
+	}
+	d.notifyInitialSnapshotSettled()
+	if emitted != 1 {
+		t.Fatalf("expected buffered update-open consumed once, emitted=%d", emitted)
+	}
+
+	// Ready window (mainPageReady=true): subsequent tray click emits immediately.
+	d.handleTrayUpdateClick()
+	if emitted != 2 {
+		t.Fatalf("expected immediate emit when mainPageReady=true, emitted=%d", emitted)
+	}
+
+	// ClearPendingMacOSRelaunch forwards cleanly through desktop helper.
+	d.clearPendingMacOSRollbackRelaunch()
+	if !backend.clearedMacOSRelaunch {
+		t.Fatal("expected clearPendingMacOSRollbackRelaunch to invoke backend hook")
+	}
+}

@@ -632,3 +632,43 @@ func TestAuditRegressionsRemoteOnlyDeployCooldownRedirectAndPartialSave(t *testi
 		t.Fatalf("expected partial common_repo.save to preserve downloads/likes and merge params, got %#v", preserved)
 	}
 }
+
+func TestHubReposMetaCancelledContextDoesNotPoisonNegativeCache(t *testing.T) {
+	h := newTestHarness(t, false)
+	calls := 0
+	h.hub.reposMetaFn = func(ctx context.Context, repos []string, token string) (map[string]map[string]any, error) {
+		calls++
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return map[string]map[string]any{
+			"cancel-org/model-a": {
+				"repo":      "cancel-org/model-a",
+				"downloads": 1234,
+				"likes":     56,
+			},
+		}, nil
+	}
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := h.ctrl.Command(cancelCtx, "hub.repos_meta", map[string]any{
+		"repos": []any{"cancel-org/model-a"},
+	}); err != nil {
+		t.Fatalf("hub.repos_meta with cancelled ctx failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 hub call, got %d", calls)
+	}
+
+	// Subsequent call with live context must NOT be suppressed by negative cooldown.
+	res, err := h.ctrl.Command(context.Background(), "hub.repos_meta", map[string]any{
+		"repos": []any{"cancel-org/model-a"},
+	})
+	if err != nil {
+		t.Fatalf("second hub.repos_meta failed: %v", err)
+	}
+	if calls != 2 || asIntOrZero(asMap(res)["fetched"]) != 1 {
+		t.Fatalf("expected cancelled request not to poison negative cache, calls=%d res=%#v", calls, res)
+	}
+}

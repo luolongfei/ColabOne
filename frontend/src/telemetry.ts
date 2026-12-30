@@ -55,6 +55,7 @@ export interface ColabOneTelemetry {
   diskSeries: number[];
   diskIoSeries: number[];
   cpuSeries: number[];
+  sampleCount: number;
   sampleTick: number;
 }
 
@@ -213,6 +214,7 @@ function createEmptyTelemetry(): ColabOneTelemetry {
     diskSeries: new Array<number>(COLABONE_TELEMETRY_HISTORY_LENGTH).fill(0),
     diskIoSeries: new Array<number>(COLABONE_TELEMETRY_HISTORY_LENGTH).fill(0),
     cpuSeries: new Array<number>(COLABONE_TELEMETRY_HISTORY_LENGTH).fill(0),
+    sampleCount: 0,
     sampleTick: 0,
   };
 }
@@ -233,6 +235,7 @@ export class ColabOneTelemetryTracker {
   lastSampleTime = 0;
   sampleTick = 0;
   private lastServerTime = 0;
+  private historyFromServer = false;
 
   reset(): void {
     this.activeId = "";
@@ -240,6 +243,7 @@ export class ColabOneTelemetryTracker {
     this.lastSampleTime = 0;
     this.lastServerTime = 0;
     this.sampleTick = 0;
+    this.historyFromServer = false;
   }
 
   pushSnapshot(
@@ -285,6 +289,7 @@ export class ColabOneTelemetryTracker {
         this.lastSampleTime = 0;
         this.lastServerTime = 0;
         this.sampleTick = 0;
+        this.historyFromServer = false;
       }
     }
 
@@ -391,8 +396,15 @@ export class ColabOneTelemetryTracker {
         (p) => p && typeof p.t === "number" && Number.isFinite(p.t),
       );
       if (validServer.length > 0) {
-        if (this.history.length === 0) {
-          this.history = validServer.slice(-COLABONE_TELEMETRY_HISTORY_LENGTH);
+        if (!this.historyFromServer || this.history.length === 0) {
+          // Replace any earlier client-clocked fallback points so clock skew
+          // between client and remote VM never stalls server timestamp updates.
+          this.history = validServer
+            .slice()
+            .sort((a, b) => a.t - b.t)
+            .slice(-COLABONE_TELEMETRY_HISTORY_LENGTH);
+          this.lastServerTime = 0;
+          this.historyFromServer = true;
         } else {
           const byTime = new Map<number, ResourceHistoryPoint>();
           for (const pt of this.history) {
@@ -439,6 +451,7 @@ export class ColabOneTelemetryTracker {
           ...(cpuPercent !== null ? { cpu_pct: cpuPercent } : {}),
         };
         this.history.push(point);
+        this.historyFromServer = false;
         if (this.history.length > COLABONE_TELEMETRY_HISTORY_LENGTH) {
           this.history = this.history.slice(
             this.history.length - COLABONE_TELEMETRY_HISTORY_LENGTH,
@@ -503,6 +516,7 @@ export class ColabOneTelemetryTracker {
       diskSeries,
       diskIoSeries,
       cpuSeries,
+      sampleCount: Math.min(activePoints.length, COLABONE_TELEMETRY_HISTORY_LENGTH),
       sampleTick: this.sampleTick,
     };
   }

@@ -1036,6 +1036,9 @@ func TestCUUsagePreEndSampleClampedNegativeBalanceAndResetAccountPersistence(t *
 	if c, _ := asFloat(snap["consumed"]); !almostEqualCU(c, 0.4, 1e-4) {
 		t.Fatalf("expected pre-EndRun sample folded into consumed=0.40, got %.4f", c)
 	}
+	if r, _ := asFloat(snap["last_rate"]); r != 0 {
+		t.Fatalf("expected inactive closed run last_rate=0 after pre-EndRun fold, got %.4f", r)
+	}
 
 	// 2. Negative Colab balance clamps to 0 while keeping hasBalance=true.
 	store.BeginRun("neg@example.com", base+600, 2.0, true)
@@ -1059,5 +1062,32 @@ func TestCUUsagePreEndSampleClampedNegativeBalanceAndResetAccountPersistence(t *
 	reloaded.mu.Unlock()
 	if gotActive != "" {
 		t.Fatalf("expected cleared active account key persisted after ResetActiveAccount, got %q", gotActive)
+	}
+}
+
+func TestBeginRunAnchorsStartBalanceWithin180sPreRunSettlementAndTopup(t *testing.T) {
+	dir := t.TempDir()
+	base := 1763856000.0
+	store := NewColabOneCUUsageStore(dir, func() float64 { return base + 200 })
+
+	// 1) Pre-run delayed settlement drops balance from 100 -> 95 only 60s (< 180s) before BeginRun.
+	store.RecordSample("settle@example.com", base, 100.0, true, 0, 0)
+	store.BeginRun("settle@example.com", base+60, 95.0, true)
+	store.RecordSample("settle@example.com", base+120, 94.5, true, 3.6, 1)
+	snapSettle := store.CurrentRunSnapshot("settle@example.com")
+	if c, _ := asFloat(snapSettle["consumed"]); !almostEqualCU(c, 0.5, 1e-4) {
+		t.Fatalf("expected consumed=0.50 anchored to start_balance=95.0 (not 5.50 from stale 100.0), got %.4f", c)
+	}
+
+	// 2) Pre-run top-up raises balance from 10 -> 110 only 45s (< 180s) before BeginRun.
+	store.RecordSample("topup@example.com", base, 10.0, true, 0, 0)
+	store.BeginRun("topup@example.com", base+45, 110.0, true)
+	store.RecordSample("topup@example.com", base+105, 109.2, true, 3.6, 1)
+	snapTopup := store.CurrentRunSnapshot("topup@example.com")
+	if c, _ := asFloat(snapTopup["consumed"]); !almostEqualCU(c, 0.8, 1e-4) {
+		t.Fatalf("expected consumed=0.80 anchored to start_balance=110.0, got %.4f", c)
+	}
+	if tp, _ := asFloat(snapTopup["topup"]); !almostEqualCU(tp, 0.0, 1e-4) {
+		t.Fatalf("expected pre-run top-up excluded from current run topup, got %.4f", tp)
 	}
 }

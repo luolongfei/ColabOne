@@ -24,8 +24,9 @@ from typing import Any
 
 
 def emit_progress(pct: float, msg: str) -> None:
-    clamped = max(0.0, min(100.0, float(pct)))
-    print(f"COLABONE_PROGRESS {clamped:.1f} {msg}", flush=True)
+    clamped = round(max(0.0, min(100.0, float(pct))), 1)
+    payload = json.dumps({"progress": clamped, "message": str(msg or "")}, ensure_ascii=False)
+    print(f"COLABONE_PROGRESS:{payload}", flush=True)
 
 
 def release_cuda() -> None:
@@ -250,7 +251,12 @@ def _run_sam_audio_text_or_visual(job: dict[str, Any]) -> dict[str, Any]:
             if visual_prompt.get("text_hint"):
                 req_prompt["text"] = str(visual_prompt["text_hint"])
             if visual_prompt.get("box"):
-                req_prompt["box"] = visual_prompt["box"]
+                x1, y1, x2, y2 = [float(v) for v in visual_prompt["box"]]
+                cx = (x1 + x2) * 0.5
+                cy = (y1 + y2) * 0.5
+                bw = max(0.01, x2 - x1)
+                bh = max(0.01, y2 - y1)
+                req_prompt["box"] = [cx, cy, bw, bh]
             if visual_prompt.get("points"):
                 req_prompt["points"] = [[float(p["x"]), float(p["y"])] for p in visual_prompt["points"]]
                 req_prompt["point_labels"] = [int(p.get("label", 1)) for p in visual_prompt["points"]]
@@ -433,7 +439,15 @@ def _run_sam_audio_text_or_visual(job: dict[str, Any]) -> dict[str, Any]:
         "--output",
         str(target_wav),
     ]
-    proc = subprocess.run(cmd, cwd=str(flowsep_dir), capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(flowsep_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+        stdin=subprocess.DEVNULL,
+        timeout=1800,
+    )
     if proc.returncode != 0 or not target_wav.is_file():
         raise RuntimeError(f"FlowSep 推理失败：{(proc.stderr or proc.stdout)[-400:]}")
     emit_progress(100, "FlowSep 文本抠音完成")

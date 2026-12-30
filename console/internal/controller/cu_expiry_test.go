@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -672,4 +673,67 @@ func TestColabOneCUExpiryNotificationsNotBurnedWhenDisabledOrFocused(t *testing.
 		defer sentMu.Unlock()
 		return len(sent) == 1
 	}, "deferred CU expiry notification once unfocused")
+}
+
+func TestClearCUPlanWithoutClearLotsDemotesCalibratedPlanLots(t *testing.T) {
+	dir := t.TempDir()
+	nowSec := int64(1763856000)
+	store := NewColabOneCUUsageStore(dir, func() float64 { return float64(nowSec) })
+	email := "demote@example.com"
+	bal := 180.0
+
+	if _, err := store.SaveCUPlan(email, ColabOneCUPlanPresetColabPro, 100.0, "2025-11-01", true, 90, &bal, "UTC", nil); err != nil {
+		t.Fatalf("SaveCUPlan failed: %v", err)
+	}
+	store.mu.Lock()
+	acct := store.accounts[colabOneCUAccountKey(email)]
+	acct.GrantLots = []ColabOneCUGrantLot{
+		{
+			ID:          "plan:2025-11-01",
+			Source:      ColabOneCUGrantSourcePlanConfirmed,
+			GrantDate:   "2025-11-01",
+			ExpiresDate: "2026-01-30",
+			GrantTS:     nowSec - 10*86400,
+			Amount:      100.0,
+			CycleDate:   "2025-11-01",
+			Confirmed:   true,
+			Calibrated:  true,
+		},
+		{
+			ID:          "plan:2025-10-01",
+			Source:      ColabOneCUGrantSourcePlanBackfill,
+			GrantDate:   "2025-10-01",
+			ExpiresDate: "2025-12-30",
+			GrantTS:     nowSec - 40*86400,
+			Amount:      100.0,
+			CycleDate:   "2025-10-01",
+			Confirmed:   false,
+			Calibrated:  false,
+		},
+		{
+			ID:          "plan:2025-09-01",
+			Source:      ColabOneCUGrantSourcePlanConfirmed,
+			GrantDate:   "2025-09-01",
+			ExpiresDate: "2025-11-30",
+			GrantTS:     nowSec - 70*86400,
+			Amount:      100.0,
+			CycleDate:   "2025-09-01",
+			Calibrated:  true,
+			Dismissed:   true,
+		},
+	}
+	store.mu.Unlock()
+
+	if _, err := store.ClearCUPlan(email, false, &bal, "UTC", nil); err != nil {
+		t.Fatalf("ClearCUPlan(clearLots=false) failed: %v", err)
+	}
+	store.mu.Lock()
+	lots := append([]ColabOneCUGrantLot(nil), store.accounts[colabOneCUAccountKey(email)].GrantLots...)
+	store.mu.Unlock()
+	if len(lots) != 1 {
+		t.Fatalf("expected exactly 1 demoted calibrated lot preserved, got %#v", lots)
+	}
+	if !strings.HasPrefix(lots[0].ID, "topup:") || lots[0].Source != ColabOneCUGrantSourceDetectedTopup || lots[0].Calibrated || lots[0].CycleDate != "" {
+		t.Fatalf("unexpected demoted lot metadata: %#v", lots[0])
+	}
 }

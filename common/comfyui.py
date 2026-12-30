@@ -1964,7 +1964,7 @@ class ColabOneAudioExtractUploadChunkRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     upload_id: str = Field(pattern=r"^[a-f0-9]{16,64}$")
     offset: int = Field(ge=0, le=MAX_MEDIA_EXTRACT_INPUT_BYTES)
-    data: str = Field(min_length=1)
+    data: str = Field(min_length=1, max_length=9 * 1024 * 1024)
 
 
 class ColabOneAudioExtractUploadFinishRequest(BaseModel):
@@ -1998,14 +1998,19 @@ class ColabOneAudioExtractProbeRequest(BaseModel):
 
 
 class ColabOneAudioExtractSam3PreviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     media_input_id: str = Field(pattern=r"^[a-f0-9]{16,64}$")
     frame_sec: float = Field(default=0.0, ge=0.0, le=86400.0)
     points: list[ColabOneAudioExtractPoint] = Field(default_factory=list, max_length=32)
     box: list[float] | None = Field(default=None, min_length=4, max_length=4)
     text_hint: str = Field(default="", max_length=240)
-    hf_token: str = Field(default="", max_length=512)
+    hf_token: str = Field(default="", max_length=512, repr=False)
     task_id: str = Field(default="", max_length=64)
+
+    @field_validator("hf_token")
+    @classmethod
+    def _valid_hf_token(cls, val: str) -> str:
+        return validate_colabone_hf_token(val)
 
     @field_validator("box")
     @classmethod

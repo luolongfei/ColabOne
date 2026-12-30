@@ -14,9 +14,11 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,6 +29,8 @@ const (
 	colabOneLocalOutputsMaxItems         = 240
 	colabOneLocalOutputsMaxFileSize      = 64 * 1024 * 1024
 	colabOneLocalOutputsMaxVideoFileSize = 2 * 1024 * 1024 * 1024
+	colabOneDriveResumableThresholdBytes = 8 * 1024 * 1024
+	colabOneDriveResumableChunkBytes     = 8 * 1024 * 1024
 )
 
 func colabOneLocalOutputMaxFileSizeForExt(ext string) int64 {
@@ -797,6 +801,130 @@ func (c *ColabOneController) driveUploadMultipartFile(
 	return &uploaded, nil
 }
 
+func (c *ColabOneController) driveUploadResumableFile(
+	ctx context.Context,
+	token, quotaProject, parentID, filename, mimeType string,
+	file *os.File,
+	fileSize int64,
+) (*driveAPIFile, error) {
+	if file == nil || fileSize <= 0 {
+		return nil, errors.New("待上传文件无效")
+	}
+	reqCtx, cancelReq := c.withRootContext(ctx)
+	defer cancelReq()
+
+	initURL := c.driveUploadBase() + "/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink"
+	initParsed, err := url.Parse(initURL)
+	if err != nil {
+		return nil, err
+	}
+	metaJSON, err := json.Marshal(map[string]any{
+		"name":     filename,
+		"parents":  []string{parentID},
+		"mimeType": mimeType,
+	})
+	if err != nil {
+		return nil, err
+	}
+	initReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, initURL, bytes.NewReader(metaJSON))
+	if err != nil {
+		return nil, err
+	}
+	initReq.Header.Set("Authorization", "Bearer "+token)
+	if quotaProject != "" {
+		initReq.Header.Set("X-Goog-User-Project", quotaProject)
+	}
+	initReq.Header.Set("Content-Type", "application/json; charset=UTF-8")
+	initReq.Header.Set("X-Upload-Content-Type", mimeType)
+	initReq.Header.Set("X-Upload-Content-Length", strconv.FormatInt(fileSize, 10))
+
+	initResp, err := c.driveClient().Do(initReq)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(initResp.Body, 1<<20))
+	_ = initResp.Body.Close()
+	if initResp.StatusCode < 200 || initResp.StatusCode >= 300 {
+		return nil, &ColabOneHTTPError{
+			StatusCode: initResp.StatusCode,
+			Message:    fmt.Sprintf("初始化 Google 云盘断点续传失败（HTTP %d）", initResp.StatusCode),
+		}
+	}
+	rawLoc := strings.TrimSpace(initResp.Header.Get("Location"))
+	if rawLoc == "" {
+		return nil, errors.New("Google 云盘断点续传未返回上传会话地址")
+	}
+	locParsed, err := url.Parse(rawLoc)
+	if err != nil {
+		return nil, errors.New("Google 云盘断点续传会话地址无效")
+	}
+	resolvedLoc := initParsed.ResolveReference(locParsed)
+	if !strings.EqualFold(resolvedLoc.Scheme, initParsed.Scheme) || !strings.EqualFold(resolvedLoc.Host, initParsed.Host) {
+		return nil, errors.New("Google 云盘断点续传会话地址来源异常")
+	}
+	sessionURL := resolvedLoc.String()
+
+	streamClient := c.driveStreamClient()
+	for offset := int64(0); offset < fileSize; {
+		if err := reqCtx.Err(); err != nil {
+			return nil, err
+		}
+		chunkLen := int64(colabOneDriveResumableChunkBytes)
+		if offset+chunkLen > fileSize {
+			chunkLen = fileSize - offset
+		}
+		chunkEnd := offset + chunkLen - 1
+		isFinal := offset+chunkLen >= fileSize
+
+		sr := io.NewSectionReader(file, offset, chunkLen)
+		putReq, err := http.NewRequestWithContext(reqCtx, http.MethodPut, sessionURL, sr)
+		if err != nil {
+			return nil, err
+		}
+		putReq.ContentLength = chunkLen
+		putReq.Header.Set("Authorization", "Bearer "+token)
+		if quotaProject != "" {
+			putReq.Header.Set("X-Goog-User-Project", quotaProject)
+		}
+		putReq.Header.Set("Content-Type", mimeType)
+		putReq.Header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, chunkEnd, fileSize))
+
+		putResp, err := streamClient.Do(putReq)
+		if err != nil {
+			return nil, err
+		}
+		respBody, readErr := io.ReadAll(io.LimitReader(putResp.Body, 2<<20))
+		_ = putResp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if putResp.StatusCode == http.StatusPermanentRedirect {
+			// HTTP 308 Resume Incomplete: chunk accepted, continue to next chunk.
+			if isFinal {
+				return nil, errors.New("Google 云盘断点续传在最后一片未完成提交")
+			}
+			offset += chunkLen
+			continue
+		}
+		if putResp.StatusCode >= 200 && putResp.StatusCode < 300 {
+			var uploaded driveAPIFile
+			if err := json.Unmarshal(respBody, &uploaded); err != nil {
+				return nil, err
+			}
+			uploaded.ID = sanitizeDriveFileID(uploaded.ID)
+			if uploaded.ID == "" {
+				return nil, errors.New("上传至 Google 云盘未返回有效文件 ID")
+			}
+			return &uploaded, nil
+		}
+		return nil, &ColabOneHTTPError{
+			StatusCode: putResp.StatusCode,
+			Message:    fmt.Sprintf("上传文件分片至 Google 云盘失败（HTTP %d）", putResp.StatusCode),
+		}
+	}
+	return nil, errors.New("上传至 Google 云盘未完成")
+}
+
 func (c *ColabOneController) driveDownloadFileBytes(ctx context.Context, token, quotaProject, fileID string, maxBytes int64) ([]byte, error) {
 	cleanID := sanitizeDriveFileID(fileID)
 	if cleanID == "" {
@@ -899,10 +1027,24 @@ func (c *ColabOneController) exportLocalAPIOutputToDriveForAccount(
 		return nil, err
 	}
 	filePath := filepath.Join(c.localOutputsDir(), rec.ID+"."+rec.Extension)
-	rawBytes, _, err := readRegularFileBounded(filePath, colabOneLocalOutputsMaxFileSize)
-	if err != nil || len(rawBytes) == 0 {
+	maxAllowedSize := colabOneLocalOutputMaxFileSizeForExt(rec.Extension)
+	if !isSafeCacheDir(c.directory) || !isSafeCacheDir(c.localOutputsDir()) || !isSafeCacheFileTarget(filePath) {
 		return nil, errors.New("读取本地作品文件失败")
 	}
+	lfi, lstatErr := os.Lstat(filePath)
+	if lstatErr != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() || lfi.Size() <= 0 || lfi.Size() > maxAllowedSize {
+		return nil, errors.New("读取本地作品文件失败")
+	}
+	file, openErr := os.Open(filePath)
+	if openErr != nil {
+		return nil, errors.New("读取本地作品文件失败")
+	}
+	defer file.Close()
+	ffi, fstatErr := file.Stat()
+	if fstatErr != nil || !ffi.Mode().IsRegular() || !os.SameFile(lfi, ffi) || ffi.Size() <= 0 || ffi.Size() > maxAllowedSize {
+		return nil, errors.New("读取本地作品文件失败")
+	}
+	fileSize := ffi.Size()
 
 	rootID, err := c.driveEnsureChildFolder(ctx, token, quotaProject, "root", colabOneDriveFolderName)
 	if err != nil {
@@ -915,7 +1057,16 @@ func (c *ColabOneController) exportLocalAPIOutputToDriveForAccount(
 	if err := checkAccount(); err != nil {
 		return nil, err
 	}
-	uploaded, err := c.driveUploadMultipartFile(ctx, token, quotaProject, outputsID, rec.Filename, rec.Mime, rawBytes)
+	var uploaded *driveAPIFile
+	if fileSize > colabOneDriveResumableThresholdBytes {
+		uploaded, err = c.driveUploadResumableFile(ctx, token, quotaProject, outputsID, rec.Filename, rec.Mime, file, fileSize)
+	} else {
+		rawBytes, readErr := io.ReadAll(io.LimitReader(file, fileSize+1))
+		if readErr != nil || int64(len(rawBytes)) != fileSize {
+			return nil, errors.New("读取本地作品文件失败")
+		}
+		uploaded, err = c.driveUploadMultipartFile(ctx, token, quotaProject, outputsID, rec.Filename, rec.Mime, rawBytes)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -3,10 +3,12 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // colabOneDetectOSLocale returns the active OS locale tag from POSIX locale
@@ -21,7 +23,10 @@ func colabOneDetectOSLocale() string {
 		}
 	}
 	if runtime.GOOS == "darwin" {
-		if out, err := exec.Command("defaults", "read", "-g", "AppleLanguages").Output(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		out, err := exec.CommandContext(ctx, "/usr/bin/defaults", "read", "-g", "AppleLanguages").Output()
+		cancel()
+		if err == nil {
 			first := ""
 			for _, line := range strings.Split(string(out), "\n") {
 				trimmed := strings.Trim(strings.TrimSpace(line), `",() `)

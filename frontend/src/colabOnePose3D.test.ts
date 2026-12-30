@@ -34,6 +34,7 @@ import {
   isColabOnePediatricPose3DBodyType,
   mirrorColabOnePose3DState,
   normalizeColabOnePose3DBodyType,
+  normalizeColabOnePose3DExportCamera,
   normalizeColabOnePose3DState,
   resolveColabOnePose3DAspect,
   resolveColabOnePose3DBodyTypeForAudience,
@@ -1085,5 +1086,35 @@ describe("ColabOne 3D Articulated Mannequin Pose Engine", () => {
     } finally {
       rig.dispose();
     }
+  });
+
+  it("normalizes narrow-viewport export camera FOV/distance and infers detail view using FOV-normalized distance", () => {
+    // Wide desktop stage (>= target aspect): camera remains unchanged.
+    const base = createDefaultColabOnePose3DState("female");
+    const wideCam = normalizeColabOnePose3DExportCamera(base.camera, 1.33, 0.75);
+    expect(wideCam).toEqual(base.camera);
+
+    // Narrow 9:16 mobile stage exporting 3:4 (heightFraction = 0.75): narrows FOV from 34 deg to ~25.81 deg.
+    const mobile3x4 = normalizeColabOnePose3DExportCamera(base.camera, 9 / 16, 3 / 4);
+    expect(mobile3x4.fov).toBeLessThan(26.5);
+    expect(mobile3x4.fov).toBeGreaterThan(25.0);
+    expect(mobile3x4.distance).toBe(base.camera.distance);
+
+    // Narrow 9:16 mobile stage exporting 1:1 (heightFraction = 0.5625): raw export FOV (~19.5 deg) clamps to 20 deg
+    // and folds the remaining zoom factor cleanly into distance so projected framing height stays exact.
+    const mobile1x1 = normalizeColabOnePose3DExportCamera(base.camera, 9 / 16, 1.0);
+    expect(mobile1x1.fov).toBe(20);
+    expect(mobile1x1.distance).toBeLessThan(base.camera.distance);
+    const expectedTan = Math.tan((base.camera.fov * Math.PI) / 360) * (9 / 16);
+    const actualScale =
+      mobile1x1.distance * Math.tan((mobile1x1.fov * Math.PI) / 360);
+    expect(actualScale).toBeCloseTo(base.camera.distance * expectedTan, 2);
+
+    // inferColabOnePose3DView must account for narrow FOV (not just raw distance).
+    const narrowClose = createDefaultColabOnePose3DState("female");
+    narrowClose.camera.distance = 2.6; // > 1.68 * 1.18 (1.98) at 34 deg, but < 1.98 when FOV = 20 deg!
+    narrowClose.camera.fov = 20;
+    expect(inferColabOnePose3DView(narrowClose)).toBe("detail");
+    expect(describeColabOnePose3DState(narrowClose, 1.0)).not.toMatch(/^Full-body /);
   });
 });

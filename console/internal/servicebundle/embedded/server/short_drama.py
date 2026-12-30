@@ -1058,10 +1058,19 @@ class ColabOneShortDramaRunner:
             # every video cut by ~21 ms, so seeking to a shot shows the previous
             # take's last frame. Retain the zero-based video clock and trim padding.
             duration = sum(shot.duration_seconds for shot in spec.shots)
+            # sr1080 shots come from ComfyUI SaveVideo (PyAV libx264 default preset) whereas
+            # title/credit cards come from FFmpeg _edit_clip (-preset fast), producing different
+            # H.264 SPS/PPS. Re-encode on mixed sr1080+card concat so clean_master avcC stays valid.
+            has_mixed_sr_cards = spec.delivery == "sr1080" and any(shot.kind == "card" for shot in spec.shots)
+            video_args = (
+                ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "fast", "-crf", "16"]
+                if has_mixed_sr_cards
+                else ["-c:v", "copy"]
+            )
             _run_ffmpeg_command([
                 ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
                 "-copyts", "-f", "concat", "-safe", "1", "-i", str(manifest), "-t", str(duration),
-                "-c:v", "copy", "-af", "aresample=48000:async=1:first_pts=0:min_hard_comp=0.001,apad",
+                *video_args, "-af", "aresample=48000:async=1:first_pts=0:min_hard_comp=0.001,apad",
                 "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(result),
             ], task, work / "edit.log")
             task.check()

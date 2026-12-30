@@ -56,6 +56,8 @@ const configured = ref<boolean>();
 const saving = ref(false);
 const showSecret = ref(false);
 const error = ref("");
+let configGen = 0;
+let backdropPressed = false;
 const ready = computed(
   () =>
     !props.disabled &&
@@ -77,8 +79,10 @@ async function configure(action: "status" | "save" | "remove") {
     error.value = "请输入有效的 API Key，密钥中不能有空格。";
     return;
   }
+  const gen = ++configGen;
   saving.value = true;
   if (secret.value) secret.value.value = "";
+  showSecret.value = false;
   try {
     const status = await colabOneCommand<{
       configured: boolean;
@@ -89,6 +93,7 @@ async function configure(action: "status" | "save" | "remove") {
         : "short_drama.h3_configure",
       action === "status" ? {} : { region: region.value, api_key: key },
     );
+    if (gen !== configGen || !paid.value) return;
     if (
       typeof status?.configured !== "boolean" ||
       !["cn", "global"].includes(status.region)
@@ -97,18 +102,40 @@ async function configure(action: "status" | "save" | "remove") {
     region.value = status.region;
     configured.value = status.configured;
   } catch {
+    if (gen !== configGen || !paid.value) return;
     // Never echo a bridge error containing the request or its credentials.
     configured.value = undefined;
     error.value = "无法确认本机密钥状态，请检查桌面端版本和密钥后重试。";
   } finally {
-    saving.value = false;
+    if (gen === configGen) saving.value = false;
   }
+}
+function onSecretEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
+  event.stopPropagation();
+  event.preventDefault();
+  void configure("save");
+}
+function onDialogPointerdown(event: PointerEvent) {
+  backdropPressed = event.target === event.currentTarget;
+}
+function onDialogClick(event: MouseEvent) {
+  const shouldClose = backdropPressed && event.target === event.currentTarget;
+  backdropPressed = false;
+  if (shouldClose) confirmation.value?.close();
 }
 watch(
   paid,
   (active) => {
     confirmation.value?.close();
-    if (active) void configure("status");
+    showSecret.value = false;
+    error.value = "";
+    if (active) {
+      void configure("status");
+    } else {
+      configGen += 1;
+      saving.value = false;
+    }
   },
   { immediate: true },
 );
@@ -196,7 +223,7 @@ defineExpose({ ready, request });
               placeholder="MiniMax API Key"
               spellcheck="false"
               :disabled="saving || disabled"
-              @keydown.enter.stop.prevent="configure('save')"
+              @keydown.enter="onSecretEnter"
             />
             <button
               type="button"
@@ -205,8 +232,8 @@ defineExpose({ ready, request });
               :title="showSecret ? '隐藏密钥' : '显示密钥'"
               @click="showSecret = !showSecret"
             >
-              <PhEyeSlash v-if="showSecret" :size="15" />
-              <PhEye v-else :size="15" />
+              <PhEye v-if="showSecret" :size="15" />
+              <PhEyeSlash v-else :size="15" />
             </button>
           </div>
           <button
@@ -241,7 +268,8 @@ defineExpose({ ready, request });
         aria-modal="true"
         aria-labelledby="co-confirm-h3"
         @cancel.stop
-        @click.self="confirmation?.close()"
+        @pointerdown="onDialogPointerdown"
+        @click="onDialogClick"
       >
         <div class="co-stack">
           <h3 id="co-confirm-h3">确认本次使用 MiniMax 付费再生成？</h3>

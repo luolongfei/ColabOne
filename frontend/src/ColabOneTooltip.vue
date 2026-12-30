@@ -105,7 +105,6 @@ const forwardedAttrs = computed(() => {
   const {
     class: attrClass,
     onTouchstart,
-    onTouchstartPassive,
     onContextmenu,
     ...rest
   } = attrs as Record<string, unknown>;
@@ -117,7 +116,6 @@ const forwardedAttrs = computed(() => {
     onTouchstart: (event: TouchEvent) => {
       onTriggerTouchStart(event);
       invokeForwardedHandler(onTouchstart, event);
-      invokeForwardedHandler(onTouchstartPassive, event);
     },
     onContextmenu: (event: MouseEvent) => {
       onTriggerContextMenu(event);

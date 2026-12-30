@@ -68,6 +68,7 @@ import {
 } from "./colabOneImageGestures";
 import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import { isColabOneInspectOutput } from "./colabOneOutputGallery";
+import { teardownColabOneVideoElement } from "./colabOneVideoPlayer";
 import { formatOutputSize } from "./comfyui";
 import { t, tb } from "./i18n";
 
@@ -149,6 +150,7 @@ const emit = defineEmits<{
     audience: string,
   ];
   "open-ai-provider-config": [providerId: "openai" | "volcengine"];
+  "after-close": [];
 }>();
 
 const MIN_ZOOM = COLABONE_IMAGE_MIN_ZOOM;
@@ -170,6 +172,7 @@ const immersiveChromeHidden = ref(false);
 
 const modalRootRef = ref<HTMLElement | null>(null);
 const stageRef = ref<HTMLElement | null>(null);
+const imageWrapRef = ref<HTMLElement | null>(null);
 const stageImageRef = ref<HTMLImageElement | null>(null);
 const filmstripRef = ref<HTMLElement | null>(null);
 const thumbElements = new Map<string, HTMLElement>();
@@ -195,6 +198,10 @@ function prefersReducedMotion(): boolean {
 
 const gesture = createColabOneStageGestureController({
   getStageRect: () => stageRef.value?.getBoundingClientRect() ?? null,
+  getContentRect: () =>
+    imageWrapRef.value?.getBoundingClientRect() ??
+    stageRef.value?.getBoundingClientRect() ??
+    null,
   getImageSize: () => ({
     width: stageImageRef.value?.offsetWidth || 0,
     height: stageImageRef.value?.offsetHeight || 0,
@@ -483,12 +490,20 @@ function setThumbRef(id: string, el: unknown) {
   }
 }
 
-function pauseStageMedia() {
+function pauseStageMedia(teardown = false) {
   const root = stageRef.value;
   if (!root) return;
   root.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
+    if (teardown && el instanceof HTMLVideoElement) {
+      teardownColabOneVideoElement(el);
+      return;
+    }
     try {
       el.pause();
+      if (teardown) {
+        el.removeAttribute("src");
+        el.load();
+      }
     } catch {
       // Ignore media elements not yet initialized.
     }
@@ -567,6 +582,9 @@ function onStageImageLoad(event: Event) {
   naturalHeight.value = img.naturalHeight || 0;
   stageImageLoaded.value = true;
   stageImageError.value = false;
+  if (props.open && viewMode.value === "stage" && zoom.value > 1) {
+    gesture.clampCurrentPan();
+  }
 }
 
 function onStageImageError(item: ColabOneGalleryModalItem) {
@@ -666,6 +684,7 @@ function selectIndex(idx: number, switchToStage = false) {
   if (normalized !== activeIndex.value) {
     pauseStageMedia();
     deleteConfirmOpen.value = false;
+    refineHandsPopoverOpen.value = false;
     activeIndex.value = normalized;
     naturalWidth.value = 0;
     naturalHeight.value = 0;
@@ -769,17 +788,28 @@ function isArrowKeyControlTarget(target: EventTarget | null): boolean {
   );
 }
 
+function hasActiveFullscreen(): boolean {
+  if (typeof document === "undefined") return false;
+  const doc = document as Document & {
+    webkitFullscreenElement?: Element | null;
+  };
+  return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (!props.open) return;
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.key === "Escape" && refineHandsPopoverOpen.value) {
     event.preventDefault();
+    event.stopImmediatePropagation();
     refineHandsPopoverOpen.value = false;
     return;
   }
   if (event.key === "Escape" && deleteConfirmOpen.value) {
     if (!isActiveItemDeleting.value) {
       event.preventDefault();
+      event.stopImmediatePropagation();
       deleteConfirmOpen.value = false;
     }
     return;
@@ -794,7 +824,9 @@ function onKeydown(event: KeyboardEvent) {
   }
 
   if (event.key === "Escape") {
+    if (hasActiveFullscreen()) return;
     event.preventDefault();
+    event.stopImmediatePropagation();
     emit("close");
     return;
   }
@@ -830,14 +862,14 @@ function onKeydown(event: KeyboardEvent) {
 function bindKeyboard() {
   if (keyboardBound || typeof window === "undefined") return;
   keyboardBound = true;
-  window.addEventListener("keydown", onKeydown);
+  window.addEventListener("keydown", onKeydown, true);
   window.addEventListener("resize", onWindowResize, { passive: true });
 }
 
 function unbindKeyboard() {
   if (!keyboardBound || typeof window === "undefined") return;
   keyboardBound = false;
-  window.removeEventListener("keydown", onKeydown);
+  window.removeEventListener("keydown", onKeydown, true);
   window.removeEventListener("resize", onWindowResize);
 }
 
@@ -908,7 +940,7 @@ watch(
       lastEmittedActiveId = "";
       immersiveChromeHidden.value = false;
       stageImageError.value = false;
-      pauseStageMedia();
+      pauseStageMedia(true);
       deleteConfirmOpen.value = false;
       refineHandsPopoverOpen.value = false;
       pendingInitialItemId.value = "";
@@ -1056,6 +1088,7 @@ watch(
       activeIndex.value = nextList.length - 1;
     }
     deleteConfirmOpen.value = false;
+    refineHandsPopoverOpen.value = false;
     naturalWidth.value = 0;
     naturalHeight.value = 0;
     stageImageLoaded.value = false;
@@ -1098,6 +1131,7 @@ watch(viewMode, (mode) => {
   if (mode === "grid") {
     pauseStageMedia();
     deleteConfirmOpen.value = false;
+    refineHandsPopoverOpen.value = false;
     resetZoom();
     requestActiveAndNeighborMedia();
   } else {
@@ -1106,8 +1140,12 @@ watch(viewMode, (mode) => {
   }
 });
 
+function handleAfterClose() {
+  emit("after-close");
+}
+
 onBeforeUnmount(() => {
-  pauseStageMedia();
+  pauseStageMedia(true);
   unbindKeyboard();
   unbindOverlayBack();
   syncModalMaskOpacity(null);
@@ -1123,6 +1161,8 @@ onBeforeUnmount(() => {
     :closable="false"
     :z-index="1060"
     :keyboard="false"
+    :destroy-on-close="true"
+    :after-close="handleAfterClose"
     :mask-closable="!isActiveItemDeleting"
     centered
     width="94vw"
@@ -1130,6 +1170,7 @@ onBeforeUnmount(() => {
     @cancel="!isActiveItemDeleting && emit('close')"
   >
     <div
+      v-if="open"
       ref="modalRootRef"
       class="co-gal-modal"
       :class="{
@@ -1591,6 +1632,7 @@ onBeforeUnmount(() => {
             <!-- Interactive Zoomable Image -->
             <div
               v-else-if="activeItem.kind === 'image'"
+              ref="imageWrapRef"
               class="co-gal-image-wrap"
               :class="{
                 'is-zoomed': zoom > 1,

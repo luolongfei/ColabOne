@@ -196,3 +196,91 @@ func TestColabOneFullscreenIsSessionOnlyForMain(t *testing.T) {
 	check(store)
 	check(open())
 }
+
+func TestColabOneWindowStateStoreSkipsSyntheticFirstMaximizeBoundsForMain(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "window-state.json")
+	store := newColabOneWindowStateStore(func() (string, error) { return statePath, nil })
+
+	// First-launch maximize/fullscreen without any prior normal bounds must NOT persist synthetic (0, 0).
+	if err := store.RecordLive("main", mygo.WindowState{
+		Width:     defaultMainWidth,
+		Height:    defaultMainHeight,
+		Maximized: true,
+	}); err != nil {
+		t.Fatalf("RecordLive first maximize error: %v", err)
+	}
+	if err := store.RecordLive("main", mygo.WindowState{
+		Width:      defaultMainWidth,
+		Height:     defaultMainHeight,
+		FullScreen: true,
+	}); err != nil {
+		t.Fatalf("RecordLive first fullscreen error: %v", err)
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("expected synthetic first maximize/fullscreen not to write state file, stat err=%v", err)
+	}
+	loaded, err := store.LoadWindowStates()
+	if err != nil {
+		t.Fatalf("LoadWindowStates error: %v", err)
+	}
+	if len(loaded) != 0 {
+		t.Fatalf("expected empty window states, got %+v", loaded)
+	}
+
+	// Once real normal bounds are recorded, they persist cleanly.
+	normal := mygo.WindowState{X: 180, Y: 95, Width: 1300, Height: 840}
+	if err := store.RecordLive("main", normal); err != nil {
+		t.Fatalf("RecordLive normal error: %v", err)
+	}
+	reloaded := newColabOneWindowStateStore(func() (string, error) { return statePath, nil })
+	loaded2, err := reloaded.LoadWindowStates()
+	if err != nil {
+		t.Fatalf("LoadWindowStates after normal error: %v", err)
+	}
+	if loaded2["main"] != normal {
+		t.Fatalf("loaded normal state = %+v, want %+v", loaded2["main"], normal)
+	}
+}
+
+func TestColabOneWindowStateStoreScalesHiDPIPixelsOnMinClamp(t *testing.T) {
+	store := newColabOneWindowStateStore(func() (string, error) {
+		return filepath.Join(t.TempDir(), "window-state.json"), nil
+	})
+
+	// 200% DPI legacy state smaller than mainMinWidth x mainMinHeight scales PixelWidth/PixelHeight proportionally.
+	hiDPI := mygo.WindowState{
+		X:           100,
+		Y:           120,
+		Width:       800,
+		Height:      500,
+		PixelX:      200,
+		PixelY:      240,
+		PixelWidth:  1600,
+		PixelHeight: 1000,
+	}
+	got := store.sanitize("main", hiDPI)
+	if got.Width != mainMinWidth || got.Height != mainMinHeight {
+		t.Fatalf("clamped DIP size = %dx%d, want %dx%d", got.Width, got.Height, mainMinWidth, mainMinHeight)
+	}
+	wantPW := mainMinWidth * 2
+	wantPH := mainMinHeight * 2
+	if got.PixelWidth != wantPW || got.PixelHeight != wantPH {
+		t.Fatalf("scaled 200%% DPI pixel size = %dx%d, want %dx%d", got.PixelWidth, got.PixelHeight, wantPW, wantPH)
+	}
+
+	// Partial/invalid pixel dimensions are cleared rather than left inconsistent.
+	partial := mygo.WindowState{
+		X:           100,
+		Y:           120,
+		Width:       800,
+		Height:      500,
+		PixelX:      200,
+		PixelY:      240,
+		PixelWidth:  1600,
+		PixelHeight: 0,
+	}
+	gotPartial := store.sanitize("main", partial)
+	if gotPartial.PixelX != 0 || gotPartial.PixelY != 0 || gotPartial.PixelWidth != 0 || gotPartial.PixelHeight != 0 {
+		t.Fatalf("expected invalid partial Pixel* cleared, got %+v", gotPartial)
+	}
+}

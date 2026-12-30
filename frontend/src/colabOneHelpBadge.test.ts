@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRenderer, h, nextTick, reactive, ssrContextKey, type Component } from "vue";
 import ColabOneHelpBadge from "./ColabOneHelpBadge.vue";
+import { setColabOneLocale } from "./i18n";
 
 vi.mock("ant-design-vue", () => ({ Popover: {} }));
 vi.mock("@phosphor-icons/vue", () => ({ PhQuestion: {} }));
@@ -39,13 +40,30 @@ async function readLocalSource(relPath: string): Promise<string> {
 }
 
 describe("ColabOneHelpBadge & Anime Studio self-review regressions", () => {
+  afterEach(() => {
+    setColabOneLocale("zh-CN", { persist: false, syncNative: false });
+  });
+
   it("resolves accessible aria labels and avoids double-toggling popover open state", async () => {
     const { state, props, unmount } = mountSetupState(ColabOneHelpBadge, {
       title: "2D 画风怎么选？",
-      ariaLabel: "",
     });
     expect(state.open).toBe(false);
     expect(state.resolvedAria).toBe("了解「2D 画风怎么选？」");
+    expect(state.itemSeparator).toBe("：");
+
+    setColabOneLocale("en-US", { persist: false, syncNative: false });
+    await nextTick();
+    expect(state.resolvedAria).toBe("About 2D 画风怎么选？");
+    expect(state.itemSeparator).toBe(": ");
+
+    props.title = "";
+    await nextTick();
+    expect(state.resolvedAria).toBe("View help details");
+
+    setColabOneLocale("ko-KR", { persist: false, syncNative: false });
+    await nextTick();
+    expect(state.itemSeparator).toBe(": ");
 
     props.ariaLabel = "自定义说明";
     await nextTick();
@@ -56,6 +74,8 @@ describe("ColabOneHelpBadge & Anime Studio self-review regressions", () => {
     expect(badgeSrc).toContain(`:trigger="['hover', 'click']"`);
     expect(badgeSrc).toContain(`:destroy-tooltip-on-hide="true"`);
     expect(badgeSrc).toContain(`@click.prevent.stop`);
+    expect(badgeSrc).toContain(`:aria-expanded="open"`);
+    expect(badgeSrc).toContain(`aria-haspopup="dialog"`);
     expect(badgeSrc).not.toContain(`open = !open`);
   });
 

@@ -1929,7 +1929,7 @@ def test_longcat_avatar_15_catalog_and_pipeline_frame_cap(
     assert infinitetalk.pipeline.default_tts_engine == "moss_tts_v1_5"
 
     assert longcat.commercial_ok is False
-    assert longcat.license == "MIT / Apache-2.0"
+    assert longcat.license == "Multi-Model Non-Commercial / MIT / Apache-2.0"
     assert longcat.license_notice.strip() != ""
     assert longcat.min_vram_mib == 49152
     assert longcat.min_disk_mib == 79872

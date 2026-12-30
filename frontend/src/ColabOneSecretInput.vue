@@ -47,7 +47,7 @@ const props = withDefaults(
     placeholder: "",
     savedPlaceholder: "",
     maxlength: undefined,
-    autocomplete: "off",
+    autocomplete: "new-password",
     ariaLabel: undefined,
     loadSaved: undefined,
     extractSecret: undefined,
@@ -351,7 +351,14 @@ watch(
   () => props.value,
   (next, prev) => {
     if (prev && !next) {
-      hide();
+      const inputEl = resolveNativeInput();
+      const isFocused =
+        typeof document !== "undefined" &&
+        inputEl !== null &&
+        document.activeElement === inputEl;
+      if (!isFocused) {
+        hide();
+      }
     } else if (next && next !== prev && showingSaved.value) {
       revealSeq += 1;
       loadingSaved.value = false;

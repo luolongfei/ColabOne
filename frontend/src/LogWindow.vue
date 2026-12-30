@@ -178,7 +178,9 @@ function handleWebAuthRequired() {
 async function copy(text: string) {
   try {
     await colabOneWriteClipboard(text);
-    await navigator.clipboard?.writeText(text).catch(() => {});
+    if (isColabOneDesktopRuntime()) {
+      await navigator.clipboard?.writeText(text).catch(() => {});
+    }
     notify(t("common.copied"));
   } catch {
     try {

@@ -95,6 +95,19 @@ const visible = computed(() => {
 });
 
 watch(
+  filterTabs,
+  (tabs) => {
+    if (
+      sourceFilter.value !== "all" &&
+      !tabs.some((tab) => tab.id === sourceFilter.value)
+    ) {
+      sourceFilter.value = "all";
+    }
+  },
+  { immediate: true },
+);
+
+watch(
   () => props.entries.map((e) => e.role.id).join(","),
   () => {
     if (
@@ -127,6 +140,7 @@ function onDocClick(event: MouseEvent) {
 }
 
 function onDocKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key !== "Escape" || !openMenuId.value) return;
   if (document.querySelector("dialog[open]")) return;
   event.stopPropagation();

@@ -19,7 +19,7 @@ import {
   setColabOneDramaReviewStatus,
   type ColabOneDramaReviewState,
 } from "./colabOneDramaReviewStatus";
-import { formatOutputSize } from "./comfyui";
+import { formatOutputSize, outputBlobURL } from "./comfyui";
 import type { WorkflowOutput } from "./types";
 
 export interface ColabOneDramaReviewEntry {
@@ -71,6 +71,13 @@ const videoMeta = ref<ColabOneVideoMetadata | null>(null);
 const playerRef = ref<{ reload?: () => void } | null>(null);
 let loadController: AbortController | null = null;
 let keyboardBound = false;
+let activeObjectUrl = "";
+
+function revokeActiveObjectUrl() {
+  if (!activeObjectUrl) return;
+  URL.revokeObjectURL(activeObjectUrl);
+  activeObjectUrl = "";
+}
 
 function handleVideoMetadata(info: ColabOneVideoMetadata) {
   videoMeta.value = info;
@@ -137,10 +144,18 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 function onKeydown(event: KeyboardEvent) {
   if (!props.open || event.repeat || event.defaultPrevented) return;
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.ctrlKey || event.metaKey || event.altKey) return;
-  if (typeof document !== "undefined" && document.fullscreenElement) return;
+  const fsEl =
+    typeof document !== "undefined"
+      ? document.fullscreenElement ||
+        (document as Document & { webkitFullscreenElement?: Element | null })
+          .webkitFullscreenElement
+      : null;
+  if (fsEl) return;
   if (event.key === "Escape") {
     event.preventDefault();
+    event.stopImmediatePropagation();
     emit("close");
     return;
   }
@@ -186,6 +201,8 @@ function unbindKeyboard() {
   window.removeEventListener("keydown", onKeydown);
 }
 
+const hasReviewStatus = computed(() => Boolean(activeEntry.value?.reviewKey));
+
 async function resolveVideoUrl(
   output: WorkflowOutput | null,
   force = false,
@@ -206,6 +223,7 @@ async function resolveVideoUrl(
   mediaError.value = "";
   videoMeta.value = null;
   if (!props.open || !output) {
+    revokeActiveObjectUrl();
     loadedOutputId.value = "";
     mediaUrl.value = "";
     mediaLoading.value = false;
@@ -215,10 +233,25 @@ async function resolveVideoUrl(
   loadController = ac;
   loadedOutputId.value = output.id;
   mediaLoading.value = true;
+  revokeActiveObjectUrl();
   mediaUrl.value = "";
   try {
-    const url = await colabOneOutputPreviewURL(output.id, ac.signal);
+    let url = await colabOneOutputPreviewURL(output.id, ac.signal);
     if (ac.signal.aborted) return;
+    if (!url) {
+      const blobUrl = await outputBlobURL(output.id, ac.signal);
+      if (ac.signal.aborted) {
+        if (blobUrl.startsWith("blob:")) URL.revokeObjectURL(blobUrl);
+        return;
+      }
+      if (blobUrl.startsWith("blob:")) activeObjectUrl = blobUrl;
+      url = blobUrl;
+    }
+    if (!url) {
+      loadedOutputId.value = "";
+      mediaError.value = "暂无可用的视频播放地址，请稍后重试。";
+      return;
+    }
     mediaUrl.value = url;
     if (url && url === prevUrl) {
       await nextTick();
@@ -226,6 +259,7 @@ async function resolveVideoUrl(
     }
   } catch (err) {
     if (ac.signal.aborted) return;
+    revokeActiveObjectUrl();
     loadedOutputId.value = "";
     mediaError.value =
       err instanceof Error && err.message
@@ -278,6 +312,7 @@ watch(
 onBeforeUnmount(() => {
   unbindKeyboard();
   loadController?.abort();
+  revokeActiveObjectUrl();
 });
 </script>
 
@@ -287,6 +322,7 @@ onBeforeUnmount(() => {
     :width="920"
     :centered="true"
     :footer="null"
+    :keyboard="false"
     :z-index="1150"
     :destroy-on-close="true"
     wrap-class-name="co-drama-review-modal-wrap"
@@ -347,7 +383,12 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="co-drama-review-controls">
-        <div class="co-drama-review-status-group" role="group" aria-label="审片结论">
+        <div
+          v-if="hasReviewStatus"
+          class="co-drama-review-status-group"
+          role="group"
+          aria-label="审片结论"
+        >
           <span class="co-drama-review-label">审片结论</span>
           <button
             type="button"
@@ -410,7 +451,7 @@ onBeforeUnmount(() => {
               @click="stepEntry(-1)"
             >
               <template #icon><PhCaretLeft :size="14" /></template>
-              上一集
+              {{ hasReviewStatus ? "上一集" : "上一条" }}
             </AButton>
             <AButton
               size="small"
@@ -419,7 +460,7 @@ onBeforeUnmount(() => {
               @click="stepEntry(1)"
             >
               <span class="co-drama-review-btn-content">
-                <span>下一集</span>
+                <span>{{ hasReviewStatus ? "下一集" : "下一条" }}</span>
                 <PhCaretRight :size="14" class="co-drama-review-btn-trail-icon" />
               </span>
             </AButton>
@@ -431,7 +472,7 @@ onBeforeUnmount(() => {
         v-if="entries.length > 1"
         class="co-drama-review-strip"
         role="tablist"
-        aria-label="逐集切换"
+        :aria-label="hasReviewStatus ? '逐集切换' : '逐条切换'"
       >
         <button
           v-for="entry in entries"
@@ -446,13 +487,19 @@ onBeforeUnmount(() => {
           :aria-selected="entry.id === activeEntry?.id"
           @click="emit('select-entry', entry.id)"
         >
-          <span class="co-drama-review-dot" aria-hidden="true" />
+          <span
+            v-if="entry.reviewKey"
+            class="co-drama-review-dot"
+            aria-hidden="true"
+          />
           <span>{{ entry.shortLabel }}</span>
         </button>
       </div>
 
       <div class="co-drama-review-shortcuts" aria-hidden="true">
-        空格 播放/暂停 · 左右键 ±5s · ,/. 单帧 · [/] 切集 · 1/2/3 审片
+        空格 播放/暂停 · 左右键 ±5s · ,/. 单帧<template v-if="entries.length > 1">
+          · [/] {{ hasReviewStatus ? "切集" : "切换" }}</template><template v-if="hasReviewStatus">
+          · 1/2/3 审片</template>
       </div>
     </div>
   </AModal>
@@ -539,7 +586,7 @@ onBeforeUnmount(() => {
 }
 .co-drama-review-label {
   font-size: 12.5px;
-  color: var(--co-text-secondary, rgba(148, 163, 184, 0.9));
+  color: var(--co-secondary-text, rgba(148, 163, 184, 0.9));
   margin-right: 2px;
 }
 .co-drama-review-state-btn {

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 ColabOneEngineChoice = Literal["auto", "seppia", "strata", "sglang", "llama_cpp"]
 ColabOneConcreteEngine = Literal["seppia", "strata", "sglang", "llama_cpp"]
@@ -528,7 +528,7 @@ def _compute_max_zero_eviction_ctx(
     usable_vram_mib: float,
     primary_mib: float,
     drafter_vram_mib: float,
-    kv_mode: str,
+    kv_mode: str | Callable[[int], str],
 ) -> int:
     """Return the largest standard context length fitting in VRAM without evicting any MoE expert."""
     if usable_vram_mib <= 0 or primary_mib <= 0:
@@ -538,9 +538,10 @@ def _compute_max_zero_eviction_ctx(
         return 0
     best = 0
     for step in COLABONE_STANDARD_CTX_LADDER:
-        if _estimate_kv_mib(profile, step, kv_mode) <= free_for_kv:
+        step_kv = kv_mode(step) if callable(kv_mode) else kv_mode
+        if _estimate_kv_mib(profile, step, step_kv) <= free_for_kv:
             best = step
-        else:
+        elif not callable(kv_mode):
             break
     return best
 
@@ -872,7 +873,9 @@ def recommend_colabone_inference_plan(
     )
     usable_vram_mib = max(0.0, vram_free_mib - 512.0) if vram_free_mib > 0 else 0.0
     seppia_init_kv_mode = (
-        req_kv
+        "seal4"
+        if req_kv == "q4_0"
+        else req_kv
         if req_kv in ("bf16", "q8_0", "seal4", "seal3", "seal2")
         else (
             "seal2"
@@ -1215,6 +1218,8 @@ def recommend_colabone_inference_plan(
                 chosen = "q8_0" if chosen == "seal4" else "q4_0"
             elif effective_engine == "sglang" and chosen in ("seal4", "seal3", "seal2", "q4_0"):
                 chosen = "q8_0"
+            elif effective_engine == "seppia" and chosen == "q4_0":
+                chosen = "seal4"
             return chosen
         if effective_engine == "seppia":
             bf16_need = _estimate_kv_mib(profile, target_ctx, "bf16")
@@ -1437,7 +1442,7 @@ def recommend_colabone_inference_plan(
         usable_vram_mib,
         primary_mib,
         drafter_vram_mib,
-        effective_kv,
+        _resolve_kv_for_ctx,
     )
 
     # Recommended context length (large-context-first while respecting VRAM headroom).

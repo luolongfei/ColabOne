@@ -545,3 +545,32 @@ func TestNotificationsMigrationSummaryRoundTripAndRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestCUUsagePlanOrGrantLotsWithoutBucketsReportsHasData(t *testing.T) {
+	payload := &ColabOneMigrationPayload{
+		SchemaVersion:   COLABONE_MIGRATION_SCHEMA_VERSION,
+		IncludedModules: []string{ModuleCUUsage},
+		CUUsage: map[string]any{
+			"version":        1,
+			"bucket_seconds": 1800,
+			"accounts": map[string]any{
+				"acct:plan-only": map[string]any{
+					"buckets": []any{},
+					"plan":    map[string]any{"tier": "pro"},
+				},
+			},
+		},
+	}
+	summaries := BuildModuleSummaries(payload)
+	var cuMod *ColabOneMigrationModuleSummary
+	for i := range summaries {
+		if summaries[i].ID == ModuleCUUsage {
+			cuMod = &summaries[i]
+			break
+		}
+	}
+	if cuMod == nil || !cuMod.Included || !cuMod.HasData || cuMod.CUUsage == nil ||
+		cuMod.CUUsage.AccountCount != 1 || cuMod.CUUsage.BucketCount != 0 {
+		t.Fatalf("expected plan-only cu_usage module to report HasData=true, got %+v", cuMod)
+	}
+}

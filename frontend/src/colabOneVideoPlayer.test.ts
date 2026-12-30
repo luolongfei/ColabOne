@@ -7,16 +7,21 @@ import {
   classifyColabOneVideoAspect,
   computeColabOnePosterFrameTime,
   describeColabOneMediaError,
+  formatColabOneVideoDuration,
   formatColabOneVideoRate,
   formatColabOneVideoResolution,
   formatColabOneVideoTime,
   getColabOneBufferedSegments,
   isColabOneEditableTarget,
+  isColabOneVideoArrowConflictTarget,
+  isColabOneVideoSpaceConflictTarget,
   loadColabOneVideoPrefs,
   saveColabOneVideoPrefs,
+  shouldColabOneVideoShowBuffering,
   stepColabOneVideoRate,
   teardownColabOneVideoElement,
 } from "./colabOneVideoPlayer";
+import { setColabOneLocale } from "./i18n";
 
 function createMemoryStorage(initial: Record<string, string> = {}): Storage {
   const map = new Map<string, string>(Object.entries(initial));
@@ -92,6 +97,85 @@ describe("colabOneVideoPlayer", () => {
       expect(formatColabOneVideoTime(-120.5)).toBe("00:00");
       expect(formatColabOneVideoTime(Number.POSITIVE_INFINITY)).toBe("00:00");
       expect(formatColabOneVideoTime(Number.NEGATIVE_INFINITY)).toBe("00:00");
+    });
+
+    it("formats non-finite durations as --:-- via formatColabOneVideoDuration", () => {
+      expect(formatColabOneVideoDuration(0)).toBe("00:00");
+      expect(formatColabOneVideoDuration(95)).toBe("01:35");
+      expect(formatColabOneVideoDuration(Number.NaN)).toBe("--:--");
+      expect(formatColabOneVideoDuration(Number.POSITIVE_INFINITY)).toBe("--:--");
+      expect(formatColabOneVideoDuration(0, true)).toBe("--:--");
+    });
+  });
+
+  describe("shouldColabOneVideoShowBuffering", () => {
+    it("suppresses buffering overlay when video is paused, ended, or already has future data", () => {
+      expect(shouldColabOneVideoShowBuffering(null)).toBe(false);
+      expect(
+        shouldColabOneVideoShowBuffering({
+          paused: true,
+          seeking: false,
+          ended: false,
+          readyState: 1,
+        }),
+      ).toBe(false);
+      expect(
+        shouldColabOneVideoShowBuffering({
+          paused: false,
+          seeking: false,
+          ended: true,
+          readyState: 1,
+        }),
+      ).toBe(false);
+      expect(
+        shouldColabOneVideoShowBuffering({
+          paused: false,
+          seeking: false,
+          ended: false,
+          readyState: 3,
+        }),
+      ).toBe(false);
+      expect(
+        shouldColabOneVideoShowBuffering({
+          paused: false,
+          seeking: false,
+          ended: false,
+          readyState: 2,
+        }),
+      ).toBe(true);
+      expect(
+        shouldColabOneVideoShowBuffering({
+          paused: true,
+          seeking: true,
+          ended: false,
+          readyState: 1,
+        }),
+      ).toBe(true);
+    });
+  });
+
+  describe("keyboard target conflict helpers", () => {
+    it("detects interactive button/tab/menu controls for Space and tab/radiogroup for Arrow keys", () => {
+      const makeTarget = (matched: string[]) =>
+        ({
+          closest: (selector: string) =>
+            matched.some((token) => selector.includes(token)) ? {} : null,
+        }) as unknown as EventTarget;
+
+      expect(isColabOneVideoSpaceConflictTarget(null)).toBe(false);
+      expect(isColabOneVideoSpaceConflictTarget(makeTarget(["button"]))).toBe(true);
+      expect(isColabOneVideoSpaceConflictTarget(makeTarget(['role="menuitemradio"']))).toBe(
+        true,
+      );
+      expect(
+        isColabOneVideoSpaceConflictTarget(makeTarget([".co-vp-scrub-wrap"])),
+      ).toBe(false);
+      expect(isColabOneVideoArrowConflictTarget(makeTarget(['role="tab"']))).toBe(
+        true,
+      );
+      expect(
+        isColabOneVideoArrowConflictTarget(makeTarget([".co-vp-scrub-wrap"])),
+      ).toBe(false);
     });
   });
 
@@ -200,6 +284,16 @@ describe("colabOneVideoPlayer", () => {
           message: "HTTP 503",
         } as MediaError),
       ).toBe("视频加载失败：HTTP 503");
+
+      // Respects locale changes via i18n
+      setColabOneLocale("en-US", { persist: false, syncNative: false });
+      try {
+        expect(describeColabOneMediaError({ code: 2 } as MediaError)).not.toContain(
+          "网络",
+        );
+      } finally {
+        setColabOneLocale("zh-CN", { persist: false, syncNative: false });
+      }
     });
   });
 
@@ -412,6 +506,10 @@ describe("colabOneVideoPlayer", () => {
       expect(vueSource).toContain("object-fit: contain");
       expect(vueSource).toContain("playsinline");
       expect(vueSource).toContain('preload="metadata"');
+      expect(vueSource).toContain("@lostpointercapture=");
+      expect(vueSource).toContain("webkitEnterFullscreen");
+      expect(vueSource).toContain("touch-action: manipulation");
+      expect(vueSource).toContain('t("videoPlayer.retry")');
       // Must never bind native HTML5 controls attribute on <video>
       const videoTagMatch = vueSource.match(/<video\b[\s\S]*?\/>/);
       expect(videoTagMatch).not.toBeNull();

@@ -267,8 +267,13 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(l4Q5.speculative_mode).toBe("mtp");
     expect(l4Q5.warnings).toEqual([]);
 
-    // L4 + Qwen4 Q4_K_M / UD-IQ4_XS -> Seppia + DFlash2 + full VRAM ultra speed
-    for (const fullSpec of [q4, iq4]) {
+    // L4 + Qwen4 Q4_K_M / UD-IQ4_XS: Seppia + DFlash2 + full VRAM ultra speed.
+    // UD-IQ4_XS (18.3 GiB) leaves enough headroom for 256K Seal4 zero-eviction,
+    // while Q4_K_M (19.6 GiB) stays at 128K.
+    for (const [fullSpec, expectedCtx] of [
+      [q4, 131072],
+      [iq4, 262144],
+    ] as const) {
       const rec = recommendColabOneInferencePlan(fullSpec, l4);
       expect(rec.effective_engine).toBe("seppia");
       expect(rec.speculative_mode).toBe("dflash2");
@@ -276,7 +281,7 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
       expect(rec.full_vram).toBe(true);
       expect(rec.speed_tier).toBe("ultra");
       expect(rec.estimated_tps).toContain("180-280");
-      expect(rec.recommended_context_length).toBe(131072);
+      expect(rec.recommended_context_length).toBe(expectedCtx);
       expect(rec.warnings).toEqual([]);
     }
 
@@ -1114,5 +1119,85 @@ describe("ColabOne hardware-aware multi-engine advisor", () => {
     expect(h100Llama.effective_engine).toBe("llama_cpp");
     expect(h100Llama.parallel_slots).toBe(16);
     expect(h100Llama.tuning.llama_ubatch_size).toBe(512);
+  });
+
+  it("maps q4_0 KV cache to seal4 on Seppia, exposes model_profile.has_dflash2_drafter, and converges recommended_context_length in one click", () => {
+    const l4 = resolveColabOneGpuTarget("L4");
+    const exl3: ColabOneAdvisorModelInput = {
+      id: "qwen4-35b-a3b-exl3",
+      name: "Qwen4-35B-A3B (EXL3-24GB)",
+      format: "safetensors",
+      context_length: 8192,
+      files: [
+        {
+          repo: "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+          path: "model-00001-of-00014.safetensors",
+          size: Math.round(56.66 * 1024 ** 3),
+          role: "model",
+        },
+      ],
+    };
+
+    // A13-5: q4_0 requested on Seppia normalizes to seal4 (matching SeppiaEngine._map_kv_quant)
+    const seppiaQ4Kv = recommendColabOneInferencePlan(exl3, l4, null, {
+      engine: "seppia",
+      kv_cache_mode: "q4_0",
+      context_length: 65536,
+    });
+    expect(seppiaQ4Kv.effective_engine).toBe("seppia");
+    expect(seppiaQ4Kv.kv_cache_mode).toBe("seal4");
+    expect(seppiaQ4Kv.model_profile.has_dflash2_drafter).toBe(true);
+
+    // Non-Qwen4 model reports has_dflash2_drafter = false and has_native_mtp = false
+    const llama3 = recommendColabOneInferencePlan(
+      {
+        id: "llama3-8b",
+        name: "Llama-3.1-8B-Instruct",
+        format: "gguf",
+        size: Math.round(4.9 * 1024 ** 3),
+        files: [{ repo: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", path: "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" }],
+      },
+      l4,
+    );
+    expect(llama3.model_profile.has_dflash2_drafter).toBe(false);
+    expect(llama3.model_profile.has_native_mtp).toBe(false);
+
+    // A13-6: Apply Recommended Context converges idempotently in 1 click across the ladder
+    const initial = recommendColabOneInferencePlan(exl3, l4, null, {
+      context_length: 8192,
+      kv_cache_mode: "auto",
+    });
+    expect(initial.effective_engine).toBe("seppia");
+    expect(initial.full_vram).toBe(true);
+    const appliedOnce = recommendColabOneInferencePlan(exl3, l4, null, {
+      context_length: initial.recommended_context_length,
+      kv_cache_mode: "auto",
+    });
+    expect(appliedOnce.recommended_context_length).toBe(
+      initial.recommended_context_length,
+    );
+    for (const startCtx of [16384, 32768, 131072, 262144, 1048576]) {
+      const plan = recommendColabOneInferencePlan(exl3, l4, null, {
+        context_length: startCtx,
+        kv_cache_mode: "auto",
+      });
+      expect(plan.recommended_context_length).toBe(
+        initial.recommended_context_length,
+      );
+    }
+
+    // Also verify idempotence on UD-IQ4_XS GGUF on L4
+    const iq4 = makeQwen4Gguf("UD-IQ4_XS", 18.3, 11.4);
+    const iq4At8k = recommendColabOneInferencePlan(iq4, l4, null, {
+      context_length: 8192,
+      kv_cache_mode: "auto",
+    });
+    const iq4Applied = recommendColabOneInferencePlan(iq4, l4, null, {
+      context_length: iq4At8k.recommended_context_length,
+      kv_cache_mode: "auto",
+    });
+    expect(iq4Applied.recommended_context_length).toBe(
+      iq4At8k.recommended_context_length,
+    );
   });
 });

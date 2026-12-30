@@ -34,18 +34,31 @@ import {
   classifyColabOneVideoAspect,
   computeColabOnePosterFrameTime,
   describeColabOneMediaError,
+  formatColabOneVideoDuration,
   formatColabOneVideoRate,
   formatColabOneVideoResolution,
   formatColabOneVideoTime,
   getColabOneBufferedSegments,
   isColabOneEditableTarget,
+  isColabOneVideoArrowConflictTarget,
+  isColabOneVideoSpaceConflictTarget,
   loadColabOneVideoPrefs,
   saveColabOneVideoPrefs,
+  shouldColabOneVideoShowBuffering,
   stepColabOneVideoRate,
   teardownColabOneVideoElement,
   type ColabOneBufferedSegment,
   type ColabOneVideoMetadata,
+  type ColabOneVideoPrefs,
 } from "./colabOneVideoPlayer";
+import { t } from "./i18n";
+
+type ColabOneWebkitVideoElement = HTMLVideoElement & {
+  webkitSupportsFullscreen?: boolean;
+  webkitDisplayingFullscreen?: boolean;
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+};
 
 defineOptions({
   name: "ColabOneVideoPlayer",
@@ -68,9 +81,9 @@ const props = withDefaults(
   }>(),
   {
     loading: false,
-    loadingText: "正在加载视频…",
+    loadingText: "",
     error: "",
-    emptyText: "暂无可播放视频",
+    emptyText: "",
     allowDownload: true,
     avoidBlackFirstFrame: false,
     autoplay: false,
@@ -106,6 +119,7 @@ const internalError = ref("");
 
 const currentTime = ref(0);
 const duration = ref(0);
+const isDurationNonFinite = ref(false);
 const videoWidth = ref(0);
 const videoHeight = ref(0);
 const bufferedSegments = ref<ColabOneBufferedSegment[]>([]);
@@ -124,9 +138,11 @@ const hoverTime = ref(0);
 const rateMenuOpen = ref(false);
 const hudMessage = ref("");
 
-let posterFrameTarget: number | null = null;
+const posterFrameTarget = ref<number | null>(null);
 let hasAppliedPosterFrame = false;
 let hasAttemptedAutoplayForSrc = false;
+let activeScrubPointerId: number | null = null;
+let resumeAfterScrub = false;
 
 let bufferingTimer: number | null = null;
 let hudTimer: number | null = null;
@@ -137,6 +153,12 @@ let lastScrubCommitAt = 0;
 const hasSource = computed(() => Boolean(props.src && props.src.trim()));
 const effectiveSrc = computed(() => (hasSource.value ? props.src : undefined));
 const displayError = computed(() => props.error || internalError.value);
+const resolvedLoadingText = computed(
+  () => props.loadingText || t("videoPlayer.loading"),
+);
+const resolvedEmptyText = computed(
+  () => props.emptyText || t("videoPlayer.empty"),
+);
 const controlsDisabled = computed(
   () => !hasSource.value || props.loading || Boolean(displayError.value),
 );
@@ -146,9 +168,9 @@ const displayTime = computed(() => {
     return scrubTime.value;
   }
   if (
-    posterFrameTarget !== null &&
+    posterFrameTarget.value !== null &&
     !isPlaying.value &&
-    Math.abs(currentTime.value - posterFrameTarget) < 0.25
+    Math.abs(currentTime.value - posterFrameTarget.value) < 0.25
   ) {
     return 0;
   }
@@ -156,17 +178,33 @@ const displayTime = computed(() => {
 });
 
 const progressPercent = computed(() => {
-  if (!Number.isFinite(duration.value) || duration.value <= 0) {
+  if (
+    isDurationNonFinite.value ||
+    !Number.isFinite(duration.value) ||
+    duration.value <= 0
+  ) {
     return 0;
   }
   return Math.max(0, Math.min(100, (displayTime.value / duration.value) * 100));
+});
+
+const ariaValuenow = computed(() =>
+  Math.max(0, Math.round(Number.isFinite(displayTime.value) ? displayTime.value : 0)),
+);
+
+const ariaValuemax = computed(() => {
+  const safeDur =
+    !isDurationNonFinite.value && Number.isFinite(duration.value) && duration.value > 0
+      ? Math.round(duration.value)
+      : 0;
+  return Math.max(safeDur, ariaValuenow.value);
 });
 
 const formattedCurrentTime = computed(() =>
   formatColabOneVideoTime(displayTime.value),
 );
 const formattedDuration = computed(() =>
-  formatColabOneVideoTime(duration.value),
+  formatColabOneVideoDuration(duration.value, isDurationNonFinite.value),
 );
 const formattedHoverTime = computed(() =>
   formatColabOneVideoTime(hoverTime.value),
@@ -209,7 +247,11 @@ function clearBuffering(): void {
 }
 
 function scheduleBuffering(): void {
+  const v = videoRef.value;
   if (!hasSource.value || props.loading || displayError.value) {
+    return;
+  }
+  if (!shouldColabOneVideoShowBuffering(v)) {
     return;
   }
   if (bufferingTimer !== null || isBuffering.value) {
@@ -217,7 +259,13 @@ function scheduleBuffering(): void {
   }
   bufferingTimer = window.setTimeout(() => {
     bufferingTimer = null;
-    if (hasSource.value && !props.loading && !displayError.value) {
+    const cur = videoRef.value;
+    if (
+      hasSource.value &&
+      !props.loading &&
+      !displayError.value &&
+      shouldColabOneVideoShowBuffering(cur)
+    ) {
       isBuffering.value = true;
     }
   }, 250);
@@ -284,13 +332,17 @@ function resetMediaState(): void {
   isPlaying.value = false;
   isBuffering.value = false;
   isScrubbing.value = false;
+  isHoveringScrub.value = false;
+  activeScrubPointerId = null;
+  resumeAfterScrub = false;
   currentTime.value = 0;
   scrubTime.value = 0;
   duration.value = 0;
+  isDurationNonFinite.value = false;
   videoWidth.value = 0;
   videoHeight.value = 0;
   bufferedSegments.value = [];
-  posterFrameTarget = null;
+  posterFrameTarget.value = null;
   hasAppliedPosterFrame = false;
   hasAttemptedAutoplayForSrc = false;
   rateMenuOpen.value = false;
@@ -302,10 +354,10 @@ async function play(): Promise<void> {
     return;
   }
   if (
-    posterFrameTarget !== null &&
-    Math.abs(video.currentTime - posterFrameTarget) < 0.25
+    posterFrameTarget.value !== null &&
+    Math.abs(video.currentTime - posterFrameTarget.value) < 0.25
   ) {
-    posterFrameTarget = null;
+    posterFrameTarget.value = null;
     try {
       video.currentTime = 0;
       currentTime.value = 0;
@@ -348,14 +400,17 @@ function commitVideoTime(targetSeconds: number): number {
   if (!video) return 0;
   const dur = Number.isFinite(video.duration) ? video.duration : duration.value;
   const clamped = clampColabOneVideoTime(targetSeconds, dur);
-  posterFrameTarget = null;
+  posterFrameTarget.value = null;
   try {
     video.currentTime = clamped;
+    currentTime.value =
+      video.readyState > 0 && Number.isFinite(video.currentTime)
+        ? video.currentTime
+        : clamped;
   } catch {
-    // Non-fatal
+    currentTime.value = clamped;
   }
-  currentTime.value = clamped;
-  return clamped;
+  return currentTime.value;
 }
 
 function seekBy(deltaSeconds: number): void {
@@ -363,7 +418,7 @@ function seekBy(deltaSeconds: number): void {
   if (!video || controlsDisabled.value || !Number.isFinite(deltaSeconds)) {
     return;
   }
-  const base = isScrubbing.value ? scrubTime.value : video.currentTime;
+  const base = isScrubbing.value ? scrubTime.value : displayTime.value;
   commitVideoTime(base + deltaSeconds);
   const absVal = Math.abs(deltaSeconds);
   const rounded = Number.isInteger(absVal)
@@ -378,7 +433,7 @@ function seekToStart(): void {
     return;
   }
   commitVideoTime(0);
-  showHud("从头播放");
+  showHud(t("videoPlayer.restartFromStart"));
 }
 
 function stepFrame(frames: number): void {
@@ -394,9 +449,12 @@ function stepFrame(frames: number): void {
   if (!video.paused) {
     pause();
   }
+  const base = isScrubbing.value ? scrubTime.value : displayTime.value;
   const delta = frames * COLABONE_VIDEO_DEFAULT_FRAME_STEP;
-  commitVideoTime(video.currentTime + delta);
-  showHud(frames > 0 ? "下一帧" : "上一帧");
+  commitVideoTime(base + delta);
+  showHud(
+    frames > 0 ? t("videoPlayer.nextFrame") : t("videoPlayer.prevFrame"),
+  );
 }
 
 function setRate(rate: number): void {
@@ -428,13 +486,13 @@ function toggleMute(): void {
     }
     applyPrefsToVideo();
     saveColabOneVideoPrefs({ muted: false, volume: volume.value });
-    showHud("已取消静音");
+    showHud(t("videoPlayer.unmuted"));
   } else {
     lastNonZeroVolume = volume.value;
     muted.value = true;
     applyPrefsToVideo();
     saveColabOneVideoPrefs({ muted: true });
-    showHud("已静音");
+    showHud(t("videoPlayer.muted"));
   }
 }
 
@@ -461,10 +519,25 @@ function getFullscreenElement(): Element | null {
   return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
 }
 
+function isWebkitVideoFullscreen(): boolean {
+  const video = videoRef.value as ColabOneWebkitVideoElement | null;
+  return Boolean(video?.webkitDisplayingFullscreen);
+}
+
+function canUseWebkitVideoFullscreen(
+  video: ColabOneWebkitVideoElement | null,
+): boolean {
+  if (!video || typeof video.webkitEnterFullscreen !== "function") {
+    return false;
+  }
+  return video.webkitSupportsFullscreen !== false;
+}
+
 async function toggleFullscreen(): Promise<void> {
   const root = rootRef.value as
     | (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void })
     | null;
+  const video = videoRef.value as ColabOneWebkitVideoElement | null;
   if (!root || typeof document === "undefined") return;
   const doc = document as Document & {
     webkitExitFullscreen?: () => Promise<void> | void;
@@ -477,13 +550,26 @@ async function toggleFullscreen(): Promise<void> {
       } else if (typeof doc.webkitExitFullscreen === "function") {
         await doc.webkitExitFullscreen();
       }
+    } else if (video?.webkitDisplayingFullscreen) {
+      if (typeof video.webkitExitFullscreen === "function") {
+        video.webkitExitFullscreen();
+      }
     } else if (typeof root.requestFullscreen === "function") {
       await root.requestFullscreen();
     } else if (typeof root.webkitRequestFullscreen === "function") {
       await root.webkitRequestFullscreen();
+    } else if (canUseWebkitVideoFullscreen(video)) {
+      video!.webkitEnterFullscreen!();
     }
   } catch {
-    // Fullscreen can be blocked by policy; ignore gracefully
+    // Fullscreen can be blocked by policy; try native iOS video fullscreen fallback
+    if (canUseWebkitVideoFullscreen(video) && !video?.webkitDisplayingFullscreen) {
+      try {
+        video!.webkitEnterFullscreen!();
+      } catch {
+        // Ignore gracefully
+      }
+    }
   }
 }
 
@@ -518,7 +604,11 @@ function reload(): void {
   isBuffering.value = false;
   isPlaying.value = false;
   isScrubbing.value = false;
-  posterFrameTarget = null;
+  isHoveringScrub.value = false;
+  activeScrubPointerId = null;
+  resumeAfterScrub = false;
+  isDurationNonFinite.value = false;
+  posterFrameTarget.value = null;
   hasAppliedPosterFrame = false;
   hasAttemptedAutoplayForSrc = false;
   bufferedSegments.value = [];
@@ -529,16 +619,11 @@ function reload(): void {
 }
 
 function handleRetryClick(): void {
-  const hadPropError = Boolean(props.error);
-  if (hadPropError) {
-    internalError.value = "";
-    emit("retry");
-    if (hasSource.value) {
-      reload();
-    }
-    return;
+  internalError.value = "";
+  emit("retry");
+  if (hasSource.value) {
+    reload();
   }
-  reload();
 }
 
 function handleLoadedMetadata(): void {
@@ -548,11 +633,17 @@ function handleLoadedMetadata(): void {
 
   const w = Number.isFinite(video.videoWidth) ? video.videoWidth : 0;
   const h = Number.isFinite(video.videoHeight) ? video.videoHeight : 0;
-  const dur = Number.isFinite(video.duration) ? video.duration : 0;
+  const rawDur = video.duration;
+  const hasFiniteDur = Number.isFinite(rawDur) && rawDur >= 0;
+  isDurationNonFinite.value = !hasFiniteDur;
+  const dur = hasFiniteDur ? rawDur : 0;
 
   videoWidth.value = w;
   videoHeight.value = h;
   duration.value = dur;
+  if (!isScrubbing.value && Number.isFinite(video.currentTime)) {
+    currentTime.value = video.currentTime;
+  }
   syncBufferedRanges();
 
   emit("metadata", {
@@ -572,11 +663,11 @@ function handleLoadedMetadata(): void {
     const previewAt = computeColabOnePosterFrameTime(dur);
     if (previewAt !== null) {
       hasAppliedPosterFrame = true;
-      posterFrameTarget = previewAt;
+      posterFrameTarget.value = previewAt;
       try {
         video.currentTime = previewAt;
       } catch {
-        posterFrameTarget = null;
+        posterFrameTarget.value = null;
       }
     }
   }
@@ -608,7 +699,11 @@ function handleDurationChange(): void {
   const video = videoRef.value;
   if (!video) return;
   if (Number.isFinite(video.duration) && video.duration >= 0) {
+    isDurationNonFinite.value = false;
     duration.value = video.duration;
+  } else {
+    isDurationNonFinite.value = true;
+    duration.value = 0;
   }
   syncBufferedRanges();
 }
@@ -617,7 +712,11 @@ function handleTimeUpdate(): void {
   const video = videoRef.value;
   if (!video || isScrubbing.value) return;
   if (Number.isFinite(video.currentTime)) {
+    const advanced = Math.abs(video.currentTime - currentTime.value) > 0.001;
     currentTime.value = video.currentTime;
+    if (advanced && !video.paused) {
+      clearBuffering();
+    }
   }
 }
 
@@ -629,10 +728,10 @@ function handlePlay(): void {
   const video = videoRef.value;
   if (
     video &&
-    posterFrameTarget !== null &&
-    Math.abs(video.currentTime - posterFrameTarget) < 0.25
+    posterFrameTarget.value !== null &&
+    Math.abs(video.currentTime - posterFrameTarget.value) < 0.25
   ) {
-    posterFrameTarget = null;
+    posterFrameTarget.value = null;
     try {
       video.currentTime = 0;
       currentTime.value = 0;
@@ -702,15 +801,36 @@ function handleLeavePiP(): void {
 function handleVolumeChange(): void {
   const video = videoRef.value;
   if (!video) return;
+  let changed = false;
+  const patch: Partial<ColabOneVideoPrefs> = {};
   if (typeof video.muted === "boolean" && video.muted !== muted.value) {
     muted.value = video.muted;
+    patch.muted = video.muted;
+    changed = true;
   }
   if (
     Number.isFinite(video.volume) &&
     Math.abs(video.volume - volume.value) > 0.005
   ) {
-    volume.value = video.volume;
+    const clampedVol = Math.max(0, Math.min(1, video.volume));
+    volume.value = clampedVol;
+    if (clampedVol > 0) {
+      lastNonZeroVolume = clampedVol;
+    }
+    patch.volume = clampedVol;
+    changed = true;
   }
+  if (changed) {
+    saveColabOneVideoPrefs(patch);
+  }
+}
+
+function handleWebkitBeginFullscreen(): void {
+  isFullscreen.value = true;
+}
+
+function handleWebkitEndFullscreen(): void {
+  isFullscreen.value = false;
 }
 
 function computeScrubPosition(clientX: number): {
@@ -757,11 +877,28 @@ function handleScrubPointerDown(event: PointerEvent): void {
   if (event.pointerType === "mouse" && event.button !== 0) {
     return;
   }
-  if (controlsDisabled.value || duration.value <= 0) {
+  if (
+    controlsDisabled.value ||
+    isDurationNonFinite.value ||
+    duration.value <= 0
+  ) {
+    return;
+  }
+  if (
+    isScrubbing.value &&
+    activeScrubPointerId !== null &&
+    activeScrubPointerId !== event.pointerId
+  ) {
     return;
   }
   event.preventDefault();
-  posterFrameTarget = null;
+  posterFrameTarget.value = null;
+  activeScrubPointerId = event.pointerId;
+  const video = videoRef.value;
+  resumeAfterScrub = Boolean(video && !video.paused && !video.ended);
+  if (resumeAfterScrub) {
+    pause();
+  }
   isScrubbing.value = true;
   isHoveringScrub.value = true;
   try {
@@ -778,7 +915,19 @@ function handleScrubPointerDown(event: PointerEvent): void {
 }
 
 function handleScrubPointerMove(event: PointerEvent): void {
-  if (duration.value <= 0) return;
+  if (isDurationNonFinite.value || duration.value <= 0) return;
+  if (isScrubbing.value) {
+    if (
+      activeScrubPointerId !== null &&
+      event.pointerId !== activeScrubPointerId
+    ) {
+      return;
+    }
+    if (event.pointerType === "mouse" && (event.buttons & 1) === 0) {
+      finishScrub(event, true);
+      return;
+    }
+  }
   const { percent, time } = computeScrubPosition(event.clientX);
   hoverPercent.value = percent;
   hoverTime.value = time;
@@ -791,6 +940,13 @@ function handleScrubPointerMove(event: PointerEvent): void {
 
 function finishScrub(event: PointerEvent, useEventPosition: boolean): void {
   if (!isScrubbing.value) return;
+  if (
+    activeScrubPointerId !== null &&
+    event.pointerId !== activeScrubPointerId
+  ) {
+    return;
+  }
+  activeScrubPointerId = null;
   clearScrubThrottle();
   try {
     if (scrubberRef.value?.hasPointerCapture?.(event.pointerId)) {
@@ -804,7 +960,20 @@ function finishScrub(event: PointerEvent, useEventPosition: boolean): void {
     : scrubTime.value;
   scrubTime.value = finalTime;
   isScrubbing.value = false;
+  if (event.pointerType !== "mouse" || !useEventPosition) {
+    isHoveringScrub.value = false;
+  }
   commitVideoTime(finalTime);
+  const shouldResume = resumeAfterScrub;
+  resumeAfterScrub = false;
+  if (
+    shouldResume &&
+    hasSource.value &&
+    !displayError.value &&
+    (duration.value <= 0 || finalTime < duration.value - 0.05)
+  ) {
+    void play();
+  }
 }
 
 function handleScrubPointerUp(event: PointerEvent): void {
@@ -884,13 +1053,13 @@ function handleCanvasDblClick(): void {
 function handleFullscreenChange(): void {
   const root = rootRef.value;
   if (!root) {
-    isFullscreen.value = false;
+    isFullscreen.value = isWebkitVideoFullscreen();
     return;
   }
   const active = getFullscreenElement();
-  isFullscreen.value = Boolean(
-    active && (active === root || root.contains(active)),
-  );
+  isFullscreen.value =
+    Boolean(active && (active === root || root.contains(active))) ||
+    isWebkitVideoFullscreen();
 }
 
 function handleDocumentPointerDown(event: PointerEvent): void {
@@ -958,7 +1127,7 @@ function hasBlockingOverlayAbove(): boolean {
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
   if (!props.keyboardActive) return;
-  if (event.defaultPrevented || event.isComposing) return;
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   if (isColabOneEditableTarget(event.target)) return;
   if (!rootRef.value || !isElementVisible(rootRef.value)) return;
@@ -974,6 +1143,9 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
   if (controlsDisabled.value) return;
 
   if (event.code === "Space" || event.key === " ") {
+    if (isColabOneVideoSpaceConflictTarget(event.target)) {
+      return;
+    }
     event.preventDefault();
     togglePlay();
     return;
@@ -999,7 +1171,11 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
     return;
   }
 
-  if (props.arrowKeysSeek && !event.shiftKey) {
+  if (
+    props.arrowKeysSeek &&
+    !event.shiftKey &&
+    !isColabOneVideoArrowConflictTarget(event.target)
+  ) {
     if (event.key === "ArrowLeft") {
       event.preventDefault();
       seekBy(-5);
@@ -1112,13 +1288,39 @@ onBeforeUnmount(() => {
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
   document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);
   document.removeEventListener("pointerdown", handleDocumentPointerDown);
-  if (typeof document !== "undefined" && videoRef.value) {
-    const doc = document as Document & {
-      pictureInPictureElement?: Element | null;
-      exitPictureInPicture?: () => Promise<void>;
-    };
-    if (doc.pictureInPictureElement === videoRef.value) {
-      void doc.exitPictureInPicture?.().catch(() => {});
+  if (typeof document !== "undefined") {
+    const root = rootRef.value;
+    const activeFs = getFullscreenElement();
+    if (root && activeFs && (activeFs === root || root.contains(activeFs))) {
+      const doc = document as Document & {
+        webkitExitFullscreen?: () => Promise<void> | void;
+      };
+      if (typeof doc.exitFullscreen === "function") {
+        void doc.exitFullscreen().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === "function") {
+        try {
+          void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+        } catch {
+          // Ignore webkit fullscreen exit errors
+        }
+      }
+    }
+    const video = videoRef.value as ColabOneWebkitVideoElement | null;
+    if (video?.webkitDisplayingFullscreen && typeof video.webkitExitFullscreen === "function") {
+      try {
+        video.webkitExitFullscreen();
+      } catch {
+        // Ignore webkit video fullscreen exit errors
+      }
+    }
+    if (video) {
+      const doc = document as Document & {
+        pictureInPictureElement?: Element | null;
+        exitPictureInPicture?: () => Promise<void>;
+      };
+      if (doc.pictureInPictureElement === video) {
+        void doc.exitPictureInPicture?.().catch(() => {});
+      }
     }
   }
   teardownColabOneVideoElement(videoRef.value);
@@ -1184,6 +1386,8 @@ defineExpose({
         @volumechange="handleVolumeChange"
         @enterpictureinpicture="handleEnterPiP"
         @leavepictureinpicture="handleLeavePiP"
+        @webkitbeginfullscreen="handleWebkitBeginFullscreen"
+        @webkitendfullscreen="handleWebkitEndFullscreen"
       />
 
       <!-- Loading state -->
@@ -1195,7 +1399,7 @@ defineExpose({
       >
         <div class="co-vp-state-card">
           <PhCircleNotch :size="26" class="co-vp-spin" />
-          <span class="co-vp-state-text">{{ loadingText }}</span>
+          <span class="co-vp-state-text">{{ resolvedLoadingText }}</span>
         </div>
       </div>
 
@@ -1216,7 +1420,7 @@ defineExpose({
             @click="handleRetryClick"
           >
             <PhArrowClockwise :size="15" />
-            <span>重试播放</span>
+            <span>{{ t("videoPlayer.retry") }}</span>
           </button>
         </div>
       </div>
@@ -1230,7 +1434,7 @@ defineExpose({
       >
         <div class="co-vp-state-card co-vp-empty-card">
           <PhFilmSlate :size="28" class="co-vp-empty-icon" />
-          <span class="co-vp-state-text">{{ emptyText }}</span>
+          <span class="co-vp-state-text">{{ resolvedEmptyText }}</span>
         </div>
       </div>
 
@@ -1241,7 +1445,7 @@ defineExpose({
         aria-live="polite"
       >
         <PhCircleNotch :size="16" class="co-vp-spin" />
-        <span>正在缓冲…</span>
+        <span>{{ t("videoPlayer.buffering") }}</span>
       </div>
 
       <!-- Subtle center play trigger when paused & ready -->
@@ -1249,7 +1453,7 @@ defineExpose({
         v-if="showCenterPlayBadge"
         type="button"
         class="co-vp-center-play"
-        aria-label="播放视频"
+        :aria-label="t('videoPlayer.playVideo')"
         @click.stop="togglePlay"
         @dblclick.stop="toggleFullscreen"
       >
@@ -1272,25 +1476,26 @@ defineExpose({
         class="co-vp-scrub-wrap"
         :class="{
           'is-scrubbing': isScrubbing,
-          'is-disabled': controlsDisabled || duration <= 0,
+          'is-disabled': controlsDisabled || isDurationNonFinite || duration <= 0,
         }"
         :data-testid="`${testIdPrefix}-scrubber`"
         role="slider"
         tabindex="0"
-        aria-label="播放进度"
+        :aria-label="t('videoPlayer.progress')"
         :aria-valuemin="0"
-        :aria-valuemax="Math.max(0, Math.round(duration))"
-        :aria-valuenow="Math.round(displayTime)"
+        :aria-valuemax="ariaValuemax"
+        :aria-valuenow="ariaValuenow"
         :aria-valuetext="`${formattedCurrentTime} / ${formattedDuration}`"
         @pointerdown="handleScrubPointerDown"
         @pointermove="handleScrubPointerMove"
         @pointerup="handleScrubPointerUp"
         @pointercancel="handleScrubPointerCancel"
+        @lostpointercapture="handleScrubPointerCancel"
         @pointerleave="handleScrubPointerLeave"
         @keydown="handleScrubberKeydown"
       >
         <div
-          v-if="isHoveringScrub && duration > 0 && !controlsDisabled"
+          v-if="isHoveringScrub && !isDurationNonFinite && duration > 0 && !controlsDisabled"
           class="co-vp-scrub-tooltip"
           :style="{
             left: `clamp(24px, ${hoverPercent}%, calc(100% - 24px))`,
@@ -1327,8 +1532,14 @@ defineExpose({
             type="button"
             class="co-vp-btn co-vp-btn-primary"
             :disabled="controlsDisabled"
-            :title="isPlaying ? '暂停 (Space / K)' : '播放 (Space / K)'"
-            :aria-label="isPlaying ? '暂停' : '播放'"
+            :title="
+              isPlaying
+                ? `${t('videoPlayer.pause')} (Space / K)`
+                : `${t('videoPlayer.play')} (Space / K)`
+            "
+            :aria-label="
+              isPlaying ? t('videoPlayer.pause') : t('videoPlayer.play')
+            "
             :data-testid="`${testIdPrefix}-play-toggle`"
             @click="togglePlay"
           >
@@ -1340,8 +1551,8 @@ defineExpose({
             type="button"
             class="co-vp-btn"
             :disabled="controlsDisabled"
-            title="快退 5 秒 (J)"
-            aria-label="快退 5 秒"
+            :title="`${t('videoPlayer.seekBack5s')} (J)`"
+            :aria-label="t('videoPlayer.seekBack5s')"
             :data-testid="`${testIdPrefix}-seek-back`"
             @click="seekBy(-5)"
           >
@@ -1352,8 +1563,8 @@ defineExpose({
             type="button"
             class="co-vp-btn"
             :disabled="controlsDisabled"
-            title="快进 5 秒 (L)"
-            aria-label="快进 5 秒"
+            :title="`${t('videoPlayer.seekForward5s')} (L)`"
+            :aria-label="t('videoPlayer.seekForward5s')"
             :data-testid="`${testIdPrefix}-seek-forward`"
             @click="seekBy(5)"
           >
@@ -1364,8 +1575,8 @@ defineExpose({
             type="button"
             class="co-vp-btn co-vp-btn-frame"
             :disabled="controlsDisabled"
-            title="上一帧 (,)"
-            aria-label="上一帧"
+            :title="`${t('videoPlayer.prevFrame')} (,)`"
+            :aria-label="t('videoPlayer.prevFrame')"
             :data-testid="`${testIdPrefix}-step-back`"
             @click="stepFrame(-1)"
           >
@@ -1376,8 +1587,8 @@ defineExpose({
             type="button"
             class="co-vp-btn co-vp-btn-frame"
             :disabled="controlsDisabled"
-            title="下一帧 (.)"
-            aria-label="下一帧"
+            :title="`${t('videoPlayer.nextFrame')} (.)`"
+            :aria-label="t('videoPlayer.nextFrame')"
             :data-testid="`${testIdPrefix}-step-forward`"
             @click="stepFrame(1)"
           >
@@ -1398,7 +1609,7 @@ defineExpose({
           <span
             v-if="resolutionLabel"
             class="co-vp-res-badge"
-            title="视频分辨率"
+            :title="t('videoPlayer.resolution')"
           >
             {{ resolutionLabel }}
           </span>
@@ -1409,8 +1620,8 @@ defineExpose({
               class="co-vp-btn co-vp-rate-btn"
               :class="{ 'is-active': rateMenuOpen || playbackRate !== 1 }"
               :disabled="controlsDisabled"
-              title="播放倍速 (< / >)"
-              aria-label="播放倍速"
+              :title="t('videoPlayer.playbackRateWithKeys')"
+              :aria-label="t('videoPlayer.playbackRate')"
               :aria-expanded="rateMenuOpen"
               :data-testid="`${testIdPrefix}-rate-btn`"
               @click.stop="rateMenuOpen = !rateMenuOpen"
@@ -1422,7 +1633,7 @@ defineExpose({
               v-if="rateMenuOpen"
               class="co-vp-rate-menu"
               role="menu"
-              aria-label="选择倍速"
+              :aria-label="t('videoPlayer.chooseRate')"
               @click.stop
             >
               <button
@@ -1450,8 +1661,16 @@ defineExpose({
             <button
               type="button"
               class="co-vp-btn"
-              :title="muted || volume <= 0 ? '取消静音 (M)' : '静音 (M)'"
-              :aria-label="muted || volume <= 0 ? '取消静音' : '静音'"
+              :title="
+                muted || volume <= 0
+                  ? `${t('videoPlayer.unmute')} (M)`
+                  : `${t('videoPlayer.mute')} (M)`
+              "
+              :aria-label="
+                muted || volume <= 0
+                  ? t('videoPlayer.unmute')
+                  : t('videoPlayer.mute')
+              "
               :data-testid="`${testIdPrefix}-mute-btn`"
               @click="toggleMute"
             >
@@ -1468,7 +1687,7 @@ defineExpose({
               min="0"
               max="1"
               step="0.05"
-              aria-label="音量"
+              :aria-label="t('videoPlayer.volume')"
               :value="effectiveVolume"
               :style="volumeSliderStyle"
               @input="handleVolumeInput"
@@ -1481,8 +1700,12 @@ defineExpose({
             class="co-vp-btn co-vp-btn-pip"
             :class="{ 'is-active': isPiP }"
             :disabled="controlsDisabled"
-            :title="isPiP ? '退出画中画' : '画中画'"
-            :aria-label="isPiP ? '退出画中画' : '画中画'"
+            :title="
+              isPiP ? t('videoPlayer.exitPip') : t('videoPlayer.enterPip')
+            "
+            :aria-label="
+              isPiP ? t('videoPlayer.exitPip') : t('videoPlayer.enterPip')
+            "
             :data-testid="`${testIdPrefix}-pip-btn`"
             @click="togglePiP"
           >
@@ -1493,8 +1716,16 @@ defineExpose({
             type="button"
             class="co-vp-btn"
             :class="{ 'is-active': isFullscreen }"
-            :title="isFullscreen ? '退出全屏 (F)' : '全屏播放 (F)'"
-            :aria-label="isFullscreen ? '退出全屏' : '全屏播放'"
+            :title="
+              isFullscreen
+                ? `${t('videoPlayer.exitFullscreen')} (F)`
+                : `${t('videoPlayer.enterFullscreen')} (F)`
+            "
+            :aria-label="
+              isFullscreen
+                ? t('videoPlayer.exitFullscreen')
+                : t('videoPlayer.enterFullscreen')
+            "
             :data-testid="`${testIdPrefix}-fullscreen-btn`"
             @click="toggleFullscreen"
           >
@@ -1549,6 +1780,7 @@ defineExpose({
   background: #05070b;
   overflow: hidden;
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 .co-vp-video {

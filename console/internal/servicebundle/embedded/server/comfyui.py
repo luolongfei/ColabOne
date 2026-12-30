@@ -1223,8 +1223,8 @@ def _load_catalog(catalog_dir: Path | None) -> ComfyCatalog:
             return ComfyCatalog.model_validate_json(path.read_text(encoding="utf-8"))
     return ComfyCatalog(
         repo="https://github.com/Comfy-Org/ComfyUI.git",
-        tag="v0.47.0",
-        commit="4ff9e8438fef74e5953a852e9ce22b738f0c837a",
+        tag="v0.50.0",
+        commit="908b255d84823bcd8449ce149bdd1ef3706a6490",
         port=8188,
         proxy_port=8189,
         templates=[],
@@ -1390,6 +1390,8 @@ class ColabOneComfyManager:
         self.error = ""
         self._queue_cache: tuple[int, int] = (0, 0)
         self._queue_checked_at: float = -10.0
+        self._queue_probe_at: float = -10.0
+        self._queue_stale_grace_seconds: float = 20.0
         self._loaded_pack_signature: str = ""
         self._native_active_pack_id: str = ""
         self._history_poll_interval: float = 0.5
@@ -1496,23 +1498,38 @@ class ColabOneComfyManager:
 
     def queue_counts(self) -> tuple[int, int]:
         if not self.is_running():
+            now = time.monotonic()
             with self.lock:
                 self._queue_cache = (0, 0)
-                self._queue_checked_at = time.monotonic()
+                self._queue_checked_at = now
+                self._queue_probe_at = now
             return (0, 0)
+        now = time.monotonic()
+        with self.lock:
+            self._queue_probe_at = now
         try:
-            resp = _runtime_http(self.runtime).get(self.base_url + "/queue", timeout=1.5)
-            if not _response_ok(resp):
-                return (0, 0)
-            data = resp.json() or {}
-            running = data.get("queue_running") or []
-            pending = data.get("queue_pending") or []
-            counts = (len(running), len(pending))
-            with self.lock:
-                self._queue_cache = counts
-                self._queue_checked_at = time.monotonic()
-            return counts
+            resp = _runtime_http(self.runtime).get(self.base_url + "/queue", timeout=3.0)
+            if _response_ok(resp):
+                data = resp.json() or {}
+                running = data.get("queue_running") or []
+                pending = data.get("queue_pending") or []
+                counts = (len(running), len(pending))
+                done_now = time.monotonic()
+                with self.lock:
+                    self._queue_cache = counts
+                    self._queue_checked_at = done_now
+                    self._queue_probe_at = done_now
+                return counts
         except Exception:
+            pass
+        fail_now = time.monotonic()
+        with self.lock:
+            cached = self._queue_cache
+            last_ok = self._queue_checked_at
+            grace = float(getattr(self, "_queue_stale_grace_seconds", 20.0) or 20.0)
+            if (cached[0] > 0 or cached[1] > 0) and (fail_now - last_ok) <= grace:
+                return cached
+            self._queue_cache = (0, 0)
             return (0, 0)
 
     def queue_counts_cached(self) -> tuple[int, int]:
@@ -1544,11 +1561,12 @@ class ColabOneComfyManager:
                         self.error = f"ComfyUI 进程异常退出（退出码 {code}）"
                 self._queue_cache = (0, 0)
                 self._queue_checked_at = -10.0
+                self._queue_probe_at = -10.0
                 self._loaded_pack_signature = ""
             running = self.is_running()
             state = self.state
             error = self.error
-            last_checked = self._queue_checked_at
+            last_probed = max(self._queue_checked_at, self._queue_probe_at)
             cached = self._queue_cache
             native_active_pack = self._native_active_pack_id
             cached_tts_snap = list(self._cached_tts_engines_snapshot)
@@ -1558,12 +1576,8 @@ class ColabOneComfyManager:
 
         if running and not fast:
             now = time.monotonic()
-            if now - last_checked >= 2.0:
-                counts = self.queue_counts()
-                with self.lock:
-                    self._queue_cache = counts
-                    self._queue_checked_at = now
-                q_run, q_pend = counts
+            if now - last_probed >= 2.0:
+                q_run, q_pend = self.queue_counts()
             else:
                 q_run, q_pend = cached
         elif running:
@@ -2984,6 +2998,11 @@ class ColabOneComfyManager:
                             q_data = q_resp.json() or {}
                             q_running = q_data.get("queue_running") or []
                             q_pending = q_data.get("queue_pending") or []
+                            now_q = time.monotonic()
+                            with self.lock:
+                                self._queue_cache = (len(q_running), len(q_pending))
+                                self._queue_checked_at = now_q
+                                self._queue_probe_at = now_q
                             in_running = any(
                                 isinstance(q_entry, (list, tuple))
                                 and len(q_entry) >= 2
@@ -3566,10 +3585,81 @@ class ColabOneComfyManager:
             raise
 
         def _ensure_vram() -> None:
-            if getattr(self.runtime, "loaded", None) and callable(
-                getattr(self.runtime, "_stop_engine", None)
+            from server.runtime import ColabOneCancelledError
+
+            def _abort_prefetch(reason: str) -> None:
+                cancel_fn = getattr(self.tts, "cancel_preview_prefetch", None)
+                if callable(cancel_fn):
+                    try:
+                        cancel_fn(wait=False)
+                    except Exception:
+                        pass
+                raise ColabOneCancelledError(reason)
+
+            # Check live ComfyUI queue outside runtime.lock (queue_counts may do HTTP).
+            if self.is_running():
+                q_run, q_pend = self.queue_counts()
+                if q_run > 0 or q_pend > 0:
+                    _abort_prefetch("ComfyUI 队列执行中，已跳过后台音色预生成")
+
+            # Check current prefetch cancel signal before touching GPU resources.
+            should_stop_fn = getattr(self.tts, "_prefetch_should_stop", None)
+            cancel_ev = getattr(self.tts, "_prefetch_cancel", None)
+            if (
+                callable(should_stop_fn)
+                and cancel_ev is not None
+                and should_stop_fn(cancel_ev)
             ):
-                self.runtime._stop_engine()
+                _abort_prefetch("后台音色预生成已取消")
+
+            rt_lock = getattr(self.runtime, "lock", None)
+            rt_cm = (
+                rt_lock
+                if hasattr(rt_lock, "__enter__") and hasattr(rt_lock, "__exit__")
+                else nullcontext()
+            )
+            with rt_cm:
+                stopping = getattr(self.runtime, "stopping", None)
+                if (
+                    (stopping is not None and stopping.is_set())
+                    or getattr(self.runtime, "quiescing", False)
+                    or getattr(self.runtime, "resetting", False)
+                    or getattr(self.runtime, "_live_starting", False)
+                ):
+                    _abort_prefetch("实例状态已变化，已跳过后台音色预生成")
+                if getattr(self.runtime, "loaded", None):
+                    _abort_prefetch("文本推理模型运行中，已跳过后台音色预生成")
+                tasks_map = getattr(self.runtime, "tasks", None)
+                task_vals = list(tasks_map.values()) if isinstance(tasks_map, dict) else []
+                preview_ids = {
+                    t.id
+                    for t in task_vals
+                    if getattr(t, "kind", "") == "comfyui_tts_preview"
+                }
+                busy_fn = getattr(self.runtime, "busy", None)
+                if callable(busy_fn):
+                    try:
+                        is_busy = bool(
+                            busy_fn(
+                                _use_cached_queue=True,
+                                _ignore_task_ids=preview_ids,
+                            )
+                        )
+                    except TypeError:
+                        is_busy = bool(busy_fn())
+                    if is_busy:
+                        _abort_prefetch("实例有活动任务，已跳过后台音色预生成")
+                elif any(
+                    getattr(t, "state", "") in ("running", "queued")
+                    and getattr(t, "kind", "") != "comfyui_tts_preview"
+                    for t in task_vals
+                ):
+                    _abort_prefetch("实例有活动任务，已跳过后台音色预生成")
+                if self.is_running():
+                    cq_run, cq_pend = self.queue_counts_cached()
+                    if cq_run > 0 or cq_pend > 0:
+                        _abort_prefetch("ComfyUI 队列执行中，已跳过后台音色预生成")
+
             if self.is_running() and self._needs_comfy_vram_free_for_tts(engine_spec):
                 try:
                     self.free_memory(unload_models=True, release_tts_warm=False)

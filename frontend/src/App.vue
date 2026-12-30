@@ -1521,6 +1521,8 @@ const currentActivity = computed(() =>
 );
 
 const showRelease = ref(false);
+const releasePreviewLoading = ref(false);
+const releaseSubmitting = ref(false);
 const showReset = ref(false);
 const resetTargetEndpoint = ref<string>("");
 const resetPreview = ref<ColabOneResetPreview | null>(null);
@@ -2809,7 +2811,22 @@ function hasVisibleAntPopconfirmOverlay(): boolean {
   return false;
 }
 
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return Boolean(
+    target.closest(
+      'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role="textbox"]',
+    ),
+  );
+}
+
 function handleGlobalKeydown(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229) {
+    return;
+  }
   if (e.key === "Escape") {
     if (closeModalOpen.value) {
       return;
@@ -2838,7 +2855,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
       dismissReleaseForcePrompt();
     } else if (
       showRelease.value &&
-      !busy.value &&
+      !releaseSubmitting.value &&
       !showUpgradeConfirm.value &&
       !workflowShareModalOpen.value &&
       !migrationModalOpen.value &&
@@ -2883,6 +2900,7 @@ function handleGlobalKeydown(e: KeyboardEvent) {
     !e.ctrlKey &&
     !e.metaKey &&
     !e.shiftKey &&
+    !isEditableKeyboardTarget(e.target) &&
     !activeOverlayDrawer.value.open &&
     !showRelease.value &&
     !activeReleaseForcePrompt.value &&
@@ -4555,10 +4573,16 @@ async function saveComfyVisibilityToggle(
     const res = await act("settings.save", updates, { skipSync: true });
     if (res) {
       if (state.value.settings) {
-        for (const key of keys) {
-          state.value.settings[key] = Boolean(updates[key]);
-        }
+        appliedSnapshotSeq = ++snapshotSeq;
         lastSnapshotRaw = null;
+        const nextSettings = { ...state.value.settings };
+        for (const key of keys) {
+          nextSettings[key] = Boolean(updates[key]);
+        }
+        state.value = {
+          ...state.value,
+          settings: nextSettings,
+        };
       }
       notify(t("device.toastSettingsSaved"), "success", dedupeKey);
     } else {
@@ -4713,15 +4737,18 @@ async function removeSavedGoogleAccount(accountId: string) {
 async function saveGoogleAccountNote(payload: {
   accountId: string;
   note: string;
+  done?: (saved: boolean) => void;
 }) {
-  if (
+  const ok = Boolean(
     await act("account.note.save", {
       account_id: payload.accountId,
       note: payload.note,
-    })
-  ) {
+    }),
+  );
+  if (ok) {
     notify(t("settings.accountNoteSavedToast"));
   }
+  payload.done?.(ok);
 }
 async function finishLogin() {
   const reply = code.value.trim();
@@ -5302,6 +5329,7 @@ watch(showRelease, (open) => {
   if (!open) {
     releasePreviewSeq += 1;
     releasePlan.value = null;
+    releasePreviewLoading.value = false;
     selectedReleaseIds.value = [];
     releaseTargetEndpoint.value = undefined;
   }
@@ -5510,24 +5538,38 @@ async function openRelease(onlyEndpoint?: string) {
   showRelease.value = true;
   releasePlan.value = null;
   selectedReleaseIds.value = [];
-  const plan = await act("runtime.release.preview");
-  if (seq !== releasePreviewSeq || !showRelease.value) return;
-  releasePlan.value = plan;
-  if (plan?.instances?.length) {
-    if (onlyEndpoint) {
-      if (
-        plan.instances.some((item: AccountInstance) => item.id === onlyEndpoint)
-      ) {
-        selectedReleaseIds.value = [onlyEndpoint];
+  releasePreviewLoading.value = true;
+  try {
+    const plan = await colabOneCommand<{
+      id: string;
+      instances: AccountInstance[];
+    } | null>("runtime.release.preview");
+    if (seq !== releasePreviewSeq || !showRelease.value) return;
+    releasePlan.value = plan || null;
+    if (plan?.instances?.length) {
+      if (onlyEndpoint) {
+        if (
+          plan.instances.some((item: AccountInstance) => item.id === onlyEndpoint)
+        ) {
+          selectedReleaseIds.value = [onlyEndpoint];
+        } else {
+          // Target instance is no longer running; never fall back to selecting unrelated instances.
+          selectedReleaseIds.value = [];
+          notify(t("device.releaseTargetMissing"), "info");
+        }
       } else {
-        // Target instance is no longer running; never fall back to selecting unrelated instances.
-        selectedReleaseIds.value = [];
-        notify(t("device.releaseTargetMissing"), "info");
+        selectedReleaseIds.value = plan.instances
+          .filter((item: AccountInstance) => !item.share_id)
+          .map((item: AccountInstance) => item.id);
       }
-    } else {
-      selectedReleaseIds.value = plan.instances
-        .filter((item: AccountInstance) => !item.share_id)
-        .map((item: AccountInstance) => item.id);
+    }
+  } catch (e) {
+    if (seq !== releasePreviewSeq || !showRelease.value) return;
+    releasePlan.value = null;
+    showError(e);
+  } finally {
+    if (seq === releasePreviewSeq) {
+      releasePreviewLoading.value = false;
     }
   }
 }
@@ -5570,7 +5612,13 @@ function selectAllRelease() {
 }
 
 async function release() {
-  if (!releasePlan.value || !selectedReleaseIds.value.length) return;
+  if (
+    releaseSubmitting.value ||
+    !releasePlan.value ||
+    !selectedReleaseIds.value.length
+  ) {
+    return;
+  }
   if (isWebBrowserConsole) {
     webBrowserNotifyTracker.markManualGpuStop();
   }
@@ -5581,8 +5629,13 @@ async function release() {
   if (!isAllReleaseSelected.value) {
     payload.endpoints = [...selectedReleaseIds.value];
   }
-  const result = await act("runtime.release.all", payload);
-  if (result) showRelease.value = false;
+  releaseSubmitting.value = true;
+  try {
+    const result = await act("runtime.release.all", payload);
+    if (result) showRelease.value = false;
+  } finally {
+    releaseSubmitting.value = false;
+  }
 }
 
 function dismissReleaseForcePrompt() {
@@ -5658,7 +5711,9 @@ async function updateShortcut(
 async function copy(text: string) {
   try {
     await colabOneWriteClipboard(text);
-    await navigator.clipboard?.writeText(text).catch(() => {});
+    if (isColabOneDesktopRuntime()) {
+      await navigator.clipboard?.writeText(text).catch(() => {});
+    }
     notify(t("common.copied"));
   } catch {
     try {
@@ -6267,6 +6322,43 @@ const closeModalRunningGpuActive = ref(false);
 const closeModalRunningGpuManagedCount = ref(0);
 const closeModalRunningGpuRate = ref(0);
 const closeModalRunningGpuReleaseMode = ref("");
+const liveCloseGpuSnapshot = computed(() => {
+  const instances = state.value.account?.instances;
+  const managedCount = Array.isArray(instances)
+    ? instances.filter((inst) => Boolean(inst?.managed)).length
+    : 0;
+  const rtState = String(state.value.runtime?.state || "");
+  const opKind = String(state.value.operation?.kind || "");
+  const rawRate = state.value.account?.rate;
+  const rate =
+    typeof rawRate === "number" && Number.isFinite(rawRate) && rawRate >= 0
+      ? Math.round(rawRate * 100) / 100
+      : 0;
+  const releaseMode =
+    typeof state.value.settings?.release_mode === "string"
+      ? state.value.settings.release_mode.trim().toLowerCase()
+      : "";
+  const active =
+    managedCount > 0 ||
+    opKind === "runtime_start" ||
+    (rtState !== "" && rtState !== "stopped" && rtState !== "releasing");
+  return { active, managedCount, rate, releaseMode };
+});
+watch(liveCloseGpuSnapshot, (next, prev) => {
+  if (!closeModalOpen.value || !snapshotLoaded.value) return;
+  if (
+    next.active === prev.active &&
+    next.managedCount === prev.managedCount &&
+    next.rate === prev.rate &&
+    next.releaseMode === prev.releaseMode
+  ) {
+    return;
+  }
+  closeModalRunningGpuActive.value = next.active;
+  closeModalRunningGpuManagedCount.value = next.managedCount;
+  closeModalRunningGpuRate.value = next.rate;
+  closeModalRunningGpuReleaseMode.value = next.releaseMode;
+});
 let unsubCloseRequest: (() => void) | null = null;
 let unsubCloseBehavior: (() => void) | null = null;
 
@@ -7026,6 +7118,8 @@ async function handleToggleAllowShareHostAiKeys(next: boolean) {
     });
     if (stopped) return;
     if (state.value.settings) {
+      appliedSnapshotSeq = ++snapshotSeq;
+      lastSnapshotRaw = null;
       state.value = {
         ...state.value,
         settings: {
@@ -7222,7 +7316,9 @@ async function copyWithToast(
 ): Promise<boolean> {
   try {
     await colabOneWriteClipboard(text);
-    await navigator.clipboard?.writeText(text).catch(() => {});
+    if (isColabOneDesktopRuntime()) {
+      await navigator.clipboard?.writeText(text).catch(() => {});
+    }
     notify(message, "success", group);
     return true;
   } catch {
@@ -7482,22 +7578,22 @@ onMounted(() => {
         default_choice: normalizeColabOneCloseAction(req.default_choice),
         can_background: req.can_background,
       };
+      closeModalRunningGpuActive.value = Boolean(req.running_gpu_active);
+      closeModalRunningGpuManagedCount.value =
+        typeof req.running_gpu_managed_count === "number"
+          ? req.running_gpu_managed_count
+          : 0;
+      closeModalRunningGpuRate.value =
+        typeof req.running_gpu_rate === "number" ? req.running_gpu_rate : 0;
+      closeModalRunningGpuReleaseMode.value =
+        typeof req.running_gpu_release_mode === "string"
+          ? req.running_gpu_release_mode
+          : "";
       if (!closeModalOpen.value) {
         closeModalSuppressLeave.value = false;
         closeModalDefaultChoice.value = normalizeColabOneCloseAction(
           req.default_choice,
         );
-        closeModalRunningGpuActive.value = Boolean(req.running_gpu_active);
-        closeModalRunningGpuManagedCount.value =
-          typeof req.running_gpu_managed_count === "number"
-            ? req.running_gpu_managed_count
-            : 0;
-        closeModalRunningGpuRate.value =
-          typeof req.running_gpu_rate === "number" ? req.running_gpu_rate : 0;
-        closeModalRunningGpuReleaseMode.value =
-          typeof req.running_gpu_release_mode === "string"
-            ? req.running_gpu_release_mode
-            : "";
         closeModalOpen.value = true;
       }
     });
@@ -7601,7 +7697,7 @@ onMounted(() => {
     if (updateModalOpen.value && updateState.value.status !== "installing") {
       handleUpdatePopoverOpenChange(false);
     }
-    if (showRelease.value && !busy.value) {
+    if (showRelease.value && !releaseSubmitting.value) {
       showRelease.value = false;
     }
     if (showUpgradeConfirm.value && !busy.value) {
@@ -12437,9 +12533,9 @@ onUnmounted(() => {
         v-model:open="showRelease"
         :title="t('device.releaseModalTitle')"
         :width="580"
-        :mask-closable="!busy"
-        :closable="!busy"
-        :keyboard="!busy"
+        :mask-closable="!releaseSubmitting"
+        :closable="!releaseSubmitting"
+        :keyboard="!releaseSubmitting"
         :footer="null"
         centered
       >
@@ -12449,7 +12545,7 @@ onUnmounted(() => {
           </p>
 
           <div
-            v-if="!releasePlan && busy"
+            v-if="!releasePlan && releasePreviewLoading"
             class="co-release-skeleton"
             role="status"
             aria-busy="true"
@@ -12510,7 +12606,7 @@ onUnmounted(() => {
             <span>{{ t("device.releaseLoadFailed") }}</span>
             <AButton
               size="small"
-              :disabled="busy"
+              :disabled="releasePreviewLoading || releaseSubmitting"
               @click="openRelease(releaseTargetEndpoint)"
             >
               {{ t("common.retry") }}
@@ -12684,7 +12780,7 @@ onUnmounted(() => {
 
           <div class="co-modal-footer">
             <AButton
-              :disabled="busy"
+              :disabled="releaseSubmitting"
               @click="showRelease = false"
             >
               {{ t("common.cancel") }}
@@ -12692,8 +12788,10 @@ onUnmounted(() => {
             <AButton
               type="primary"
               danger
-              :loading="busy"
+              :loading="releaseSubmitting"
               :disabled="
+                releaseSubmitting ||
+                releasePreviewLoading ||
                 busy ||
                 !!state.operation ||
                 !releasePlan?.instances.length ||
@@ -14634,13 +14732,13 @@ onUnmounted(() => {
 .co-runtime-reconnect-title {
   font-size: 13px;
   font-weight: 600;
-  color: var(--co-ink);
+  color: var(--co-text);
   line-height: 1.35;
 }
 
 .co-runtime-reconnect-desc {
   font-size: 12px;
-  color: var(--co-ink-muted);
+  color: var(--co-muted);
   line-height: 1.45;
 }
 

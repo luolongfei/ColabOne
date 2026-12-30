@@ -244,20 +244,29 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		if !validColabOneLocales[rawLocale] {
 			return nil, errors.New("不支持的语言选项")
 		}
-		if c.auth != nil {
-			c.auth.SetLocale(rawLocale)
-		}
 		if persist {
 			c.persistMu.Lock()
 			c.mu.Lock()
+			prevLocale, hadPrevLocale := c.settings["locale"]
 			c.settings["locale"] = rawLocale
 			snapshotSettings := deepCopyMap(c.settings)
 			c.mu.Unlock()
 			saveErr := AtomicJSON(filepath.Join(c.directory, "settings.json"), snapshotSettings)
-			c.persistMu.Unlock()
 			if saveErr != nil {
+				c.mu.Lock()
+				if hadPrevLocale {
+					c.settings["locale"] = prevLocale
+				} else {
+					delete(c.settings, "locale")
+				}
+				c.mu.Unlock()
+				c.persistMu.Unlock()
 				return nil, saveErr
 			}
+			c.persistMu.Unlock()
+		}
+		if c.auth != nil {
+			c.auth.SetLocale(rawLocale)
 		}
 		return map[string]any{"ok": true, "locale": rawLocale, "persisted": persist}, nil
 
@@ -847,11 +856,6 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 		prevVer, hadPrevVer := c.remoteWorkflowVersions[itemID]
 		c.customWorkflows[itemID] = deepCopyMap(item)
 		delete(c.remoteWorkflowVersions, itemID)
-		var baseWorkflows []map[string]any
-		if asString(asMap(c.data["runtime"])["state"]) != "stopped" {
-			baseWorkflows = asMapSlice(c.data["workflows"])
-		}
-		merged := c.mergeWorkflowsLocked(baseWorkflows)
 		c.mu.Unlock()
 		if err := c.saveWorkflows(); err != nil {
 			c.mu.Lock()
@@ -868,6 +872,13 @@ func (c *ColabOneController) dispatchCommand(ctx context.Context, action string,
 			c.mu.Unlock()
 			return nil, err
 		}
+		c.mu.Lock()
+		var baseWorkflows []map[string]any
+		if asString(asMap(c.data["runtime"])["state"]) != "stopped" {
+			baseWorkflows = asMapSlice(c.data["workflows"])
+		}
+		merged := c.mergeWorkflowsLocked(baseWorkflows)
+		c.mu.Unlock()
 		c.Update(map[string]any{"workflows": merged})
 		c.log("已离线保存 ComfyUI 工作流："+asString(item["name"]), "ComfyUI", "info")
 		return item, nil

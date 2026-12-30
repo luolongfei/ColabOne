@@ -93,6 +93,7 @@ const (
 	outputShareRateLimitMaxGlobal     = 25
 	outputShareRateLimitWindow        = 5 * time.Minute
 	outputShareMintRateLimitMaxPerIP  = 20
+	outputShareMintRateLimitMaxGlobal = 100
 	outputShareMintRateLimitWindow    = 1 * time.Minute
 	outputShareSessionIdleEvictAfter  = 30 * time.Minute
 	maxOutputShareConcurrentUnlocks   = 4
@@ -2329,10 +2330,19 @@ func (w *ColabOneWebConsole) recordOutputShareFailureLocked(bucketKey string, no
 }
 
 func (w *ColabOneWebConsole) checkOutputShareMintRateLimitLocked(ip string, now time.Time) int {
+	cutoff := now.Add(-outputShareMintRateLimitWindow)
+	w.globalOutputShareMintAttempts = pruneTimestamps(w.globalOutputShareMintAttempts, cutoff)
+	if len(w.globalOutputShareMintAttempts) >= outputShareMintRateLimitMaxGlobal {
+		wait := w.globalOutputShareMintAttempts[0].Add(outputShareMintRateLimitWindow).Sub(now)
+		secs := int(math.Ceil(wait.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		return secs
+	}
 	if w.outputShareMintAttempts == nil {
 		return 0
 	}
-	cutoff := now.Add(-outputShareMintRateLimitWindow)
 	times := pruneTimestamps(w.outputShareMintAttempts[ip], cutoff)
 	if len(times) == 0 {
 		delete(w.outputShareMintAttempts, ip)
@@ -2355,6 +2365,15 @@ func (w *ColabOneWebConsole) checkAndRecordOutputShareMintLocked(ip string, now 
 		w.outputShareMintAttempts = make(map[string][]time.Time)
 	}
 	cutoff := now.Add(-outputShareMintRateLimitWindow)
+	w.globalOutputShareMintAttempts = pruneTimestamps(w.globalOutputShareMintAttempts, cutoff)
+	if len(w.globalOutputShareMintAttempts) >= outputShareMintRateLimitMaxGlobal {
+		wait := w.globalOutputShareMintAttempts[0].Add(outputShareMintRateLimitWindow).Sub(now)
+		secs := int(math.Ceil(wait.Seconds()))
+		if secs < 1 {
+			secs = 1
+		}
+		return secs
+	}
 	times := pruneTimestamps(w.outputShareMintAttempts[ip], cutoff)
 	if len(times) >= outputShareMintRateLimitMaxPerIP {
 		w.outputShareMintAttempts[ip] = times
@@ -2393,6 +2412,7 @@ func (w *ColabOneWebConsole) checkAndRecordOutputShareMintLocked(ip string, now 
 		}
 	}
 	w.outputShareMintAttempts[ip] = times
+	w.globalOutputShareMintAttempts = append(w.globalOutputShareMintAttempts, now)
 	return 0
 }
 

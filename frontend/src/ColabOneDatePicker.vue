@@ -153,11 +153,13 @@ function handleUpdateValue(val: Dayjs | string | null) {
 
 function handleChange(val: Dayjs | string | null, dateString: string) {
   const next =
-    typeof dateString === "string" && dateString
-      ? dateString
-      : typeof val === "string"
-        ? val
-        : "";
+    typeof val === "string"
+      ? val
+      : val && typeof val.format === "function"
+        ? val.format(props.valueFormat)
+        : typeof dateString === "string"
+          ? dateString
+          : "";
   emit("change", next);
 }
 </script>

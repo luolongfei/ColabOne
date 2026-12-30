@@ -102,6 +102,27 @@ describe("ColabOne i18n catalog integrity", () => {
       }
     }
 
+    // Korean copy uses standard quotation marks rather than Japanese/CJK corner brackets
+    const cornerBracketRe = /[「」『』]/;
+    for (const [key, val] of Object.entries(COLABONE_MESSAGES["ko-KR"])) {
+      expect(
+        cornerBracketRe.test(val),
+        `CJK corner bracket leak in ko-KR[${key}]: ${val}`,
+      ).toBe(false);
+    }
+
+    // Strictly Simplified-only characters must never leak into Traditional zh-TW / zh-HK
+    const simplifiedOnlyRe =
+      /[测该脸键将抠权运现这为发时经动还进过对个关义无学实国长问点总计设载录请试验证图视频画选检编数显备终连断启闭换装传储护隐钥码档页签标栏钮]/;
+    for (const locale of ["zh-TW", "zh-HK"] as const) {
+      for (const [key, val] of Object.entries(COLABONE_MESSAGES[locale])) {
+        expect(
+          simplifiedOnlyRe.test(val),
+          `Simplified Chinese leak in ${locale}[${key}]: ${val}`,
+        ).toBe(false);
+      }
+    }
+
     // Authentic Taiwan vs Hong Kong distinctions
     expect(COLABONE_MESSAGES["zh-TW"]["settings.threadsOption"]).toContain(
       "執行緒",
@@ -212,11 +233,15 @@ describe("ColabOne locale detection & manual-override priority", () => {
     expect(normalizeColabOneLocale("zh-CN-u-hc-h12")).toBe("zh-CN");
     expect(normalizeColabOneLocale("zh-SG")).toBe("zh-CN");
     expect(normalizeColabOneLocale("zh-SG-u-hc-h24")).toBe("zh-CN");
+    expect(normalizeColabOneLocale("zh-MY")).toBe("zh-CN");
+    expect(normalizeColabOneLocale("zh_CN.UTF-8")).toBe("zh-CN");
     expect(normalizeColabOneLocale("zh-TW")).toBe("zh-TW");
     expect(normalizeColabOneLocale("zh-TW-u-ca-roc")).toBe("zh-TW");
+    expect(normalizeColabOneLocale("zh_TW.UTF-8@variant")).toBe("zh-TW");
     expect(normalizeColabOneLocale("zh-Hant")).toBe("zh-TW");
     expect(normalizeColabOneLocale("zh-Hant-TW")).toBe("zh-TW");
     expect(normalizeColabOneLocale("zh-HK")).toBe("zh-HK");
+    expect(normalizeColabOneLocale("zh_HK.UTF-8")).toBe("zh-HK");
     expect(normalizeColabOneLocale("zh-HK-u-nu-latn")).toBe("zh-HK");
     expect(normalizeColabOneLocale("zh-MO")).toBe("zh-HK");
     expect(normalizeColabOneLocale("zh-MO-u-ca-gregory")).toBe("zh-HK");
@@ -228,6 +253,7 @@ describe("ColabOne locale detection & manual-override priority", () => {
     expect(normalizeColabOneLocale("ko_KR")).toBe("ko-KR");
     expect(normalizeColabOneLocale("en")).toBe("en-US");
     expect(normalizeColabOneLocale("en-GB")).toBe("en-US");
+    expect(normalizeColabOneLocale("en_US.UTF-8")).toBe("en-US");
     expect(normalizeColabOneLocale("fr-FR")).toBeNull();
   });
 
@@ -2812,7 +2838,9 @@ describe("ColabOne ComfyUI catalog & digital human backend i18n", () => {
       "已完成 flashvsr_plus 视频扩散超分（共 512 帧，耗时 18.2 秒）",
     ];
 
-    expect(longCatTemplate?.license).toBe("MIT / Apache-2.0");
+    expect(longCatTemplate?.license).toBe(
+      "Multi-Model Non-Commercial / MIT / Apache-2.0",
+    );
 
     const allLongCatNativeSamples = [
       ...new Set([...longCatCatalogStrings, ...stage1To4Messages]),

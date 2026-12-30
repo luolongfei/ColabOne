@@ -35,6 +35,7 @@ interface OverlayHistoryEntry {
   onBack: ColabOneOverlayBackHandler;
   closedByPop: boolean;
   pendingPush: boolean;
+  released: boolean;
 }
 
 export interface ColabOneOverlayHistoryController {
@@ -81,9 +82,11 @@ export function createColabOneOverlayHistoryController(options?: {
   let bound = false;
   let flushScheduled = false;
   let internalGoInFlight = 0;
+  let inPopState = false;
   let goFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   const activeStack: OverlayHistoryEntry[] = [];
   const pushedHistoryIds: number[] = [];
+  const popRegisteredEntries = new Set<OverlayHistoryEntry>();
 
   function clearGoFallbackTimer() {
     if (goFallbackTimer !== null) {
@@ -184,57 +187,73 @@ export function createColabOneOverlayHistoryController(options?: {
 
   function onPopState() {
     if (!win) return;
-    const currentId = readOverlayIdFromState(win.history.state);
+    inPopState = true;
+    popRegisteredEntries.clear();
+    try {
+      const currentId = readOverlayIdFromState(win.history.state);
 
-    // Trim our mirror of browser history entries above currentId.
-    while (
-      pushedHistoryIds.length > 0 &&
-      pushedHistoryIds[pushedHistoryIds.length - 1] > currentId
-    ) {
-      pushedHistoryIds.pop();
-    }
-
-    const wasInternalGo = internalGoInFlight > 0;
-    if (wasInternalGo) {
-      internalGoInFlight -= 1;
-      if (internalGoInFlight === 0) {
-        clearGoFallbackTimer();
+      // Trim our mirror of browser history entries above currentId.
+      while (
+        pushedHistoryIds.length > 0 &&
+        pushedHistoryIds[pushedHistoryIds.length - 1] > currentId
+      ) {
+        pushedHistoryIds.pop();
       }
-    }
 
-    const toClose: OverlayHistoryEntry[] = [];
-    for (let i = activeStack.length - 1; i >= 0; i -= 1) {
-      const item = activeStack[i];
-      if (!item.pendingPush && item.id > currentId) {
-        const [removed] = activeStack.splice(i, 1);
-        removed.closedByPop = true;
-        toClose.push(removed);
-      }
-    }
-
-    const vetoedEntries: OverlayHistoryEntry[] = [];
-    for (const entry of toClose) {
-      try {
-        const result = entry.onBack();
-        if (result === false) {
-          vetoedEntries.push(entry);
+      const wasInternalGo = internalGoInFlight > 0;
+      if (wasInternalGo) {
+        internalGoInFlight -= 1;
+        if (internalGoInFlight === 0) {
+          clearGoFallbackTimer();
         }
-      } catch {
-        // Isolate overlay callback errors.
       }
-    }
 
-    // Re-push any overlays that consumed Back internally (bottom-to-top order).
-    for (let i = vetoedEntries.length - 1; i >= 0; i -= 1) {
-      const entry = vetoedEntries[i];
-      entry.id = nextId++;
-      entry.closedByPop = false;
-      if (internalGoInFlight > 0) {
-        entry.pendingPush = true;
-        activeStack.push(entry);
-      } else if (pushOverlayState(entry)) {
-        activeStack.push(entry);
+      const toClose: OverlayHistoryEntry[] = [];
+      for (let i = activeStack.length - 1; i >= 0; i -= 1) {
+        const item = activeStack[i];
+        if (!item.pendingPush && item.id > currentId) {
+          const [removed] = activeStack.splice(i, 1);
+          removed.closedByPop = true;
+          toClose.push(removed);
+        }
       }
+
+      const vetoedEntries: OverlayHistoryEntry[] = [];
+      for (const entry of toClose) {
+        try {
+          const result = entry.onBack();
+          if (result === false && !entry.released) {
+            vetoedEntries.push(entry);
+          }
+        } catch {
+          // Isolate overlay callback errors.
+        }
+      }
+
+      // Insert vetoed overlays BEFORE any child overlays synchronously registered
+      // inside a vetoing `onBack()`, preserving strict [parent, child] LIFO order.
+      const firstNewIdx = activeStack.findIndex((item) =>
+        popRegisteredEntries.has(item),
+      );
+      let insertIdx = firstNewIdx >= 0 ? firstNewIdx : activeStack.length;
+
+      // Re-push any overlays that consumed Back internally (bottom-to-top order).
+      for (let i = vetoedEntries.length - 1; i >= 0; i -= 1) {
+        const entry = vetoedEntries[i];
+        entry.id = nextId++;
+        entry.closedByPop = false;
+        if (internalGoInFlight > 0) {
+          entry.pendingPush = true;
+          activeStack.splice(insertIdx, 0, entry);
+          insertIdx += 1;
+        } else if (pushOverlayState(entry)) {
+          activeStack.splice(insertIdx, 0, entry);
+          insertIdx += 1;
+        }
+      }
+    } finally {
+      inPopState = false;
+      popRegisteredEntries.clear();
     }
 
     if (internalGoInFlight === 0) {
@@ -269,11 +288,15 @@ export function createColabOneOverlayHistoryController(options?: {
       onBack,
       closedByPop: false,
       pendingPush: false,
+      released: false,
     };
 
-    if (internalGoInFlight > 0) {
+    if (internalGoInFlight > 0 || inPopState) {
       entry.pendingPush = true;
       activeStack.push(entry);
+      if (inPopState) {
+        popRegisteredEntries.add(entry);
+      }
     } else {
       if (!pushOverlayState(entry)) {
         return () => {};
@@ -281,10 +304,10 @@ export function createColabOneOverlayHistoryController(options?: {
       activeStack.push(entry);
     }
 
-    let released = false;
     return () => {
-      if (released) return;
-      released = true;
+      if (entry.released) return;
+      entry.released = true;
+      popRegisteredEntries.delete(entry);
       const idx = activeStack.indexOf(entry);
       if (idx >= 0) {
         activeStack.splice(idx, 1);
@@ -303,7 +326,9 @@ export function createColabOneOverlayHistoryController(options?: {
     }
     activeStack.length = 0;
     pushedHistoryIds.length = 0;
+    popRegisteredEntries.clear();
     internalGoInFlight = 0;
+    inPopState = false;
     flushScheduled = false;
   }
 

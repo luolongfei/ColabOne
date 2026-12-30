@@ -8,6 +8,7 @@ import {
   Collapse as ACollapse,
   CollapsePanel as ACollapsePanel,
   InputNumber as AInputNumber,
+  Popconfirm as APopconfirm,
   Segmented as ASegmented,
   Switch as ASwitch,
   Tag as ATag,
@@ -537,20 +538,29 @@ defineExpose({
               </template>
               {{ t("webConsole.copyPasscodeBtn") }}
             </AButton>
-            <AButton
+            <APopconfirm
               v-if="props.state.active_sessions > 0"
-              size="small"
-              danger
-              :loading="props.revoking"
-              :disabled="props.saving"
-              data-testid="settings-web-console-revoke-btn"
-              @click="emit('revokeSessions')"
+              placement="topRight"
+              :title="t('webConsole.revokeSessionsBtn')"
+              :ok-text="t('common.confirm')"
+              :cancel-text="t('common.cancel')"
+              :ok-button-props="{ danger: true }"
+              :disabled="props.saving || props.revoking"
+              @confirm="emit('revokeSessions')"
             >
-              <template #icon>
-                <PhSignOut :size="14" />
-              </template>
-              {{ t("webConsole.revokeSessionsBtn") }}
-            </AButton>
+              <AButton
+                size="small"
+                danger
+                :loading="props.revoking"
+                :disabled="props.saving"
+                data-testid="settings-web-console-revoke-btn"
+              >
+                <template #icon>
+                  <PhSignOut :size="14" />
+                </template>
+                {{ t("webConsole.revokeSessionsBtn") }}
+              </AButton>
+            </APopconfirm>
           </div>
           <span
             class="co-webconsole-hint"
@@ -708,18 +718,27 @@ defineExpose({
             </template>
             {{ t("webConsole.copyPasscodeBtn") }}
           </AButton>
-          <AButton
-            size="small"
-            :loading="props.passcodeBusy"
-            :disabled="props.saving"
-            data-testid="settings-web-console-rotate-passcode-btn"
-            @click="onRotatePasscode"
+          <APopconfirm
+            placement="topRight"
+            :title="t('webConsole.rotatePasscodeBtn')"
+            :ok-text="t('common.confirm')"
+            :cancel-text="t('common.cancel')"
+            :ok-button-props="{ danger: true }"
+            :disabled="props.saving || props.passcodeBusy"
+            @confirm="onRotatePasscode"
           >
-            <template #icon>
-              <PhArrowsClockwise :size="13" />
-            </template>
-            {{ t("webConsole.rotatePasscodeBtn") }}
-          </AButton>
+            <AButton
+              size="small"
+              :loading="props.passcodeBusy"
+              :disabled="props.saving"
+              data-testid="settings-web-console-rotate-passcode-btn"
+            >
+              <template #icon>
+                <PhArrowsClockwise :size="13" />
+              </template>
+              {{ t("webConsole.rotatePasscodeBtn") }}
+            </AButton>
+          </APopconfirm>
         </div>
       </div>
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import math
 import os
 import select
 import shutil
@@ -34,6 +35,10 @@ from server.avatar_engines import (
     _ensure_parent_venv_pth,
     _sanitized_env,
     parse_colabone_progress_line,
+)
+from server.tts_engines import (
+    _collect_installed_torch_constraints,
+    _write_torch_constraints_file,
 )
 
 # ---------------------------------------------------------------------------
@@ -325,29 +330,38 @@ class ColabOneAudioExtractEnvManager:
             return InterruptedError(msg)
 
     @staticmethod
-    def _terminate_proc_group(proc: subprocess.Popen[str], *, force: bool = False) -> None:
+    def _terminate_proc_group(proc: subprocess.Popen[Any], *, force: bool = False) -> None:
+        if proc.poll() is not None:
+            return
         sig = signal.SIGKILL if force else signal.SIGTERM
+        pgid: int | None = None
         try:
-            os.killpg(os.getpgid(proc.pid), sig)
-        except Exception:
-            try:
-                if force:
-                    proc.kill()
-                else:
-                    proc.terminate()
-            except Exception:
-                pass
+            candidate_pgid = os.getpgid(proc.pid)
+            if candidate_pgid > 0 and candidate_pgid != os.getpgrp():
+                pgid = candidate_pgid
+        except OSError:
+            pgid = None
+        try:
+            if pgid is not None:
+                os.killpg(pgid, sig)
+            elif force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
         if not force:
             try:
                 proc.wait(timeout=3.0)
                 return
             except Exception:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
+                if proc.poll() is None:
                     try:
-                        proc.kill()
-                    except Exception:
+                        if pgid is not None:
+                            os.killpg(pgid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
                         pass
         try:
             proc.wait(timeout=5.0)
@@ -435,51 +449,182 @@ class ColabOneAudioExtractEnvManager:
         for proc in procs:
             self._terminate_proc_group(proc, force=False)
 
-    def ensure_optional_repo(self, repo_key: str) -> Path:
+    def _run_setup_command(
+        self,
+        cmd: list[str],
+        *,
+        env: dict[str, str],
+        timeout_seconds: float = 600.0,
+        task_id: str = "",
+        is_cancelled: Callable[[], bool] | None = None,
+        label: str = "音频提取环境初始化",
+    ) -> str:
+        if callable(is_cancelled) and is_cancelled():
+            raise self._cancelled_error("音频提取任务已取消")
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=False,
+            bufsize=0,
+            env=env,
+            start_new_session=True,
+        )
+        proc_key = f"setup:{task_id or proc.pid}"
+        with self._lock:
+            self._active_procs[proc_key] = proc
+
+        deadline = time.monotonic() + float(timeout_seconds)
+        chunks: list[bytes] = []
+        total_bytes = 0
+        max_capture = 65536
+        try:
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            eof = False
+            while not eof:
+                if callable(is_cancelled) and is_cancelled():
+                    self._terminate_proc_group(proc, force=False)
+                    raise self._cancelled_error("音频提取任务已取消")
+                if time.monotonic() > deadline:
+                    self._terminate_proc_group(proc, force=True)
+                    raise TimeoutError(f"{label}超时（{int(timeout_seconds)} 秒）")
+                ready, _, _ = select.select([fd], [], [], 0.25)
+                if ready:
+                    data = os.read(fd, 4096)
+                    if not data:
+                        eof = True
+                    else:
+                        chunks.append(data)
+                        total_bytes += len(data)
+                        while total_bytes > max_capture and len(chunks) > 1:
+                            dropped = chunks.pop(0)
+                            total_bytes -= len(dropped)
+                elif proc.poll() is not None:
+                    while select.select([fd], [], [], 0.0)[0]:
+                        data = os.read(fd, 4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                        total_bytes += len(data)
+                        while total_bytes > max_capture and len(chunks) > 1:
+                            dropped = chunks.pop(0)
+                            total_bytes -= len(dropped)
+                    eof = True
+            rc = proc.wait(timeout=30)
+        finally:
+            with self._lock:
+                self._active_procs.pop(proc_key, None)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                self._terminate_proc_group(proc, force=True)
+
+        output = b"".join(chunks).decode("utf-8", errors="replace")
+        if rc != 0:
+            snippet = " | ".join(
+                ln.strip() for ln in output.splitlines() if ln.strip()
+            )[-400:]
+            raise RuntimeError(f"{label}失败（code={rc}）：{snippet}")
+        return output
+
+    def ensure_optional_repo(
+        self,
+        repo_key: str,
+        *,
+        task_id: str = "",
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> Path:
         if repo_key not in COLABONE_AUDIO_EXTRACT_REPOS:
             raise ValueError(f"未知的可选推理仓库：{repo_key}")
         with self._get_env_lock(f"repo:{repo_key}"):
-            return self._ensure_git_repo(repo_key)
+            return self._ensure_git_repo(
+                repo_key,
+                task_id=task_id,
+                is_cancelled=is_cancelled,
+            )
 
-    def _ensure_git_repo(self, repo_key: str) -> Path:
+    def _ensure_git_repo(
+        self,
+        repo_key: str,
+        *,
+        task_id: str = "",
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> Path:
         spec = COLABONE_AUDIO_EXTRACT_REPOS[repo_key]
         dst = self.repos_root / repo_key
         marker = dst / ".colabone_commit"
-        commit = str(spec["commit"])
-        if dst.is_dir() and marker.is_file() and marker.read_text("utf-8").strip() == commit:
-            return dst
+        commit = str(spec["commit"]).strip()
+        if dst.is_dir() and not dst.is_symlink() and marker.is_file() and not marker.is_symlink():
+            try:
+                if marker.read_text("utf-8").strip() == commit:
+                    return dst
+            except OSError:
+                pass
         self.repos_root.mkdir(parents=True, exist_ok=True)
-        if dst.exists():
-            shutil.rmtree(dst, ignore_errors=True)
+        if dst.exists() or dst.is_symlink():
+            if dst.is_symlink():
+                dst.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(dst, ignore_errors=True)
         env = _sanitized_env()
-        subprocess.run(
-            ["git", "clone", "--depth", "1", str(spec["repo"]), str(dst)],
-            check=True,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(dst), "fetch", "--depth", "1", "origin", commit],
-            check=False,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(dst), "checkout", "--force", commit],
-            check=False,
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        marker.write_text(commit, encoding="utf-8")
-        return dst
+        try:
+            self._run_setup_command(
+                ["git", "clone", "--depth", "1", str(spec["repo"]), str(dst)],
+                env=env,
+                timeout_seconds=300.0,
+                task_id=task_id,
+                is_cancelled=is_cancelled,
+                label=f"克隆仓库 {repo_key}",
+            )
+            self._run_setup_command(
+                ["git", "-C", str(dst), "fetch", "--depth", "1", "origin", commit],
+                env=env,
+                timeout_seconds=300.0,
+                task_id=task_id,
+                is_cancelled=is_cancelled,
+                label=f"拉取仓库提交 {repo_key}@{commit[:10]}",
+            )
+            self._run_setup_command(
+                ["git", "-C", str(dst), "checkout", "--force", commit],
+                env=env,
+                timeout_seconds=60.0,
+                task_id=task_id,
+                is_cancelled=is_cancelled,
+                label=f"检出仓库提交 {repo_key}@{commit[:10]}",
+            )
+            head_out = self._run_setup_command(
+                ["git", "-C", str(dst), "rev-parse", "HEAD"],
+                env=env,
+                timeout_seconds=30.0,
+                task_id=task_id,
+                is_cancelled=is_cancelled,
+                label=f"校验仓库提交 {repo_key}",
+            )
+            actual_head = next(
+                (ln.strip() for ln in head_out.splitlines() if ln.strip()),
+                "",
+            )
+            if actual_head != commit:
+                raise RuntimeError(
+                    f"仓库 {repo_key} 提交校验不一致：期望 {commit}，实际 {actual_head or '未知'}"
+                )
+            marker.write_text(commit, encoding="utf-8")
+            return dst
+        except BaseException:
+            shutil.rmtree(dst, ignore_errors=True)
+            raise
 
     def ensure_worker_env(
         self,
         worker_kind: str,
         *,
+        task_id: str = "",
+        is_cancelled: Callable[[], bool] | None = None,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> tuple[Path, Path]:
         if worker_kind not in _WORKER_SPECS:
@@ -493,6 +638,7 @@ class ColabOneAudioExtractEnvManager:
             venv_dir = self.venvs_root / worker_kind
             py_bin = venv_dir / "bin" / "python"
             ready_marker = venv_dir / ".colabone_ready.json"
+            torch_constraints = _collect_installed_torch_constraints()
             expected_sig = {
                 "worker": worker_kind,
                 "packages": list(spec.get("pip_packages") or []),
@@ -500,8 +646,9 @@ class ColabOneAudioExtractEnvManager:
                     (rk, COLABONE_AUDIO_EXTRACT_REPOS[rk]["commit"])
                     for rk in (spec.get("git_repos") or [])
                 ],
+                "torch_constraints": torch_constraints,
             }
-            if py_bin.is_file() and ready_marker.is_file():
+            if py_bin.is_file() and ready_marker.is_file() and not ready_marker.is_symlink():
                 try:
                     existing = json.loads(ready_marker.read_text("utf-8"))
                     if existing == expected_sig:
@@ -509,53 +656,96 @@ class ColabOneAudioExtractEnvManager:
                 except Exception:
                     pass
 
+            if callable(is_cancelled) and is_cancelled():
+                raise self._cancelled_error("音频提取任务已取消")
             if callable(on_progress):
                 on_progress(5.0, f"首次按需初始化隔离推理环境（{worker_kind}）...")
             self.venvs_root.mkdir(parents=True, exist_ok=True)
+            if ready_marker.exists() or ready_marker.is_symlink():
+                ready_marker.unlink(missing_ok=True)
             env = _sanitized_env()
-            if not py_bin.is_file():
-                subprocess.run(
-                    [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
-                    check=True,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-            _ensure_parent_venv_pth(venv_dir)
-            pkgs = list(spec.get("pip_packages") or [])
-            if pkgs:
-                if callable(on_progress):
-                    on_progress(15.0, f"正在安装 {worker_kind} 推理依赖包...")
-                subprocess.run(
-                    [str(py_bin), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", *pkgs],
-                    check=True,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-            for rk in spec.get("git_repos") or []:
-                if callable(on_progress):
-                    on_progress(35.0, f"正在拉取并安装 {rk} 源码仓库...")
-                repo_dir = self._ensure_git_repo(rk)
-                subprocess.run(
-                    [
+            created_fresh_venv = not py_bin.is_file()
+            try:
+                if created_fresh_venv:
+                    if venv_dir.exists() or venv_dir.is_symlink():
+                        if venv_dir.is_symlink():
+                            venv_dir.unlink(missing_ok=True)
+                        else:
+                            shutil.rmtree(venv_dir, ignore_errors=True)
+                    self._run_setup_command(
+                        [sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)],
+                        env=env,
+                        timeout_seconds=300.0,
+                        task_id=task_id,
+                        is_cancelled=is_cancelled,
+                        label=f"创建隔离虚拟环境 {worker_kind}",
+                    )
+                _ensure_parent_venv_pth(venv_dir)
+                pkgs = list(spec.get("pip_packages") or [])
+                if pkgs:
+                    if callable(on_progress):
+                        on_progress(15.0, f"正在安装 {worker_kind} 推理依赖包...")
+                    pip_cmd = [
                         str(py_bin),
                         "-m",
                         "pip",
                         "install",
                         "--quiet",
-                        "--no-build-isolation",
-                        "--no-deps",
-                        "-e",
-                        str(repo_dir),
-                    ],
-                    check=False,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-            atomic_json(ready_marker, expected_sig)
-            return py_bin, script_path
+                        "--disable-pip-version-check",
+                    ]
+                    if torch_constraints:
+                        constraints_path = _write_torch_constraints_file(
+                            self.venvs_root / f".{worker_kind}-torch-constraints.txt",
+                            torch_constraints,
+                        )
+                        pip_cmd.extend(["-c", str(constraints_path)])
+                    pip_cmd.extend(pkgs)
+                    self._run_setup_command(
+                        pip_cmd,
+                        env=env,
+                        timeout_seconds=900.0,
+                        task_id=task_id,
+                        is_cancelled=is_cancelled,
+                        label=f"安装 {worker_kind} 推理依赖包",
+                    )
+                for rk in spec.get("git_repos") or []:
+                    if callable(on_progress):
+                        on_progress(35.0, f"正在拉取并安装 {rk} 源码仓库...")
+                    repo_dir = self._ensure_git_repo(
+                        rk,
+                        task_id=task_id,
+                        is_cancelled=is_cancelled,
+                    )
+                    self._run_setup_command(
+                        [
+                            str(py_bin),
+                            "-m",
+                            "pip",
+                            "install",
+                            "--quiet",
+                            "--disable-pip-version-check",
+                            "--no-build-isolation",
+                            "--no-deps",
+                            "-e",
+                            str(repo_dir),
+                        ],
+                        env=env,
+                        timeout_seconds=300.0,
+                        task_id=task_id,
+                        is_cancelled=is_cancelled,
+                        label=f"安装 {rk} 源码包",
+                    )
+                atomic_json(ready_marker, expected_sig)
+                return py_bin, script_path
+            except BaseException:
+                if ready_marker.exists() or ready_marker.is_symlink():
+                    try:
+                        ready_marker.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if created_fresh_venv:
+                    shutil.rmtree(venv_dir, ignore_errors=True)
+                raise
 
     def run_worker(
         self,
@@ -569,7 +759,12 @@ class ColabOneAudioExtractEnvManager:
     ) -> dict[str, Any]:
         if callable(is_cancelled) and is_cancelled():
             raise self._cancelled_error("音频提取任务已取消")
-        py_bin, script_path = self.ensure_worker_env(worker_kind, on_progress=on_progress)
+        py_bin, script_path = self.ensure_worker_env(
+            worker_kind,
+            task_id=task_id,
+            is_cancelled=is_cancelled,
+            on_progress=on_progress,
+        )
         if callable(is_cancelled) and is_cancelled():
             raise self._cancelled_error("音频提取任务已取消")
         # Refresh LRU mtime on cache directories touched by this worker kind.
@@ -615,6 +810,7 @@ class ColabOneAudioExtractEnvManager:
 
             proc = subprocess.Popen(
                 [str(py_bin), str(script_path), "--job", str(job_path), "--result", str(result_path)],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=False,
@@ -639,7 +835,15 @@ class ColabOneAudioExtractEnvManager:
                         tail_lines.pop(0)
                 parsed = parse_colabone_progress_line(line)
                 if parsed is not None and callable(on_progress):
-                    on_progress(parsed[0], parsed[1])
+                    raw_pct = parsed.get("progress")
+                    if (
+                        isinstance(raw_pct, (int, float))
+                        and not isinstance(raw_pct, bool)
+                        and math.isfinite(float(raw_pct))
+                    ):
+                        pct = max(0.0, min(100.0, float(raw_pct)))
+                        msg = str(parsed.get("message") or "")
+                        on_progress(pct, msg)
 
             try:
                 assert proc.stdout is not None
@@ -680,6 +884,11 @@ class ColabOneAudioExtractEnvManager:
             finally:
                 with self._lock:
                     self._active_procs.pop(proc_key, None)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
                 if proc.poll() is None:
                     self._terminate_proc_group(proc, force=True)
 

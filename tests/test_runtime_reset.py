@@ -378,10 +378,13 @@ def test_reset_removes_readonly_files_and_clears_subsystem_caches(tmp_path, monk
     rt.comfy.packs.active_pack_signature = "sig-1"
     rt.comfy.packs._pending_pip_restart = True
     rt.comfy.tts._checked_envs["qwen3_tts"] = (1.0, True)
+    rt.comfy.audio_extract._completed_uploads["up-1"] = {"id": "up-1"}
+    rt.comfy.audio_extract._probe_cache["probe-1"] = {"duration_sec": 3.0}
     rt.public_api.total = 7
     rt.public_api.completed = 6
     rt.public_api.failed = 1
     rt.public_api.error = "stale error"
+    rt.public_api._sched_cond = None
     rt.public_api.request_history.append({"id": "req-1"})
     rt.public_api._unsupported_native_dialects.add("responses")
     rt.live._error = "stale live error"
@@ -408,6 +411,8 @@ def test_reset_removes_readonly_files_and_clears_subsystem_caches(tmp_path, monk
     assert rt.comfy.packs.active_pack_signature == ""
     assert rt.comfy.packs._pending_pip_restart is False
     assert rt.comfy.tts._checked_envs == {}
+    assert rt.comfy.audio_extract._completed_uploads == {}
+    assert rt.comfy.audio_extract._probe_cache == {}
     assert rt.public_api.total == 0
     assert rt.public_api.completed == 0
     assert rt.public_api.failed == 0
@@ -549,6 +554,75 @@ def test_start_and_terminate_engine_kills_entire_process_group(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group semantics")
+def test_terminate_engine_reaps_surviving_grandchild_after_leader_exits_and_status_respects_starting(
+    tmp_path,
+):
+    rt = ColabOneRuntime(tmp_path / "remote", CATALOG)
+    child_pid_file = tmp_path / "orphan_worker.pid"
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "sys.exit(1)\n"
+    )
+    task = SimpleNamespace(check=lambda: None)
+    proc = rt._start_engine(
+        task,
+        [sys.executable, "-c", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        # Wait for the leader to spawn the grandchild and exit, then reap the leader via poll().
+        deadline = time.monotonic() + 5.0
+        while (not child_pid_file.is_file() or proc.poll() is None) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid_file.is_file()
+        assert proc.poll() is not None
+        grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Grandchild is still alive in the leader's process group even though leader exited.
+        os.kill(grandchild_pid, 0)
+
+        # While _engine_starting is True (during _load()), status() must NOT clear self.proc.
+        rt.status(fast=True)
+        assert rt.proc is proc
+
+        # _stop_engine(proc) must still kill the orphaned grandchild via process group.
+        rt._stop_engine(proc)
+
+        wait_dead = time.monotonic() + 5.0
+        while time.monotonic() < wait_dead:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+    finally:
+        rt._stop_engine(proc)
+
+
+def test_quiescing_blocks_mutating_model_endpoints(tmp_path):
+    from server.runtime import ColabOneConflictError
+
+    rt = ColabOneRuntime(tmp_path / "remote", CATALOG)
+    model_id = next(iter(rt.models))
+    spec = rt.models[model_id].model_dump()
+    rt.quiescing = True
+
+    with pytest.raises(ColabOneConflictError):
+        rt.add_model(spec)
+    with pytest.raises(ColabOneConflictError):
+        rt.update_model_api_id(model_id, "custom-api-id")
+    with pytest.raises(ColabOneConflictError):
+        rt.unload()
+    with pytest.raises(ColabOneConflictError):
+        rt.delete(model_id)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group semantics")
 def test_terminate_engine_sigkills_sigterm_ignoring_grandchild_after_leader_exits(tmp_path):
     rt = ColabOneRuntime(tmp_path / "remote", CATALOG)
     child_pid_file = tmp_path / "stubborn_grandchild.pid"
@@ -595,6 +669,75 @@ def test_terminate_engine_sigkills_sigterm_ignoring_grandchild_after_leader_exit
             os.kill(grandchild_pid, 0)
     finally:
         rt._stop_engine()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process-group semantics")
+def test_terminate_engine_reaps_surviving_grandchild_after_leader_exits_and_status_respects_starting(
+    tmp_path,
+):
+    rt = ColabOneRuntime(tmp_path / "remote", CATALOG)
+    child_pid_file = tmp_path / "orphan_worker.pid"
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(child_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "sys.exit(1)\n"
+    )
+    task = SimpleNamespace(check=lambda: None)
+    proc = rt._start_engine(
+        task,
+        [sys.executable, "-c", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        # Wait for the leader to spawn the grandchild and exit, then reap the leader via poll().
+        deadline = time.monotonic() + 5.0
+        while (not child_pid_file.is_file() or proc.poll() is None) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert child_pid_file.is_file()
+        assert proc.poll() is not None
+        grandchild_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        # Grandchild is still alive in the leader's process group even though leader exited.
+        os.kill(grandchild_pid, 0)
+
+        # While _engine_starting is True (during _load()), status() must NOT clear self.proc.
+        rt.status(fast=True)
+        assert rt.proc is proc
+
+        # _stop_engine(proc) must still kill the orphaned grandchild via process group.
+        rt._stop_engine(proc)
+
+        wait_dead = time.monotonic() + 5.0
+        while time.monotonic() < wait_dead:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild_pid, 0)
+    finally:
+        rt._stop_engine(proc)
+
+
+def test_quiescing_blocks_mutating_model_endpoints(tmp_path):
+    from server.runtime import ColabOneConflictError
+
+    rt = ColabOneRuntime(tmp_path / "remote", CATALOG)
+    model_id = next(iter(rt.models))
+    spec = rt.models[model_id].model_dump()
+    rt.quiescing = True
+
+    with pytest.raises(ColabOneConflictError):
+        rt.add_model(spec)
+    with pytest.raises(ColabOneConflictError):
+        rt.update_model_api_id(model_id, "custom-api-id")
+    with pytest.raises(ColabOneConflictError):
+        rt.unload()
+    with pytest.raises(ColabOneConflictError):
+        rt.delete(model_id)
         if grandchild_pid > 0:
             try:
                 os.kill(grandchild_pid, 9)

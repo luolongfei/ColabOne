@@ -8,6 +8,7 @@ export const COLABONE_SHARE_ACTIVE_HEARTBEAT_MS = 2500;
 export const COLABONE_SHARE_BACKGROUND_HEARTBEAT_MS = 10000;
 export const COLABONE_SHARE_IDLE_TIMEOUT_MS = 45000;
 export const COLABONE_SHARE_MOUSEMOVE_THROTTLE_MS = 3000;
+export const COLABONE_SHARE_SCROLL_THROTTLE_MS = 500;
 
 export interface ColabOneShareGuestActivity {
   kind: ColabOneWorkflowShareActivityKind;
@@ -94,13 +95,21 @@ export function createColabOneSharePresenceTracker(
 
   let running = false;
   let offlineSent = false;
+  let inFlight = false;
+  let pendingRefresh = false;
+  let consecutiveFailures = 0;
   let lastInteractionAt = nowFn();
   let lastMouseMoveAt = 0;
+  let lastScrollAt = 0;
   let lastSentState: ColabOneWorkflowSharePresenceState | null = null;
   let lastSentActivitySig = "";
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   let activityTimer: ReturnType<typeof setTimeout> | null = null;
   let activity: ColabOneShareGuestActivity = { kind: "home" };
+
+  function isBrowserOffline(): boolean {
+    return typeof navigator !== "undefined" && navigator.onLine === false;
+  }
 
   function clearHeartbeatTimer() {
     if (heartbeatTimer !== null) {
@@ -168,29 +177,107 @@ export function createColabOneSharePresenceTracker(
     };
   }
 
-  function sendNow(opts?: {
-    overrideState?: ColabOneWorkflowSharePresenceState;
-    keepalive?: boolean;
-  }) {
-    const payload = buildPayload(opts?.overrideState);
-    lastSentState = payload.state;
-    lastSentActivitySig = activitySig(activity);
-    void options.report(payload, { keepalive: Boolean(opts?.keepalive) });
+  function computeNextDelayMs(): number {
+    const cur = computeState();
+    const baseDelay =
+      cur.state === "background" ? backgroundHeartbeatMs : activeHeartbeatMs;
+    if (consecutiveFailures <= 0) {
+      return baseDelay;
+    }
+    const backedOff = Math.min(
+      backgroundHeartbeatMs,
+      activeHeartbeatMs * Math.pow(2, Math.min(consecutiveFailures, 4)),
+    );
+    return Math.max(baseDelay, backedOff);
   }
 
   function scheduleHeartbeat() {
     clearHeartbeatTimer();
-    if (!running) return;
-    const cur = computeState();
-    const delay =
-      cur.state === "background" ? backgroundHeartbeatMs : activeHeartbeatMs;
+    if (!running || offlineSent || inFlight || isBrowserOffline()) return;
+    const delay = computeNextDelayMs();
     heartbeatTimer = setTimeout(() => {
       heartbeatTimer = null;
-      if (!running) return;
+      if (!running || offlineSent) return;
+      if (isBrowserOffline()) return;
       offlineSent = false;
       sendNow();
-      scheduleHeartbeat();
     }, delay);
+  }
+
+  function finishNonKeepaliveSend(ok: boolean) {
+    inFlight = false;
+    consecutiveFailures = ok ? 0 : consecutiveFailures + 1;
+    if (!running || offlineSent) {
+      pendingRefresh = false;
+      return;
+    }
+    if (isBrowserOffline()) {
+      pendingRefresh = false;
+      clearHeartbeatTimer();
+      return;
+    }
+    if (pendingRefresh) {
+      pendingRefresh = false;
+      sendNow();
+      return;
+    }
+    scheduleHeartbeat();
+  }
+
+  function sendNow(opts?: {
+    overrideState?: ColabOneWorkflowSharePresenceState;
+    keepalive?: boolean;
+  }) {
+    const keepalive = Boolean(opts?.keepalive);
+    if (!keepalive) {
+      if (isBrowserOffline()) {
+        clearHeartbeatTimer();
+        return;
+      }
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
+    }
+    const payload = buildPayload(opts?.overrideState);
+    lastSentState = payload.state;
+    lastSentActivitySig = activitySig(activity);
+    if (keepalive) {
+      try {
+        void Promise.resolve(options.report(payload, { keepalive: true })).catch(
+          () => {},
+        );
+      } catch {
+        // Ignore keepalive report errors during unload/hide
+      }
+      return;
+    }
+
+    clearHeartbeatTimer();
+    inFlight = true;
+    let result: Promise<boolean> | boolean | void;
+    try {
+      result = options.report(payload, { keepalive: false });
+    } catch {
+      finishNonKeepaliveSend(false);
+      return;
+    }
+    if (
+      result &&
+      typeof (result as PromiseLike<boolean>).then === "function"
+    ) {
+      (result as Promise<boolean>)
+        .then(
+          (ok) => {
+            finishNonKeepaliveSend(ok !== false);
+          },
+          () => {
+            finishNonKeepaliveSend(false);
+          },
+        );
+    } else {
+      finishNonKeepaliveSend(result !== false);
+    }
   }
 
   function sendTransitionIfChanged(force = false, keepalive = false) {
@@ -202,7 +289,9 @@ export function createColabOneSharePresenceTracker(
     }
     offlineSent = false;
     sendNow({ keepalive });
-    scheduleHeartbeat();
+    if (keepalive) {
+      scheduleHeartbeat();
+    }
   }
 
   function sendOfflineBeacon() {
@@ -245,6 +334,31 @@ export function createColabOneSharePresenceTracker(
     if (lastSentState !== "active" && readVisible()) {
       sendTransitionIfChanged(false);
     }
+  }
+
+  function onScrollOrWheel() {
+    if (!running) return;
+    const ts = nowFn();
+    const needsWake = lastSentState !== "active" && readVisible();
+    if (!needsWake && ts - lastScrollAt < COLABONE_SHARE_SCROLL_THROTTLE_MS) {
+      return;
+    }
+    lastScrollAt = ts;
+    lastInteractionAt = ts;
+    if (needsWake) {
+      sendTransitionIfChanged(false);
+    }
+  }
+
+  function onOnline() {
+    if (!running || offlineSent) return;
+    consecutiveFailures = 0;
+    lastInteractionAt = nowFn();
+    sendNow();
+  }
+
+  function onOffline() {
+    clearHeartbeatTimer();
   }
 
   function onMouseMove() {
@@ -297,13 +411,15 @@ export function createColabOneSharePresenceTracker(
       window.addEventListener("touchstart", onUserInteraction, {
         passive: true,
       });
-      window.addEventListener("wheel", onUserInteraction, { passive: true });
+      window.addEventListener("wheel", onScrollOrWheel, { passive: true });
       // scroll does not bubble; capture phase catches nested scroll containers (.co-share-scroll / drawers).
-      window.addEventListener("scroll", onUserInteraction, {
+      window.addEventListener("scroll", onScrollOrWheel, {
         passive: true,
         capture: true,
       });
       window.addEventListener("mousemove", onMouseMove, { passive: true });
+      window.addEventListener("online", onOnline);
+      window.addEventListener("offline", onOffline);
     }
   }
 
@@ -319,9 +435,11 @@ export function createColabOneSharePresenceTracker(
       window.removeEventListener("pointerdown", onUserInteraction);
       window.removeEventListener("keydown", onUserInteraction);
       window.removeEventListener("touchstart", onUserInteraction);
-      window.removeEventListener("wheel", onUserInteraction);
-      window.removeEventListener("scroll", onUserInteraction, true);
+      window.removeEventListener("wheel", onScrollOrWheel);
+      window.removeEventListener("scroll", onScrollOrWheel, true);
       window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
     }
   }
 
@@ -330,14 +448,17 @@ export function createColabOneSharePresenceTracker(
       if (running) return;
       running = true;
       offlineSent = false;
+      pendingRefresh = false;
+      consecutiveFailures = 0;
       lastInteractionAt = nowFn();
       bindEvents();
       sendNow();
-      scheduleHeartbeat();
     },
     stop(sendOffline = false) {
       if (!running) return;
       running = false;
+      pendingRefresh = false;
+      consecutiveFailures = 0;
       unbindEvents();
       clearHeartbeatTimer();
       clearActivityTimer();
@@ -369,7 +490,6 @@ export function createColabOneSharePresenceTracker(
       if (!running) return;
       offlineSent = false;
       sendNow();
-      scheduleHeartbeat();
     },
     getState() {
       return computeState().state;

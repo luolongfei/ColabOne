@@ -117,6 +117,7 @@ export interface ColabOneMigrationCredentialsSummary {
   has_comfy_canvas: boolean;
   comfy_canvas_domain: string;
   has_live_external_llm: boolean;
+  has_ai_providers: boolean;
   has_notifications: boolean;
   configured_count: number;
 }

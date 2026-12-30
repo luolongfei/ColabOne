@@ -42,6 +42,7 @@ import {
   isWorkflowFieldVisible,
   missingRequiredWorkflowFields,
   moveColabOnePinnedWorkflow,
+  outputAssetText,
   outputBlobURL,
   parseColabOneFashionPhotoMeta,
   parseColabOneFashionPoseShots,
@@ -949,6 +950,74 @@ describe("outputBlobURL", () => {
     const blob = createSpy.mock.calls[0]?.[0] as Blob;
     expect(blob.type).toBe("image/png");
     expect(blob.size).toBe(11);
+  });
+});
+
+describe("outputAssetText", () => {
+  it("streams chunked UTF-8 subtitle/text outputs and verifies SHA-256", async () => {
+    const subtitle = "1\n00:00:00,000 --> 00:00:02,000\n你好，ColabOne！\n";
+    const encodedBytes = new TextEncoder().encode(subtitle);
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", encodedBytes);
+    const expectedSha = Array.from(new Uint8Array(digest), (n) =>
+      n.toString(16).padStart(2, "0"),
+    ).join("");
+    const toBase64 = (bytes: Uint8Array) => {
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 1) {
+        bin += String.fromCharCode(bytes[i]);
+      }
+      return btoa(bin);
+    };
+    const split = 16;
+    const part1 = encodedBytes.slice(0, split);
+    const part2 = encodedBytes.slice(split);
+
+    mockCommand
+      .mockResolvedValueOnce({
+        data: toBase64(part1),
+        offset: 0,
+        size: encodedBytes.length,
+        sha256: expectedSha,
+        mime: "application/x-subrip; charset=utf-8",
+      })
+      .mockResolvedValueOnce({
+        data: toBase64(part2),
+        offset: part1.length,
+        size: encodedBytes.length,
+        sha256: expectedSha,
+        mime: "application/x-subrip; charset=utf-8",
+      });
+
+    const decoded = await outputAssetText("sub_out_1");
+    expect(decoded).toBe(subtitle);
+  });
+
+  it("rejects disallowed MIMEs, oversized text (> 8 MiB), and aborted signals", async () => {
+    mockCommand.mockResolvedValueOnce({
+      data: btoa("fake-video"),
+      offset: 0,
+      size: 10,
+      mime: "video/mp4",
+    });
+    await expect(outputAssetText("sub_bad_mime")).rejects.toThrow(
+      t("comfy.errUnsupportedPreview"),
+    );
+
+    mockCommand.mockResolvedValueOnce({
+      data: btoa("a"),
+      offset: 0,
+      size: 8 * 1024 * 1024 + 1,
+      mime: "text/plain",
+    });
+    await expect(outputAssetText("sub_too_big")).rejects.toThrow(
+      t("comfy.errInvalidOutputSize"),
+    );
+
+    const ctrl = new AbortController();
+    ctrl.abort();
+    await expect(outputAssetText("sub_aborted", ctrl.signal)).rejects.toThrow(
+      "Aborted",
+    );
   });
 });
 

@@ -12,7 +12,7 @@
       "role": "vad",
       "description": "轻量级 CPU 实时语音活动检测（VAD），支持 160ms 快速打断起音判定与 380ms 静音断句。",
       "repo": "snakers4/silero-vad",
-      "revision": "master",
+      "revision": "",
       "source_repo": "https://github.com/snakers4/silero-vad.git",
       "device": "cpu",
       "license": "MIT",
@@ -33,7 +33,7 @@
       "role": "asr",
       "description": "阿里通义多语种超低延迟流式语音识别与情绪标签模型，适合直播间实时语音对话。",
       "repo": "FunAudioLLM/SenseVoiceSmall",
-      "revision": "main",
+      "revision": "3847d57b6bdf2dd8875cb1508d2af43d80a16bf7",
       "source_repo": "https://github.com/FunAudioLLM/SenseVoice.git",
       "device": "cuda",
       "license": "MIT (code) / FunAudioLLM Model License (weights)",
@@ -101,7 +101,9 @@
       "ttfa_ms": 170,
       "pip_packages": [
         "voxcpm",
+        "transformers>=4.36.2,<5",
         "soundfile",
+        "pyloudnorm",
         "huggingface-hub"
       ]
     }

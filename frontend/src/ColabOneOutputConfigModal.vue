@@ -33,6 +33,7 @@ import {
   type ColabOneConfigDetailPoseShot,
 } from "./colabOneOutputProvenance";
 import { normalizeColabOneWorkflowDisplayName } from "./colabOneOutputGallery";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import {
   formatOutputCreatedAt,
   formatOutputSize,
@@ -85,6 +86,25 @@ const emit = defineEmits<{
 const rawJsonExpanded = ref(false);
 const copiedKey = ref("");
 let copyTimer: ReturnType<typeof setTimeout> | null = null;
+let releaseOverlayBack: (() => void) | null = null;
+
+function bindOverlayBack(isOpen: boolean) {
+  releaseOverlayBack?.();
+  releaseOverlayBack = null;
+  if (isOpen) {
+    releaseOverlayBack = registerColabOneOverlayBack(() => {
+      emit("close");
+    });
+  }
+}
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    bindOverlayBack(isOpen);
+  },
+  { immediate: true },
+);
 
 watch(
   () => [props.open, props.item?.id],
@@ -99,6 +119,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  bindOverlayBack(false);
   if (copyTimer) {
     clearTimeout(copyTimer);
     copyTimer = null;

@@ -2614,3 +2614,233 @@ func TestIsRetryableConnectErrorExcludesBareSyscallErrno(t *testing.T) {
 		t.Fatal("expected *net.OpError to be classified as retryable connect error")
 	}
 }
+
+func TestExecuteCodeDiscardOutputsAndMaxOutputBytes(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/kernels":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k-bounds"})
+		case r.URL.Path == "/api/kernels/k-bounds/channels":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			for {
+				req, err := wsReadMsg(r.Context(), conn)
+				if err != nil {
+					return
+				}
+				code, _ := req.Content["code"].(string)
+				wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("iopub", "status", req.MsgID, map[string]any{"execution_state": "busy"}))
+				switch code {
+				case "discard_ok":
+					for i := 0; i < 40; i++ {
+						wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("iopub", "stream", req.MsgID, map[string]any{
+							"name": "stdout",
+							"text": fmt.Sprintf("line-%02d\n", i),
+						}))
+					}
+					wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("shell", "execute_reply", req.MsgID, map[string]any{"status": "ok"}))
+				case "discard_err":
+					wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("shell", "execute_reply", req.MsgID, map[string]any{
+						"status": "error",
+						"ename":  "RuntimeError",
+						"evalue": "boom",
+					}))
+				case "cap_bytes":
+					for i := 0; i < 20; i++ {
+						wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("iopub", "stream", req.MsgID, map[string]any{
+							"name": "stdout",
+							"text": strings.Repeat("a", 200) + "\n",
+						}))
+					}
+					wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("iopub", "stream", req.MsgID, map[string]any{
+						"name": "stdout",
+						"text": "COLABONE_READY=1\n",
+					}))
+					wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("shell", "execute_reply", req.MsgID, map[string]any{"status": "ok"}))
+				}
+				wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("iopub", "status", req.MsgID, map[string]any{"execution_state": "idle"}))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewColabOneKernelClient(ColabOneKernelOptions{
+		ServerURL:  srv.URL,
+		ProxyToken: "tok",
+	})
+	defer client.Stop(context.Background(), false)
+	if err := client.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	t.Run("DiscardOutputs_delivers_hook_and_returns_empty", func(t *testing.T) {
+		var hookCount atomic.Int32
+		outs, err := client.ExecuteCode(context.Background(), "discard_ok", ColabOneExecuteOptions{
+			Timeout:        5 * time.Second,
+			DiscardOutputs: true,
+			OutputHook: func(out ColabOneKernelOutput) {
+				hookCount.Add(1)
+			},
+		})
+		if err != nil {
+			t.Fatalf("ExecuteCode(discard_ok) failed: %v", err)
+		}
+		if hookCount.Load() != 40 {
+			t.Fatalf("expected 40 hook deliveries, got %d", hookCount.Load())
+		}
+		if len(outs) != 0 {
+			t.Fatalf("expected empty outputs slice with DiscardOutputs=true, got %d", len(outs))
+		}
+
+		errOuts, err := client.ExecuteCode(context.Background(), "discard_err", ColabOneExecuteOptions{
+			Timeout:        5 * time.Second,
+			DiscardOutputs: true,
+		})
+		if err != nil {
+			t.Fatalf("ExecuteCode(discard_err) failed: %v", err)
+		}
+		if len(errOuts) != 0 {
+			t.Fatalf("expected no synthetic error output when DiscardOutputs=true, got %#v", errOuts)
+		}
+	})
+
+	t.Run("MaxOutputBytes_evicts_oldest_and_preserves_trailing_marker", func(t *testing.T) {
+		outs, err := client.ExecuteCode(context.Background(), "cap_bytes", ColabOneExecuteOptions{
+			Timeout:        5 * time.Second,
+			MaxOutputBytes: 1000,
+		})
+		if err != nil {
+			t.Fatalf("ExecuteCode(cap_bytes) failed: %v", err)
+		}
+		total := 0
+		for _, o := range outs {
+			total += estimateKernelOutputBytes(o)
+		}
+		if total > 1000 {
+			t.Fatalf("retained output bytes %d exceeded MaxOutputBytes=1000", total)
+		}
+		if len(outs) == 0 || outs[len(outs)-1].Text != "COLABONE_READY=1\n" {
+			t.Fatalf("expected trailing COLABONE_READY=1 marker preserved, got %#v", outs)
+		}
+	})
+}
+
+func TestExecuteCodeSlowOutputHookDoesNotStallReaderLoopOrPong(t *testing.T) {
+	pingResult := make(chan error, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/kernels":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k-slowhook"})
+		case r.URL.Path == "/api/kernels/k-slowhook/channels":
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+
+			req, err := wsReadMsg(r.Context(), conn)
+			if err != nil {
+				return
+			}
+			// coder/websocket requires a concurrent reader on conn to process Pong frames for conn.Ping.
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				for {
+					if _, _, rErr := conn.Read(r.Context()); rErr != nil {
+						return
+					}
+				}
+			}()
+			wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("iopub", "status", req.MsgID, map[string]any{"execution_state": "busy"}))
+			// Blast 700 stream messages (> old 512 buffer) without waiting for hook.
+			for i := 0; i < 700; i++ {
+				wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("iopub", "stream", req.MsgID, map[string]any{
+					"name": "stdout",
+					"text": fmt.Sprintf("burst-%d\n", i),
+				}))
+			}
+			// Send a WebSocket Ping immediately after the burst while OutputHook is still blocked.
+			// If readerLoop were blocked trying to enqueue into exec, client would never read Ping / send Pong.
+			pingCtx, pingCancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+			pErr := conn.Ping(pingCtx)
+			pingCancel()
+			pingResult <- pErr
+
+			wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("shell", "execute_reply", req.MsgID, map[string]any{"status": "ok"}))
+			wsWriteJSON(t, r.Context(), conn, makeJupyterMsg("iopub", "status", req.MsgID, map[string]any{"execution_state": "idle"}))
+			// Wait for client close / reader exit.
+			<-readDone
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewColabOneKernelClient(ColabOneKernelOptions{
+		ServerURL:  srv.URL,
+		ProxyToken: "tok",
+	})
+	defer client.Stop(context.Background(), false)
+	if err := client.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	hookStarted := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var hookOnce sync.Once
+	var hookCount atomic.Int32
+
+	execDone := make(chan error, 1)
+	go func() {
+		_, err := client.ExecuteCode(context.Background(), "burst", ColabOneExecuteOptions{
+			Timeout:        5 * time.Second,
+			DiscardOutputs: true,
+			OutputHook: func(out ColabOneKernelOutput) {
+				hookOnce.Do(func() {
+					close(hookStarted)
+					<-releaseHook
+				})
+				hookCount.Add(1)
+			},
+		})
+		execDone <- err
+	}()
+
+	select {
+	case <-hookStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("OutputHook was never invoked")
+	}
+
+	// Server Ping must receive Pong promptly even while OutputHook is blocked!
+	select {
+	case pErr := <-pingResult:
+		close(releaseHook)
+		if pErr != nil {
+			t.Fatalf("server Ping failed while OutputHook was blocked (readerLoop stalled!): %v", pErr)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseHook)
+		t.Fatal("timed out waiting for server Ping/Pong while OutputHook was blocked")
+	}
+
+	select {
+	case err := <-execDone:
+		if err != nil {
+			t.Fatalf("ExecuteCode failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ExecuteCode did not complete after releasing OutputHook")
+	}
+	if hookCount.Load() != 700 {
+		t.Fatalf("expected all 700 burst messages delivered to OutputHook, got %d", hookCount.Load())
+	}
+}

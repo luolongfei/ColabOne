@@ -1628,3 +1628,65 @@ func TestDesktopAuditHardeningOpenOutputShareAndZipWriter(t *testing.T) {
 		t.Fatalf("expected '+' escaped as %%2B in writeColabOneMediaError, got %q", hdr)
 	}
 }
+
+func TestDesktopExportWorkflowOutputsZipFailsAtomicallyOnItemErrorAndCloseClearsHooks(t *testing.T) {
+	dir := t.TempDir()
+	sharedVault := vault.NewMemoryVault()
+	const (
+		okID   = "11111111111111111111111111111111"
+		failID = "22222222222222222222222222222222"
+	)
+
+	d := &ColabOneDesktop{
+		bridge: &colabOneBridge{
+			vault: sharedVault,
+			factory: func() *controller.ColabOneController {
+				return newColabOneWiredController("", dir, sharedVault, false)
+			},
+			streamMediaFn: func(ctx context.Context, id string, w io.Writer, opts controller.ColabOneOutputMediaOptions) (*controller.ColabOneOutputMediaMeta, error) {
+				if id == okID {
+					_, err := w.Write([]byte("OK-DATA"))
+					return &controller.ColabOneOutputMediaMeta{ID: id, Filename: "ok.png", Extension: "png"}, err
+				}
+				return nil, controller.ErrOutputMediaOffline
+			},
+		},
+	}
+	d.initWebConsoleWithFS(dir, sharedVault, func() fs.FS {
+		return fstest.MapFS{"index.html": {Data: []byte("<html>OK</html>")}}
+	})
+	defer d.bridge.close()
+
+	destDir := t.TempDir()
+	zipDest := filepath.Join(destDir, "must-not-commit-partial.zip")
+	d.outputZipSaveDialogFn = func(ctx context.Context, defaultPath string) (string, error) {
+		return zipDest, nil
+	}
+
+	// Second item fails before first byte -> must return error and NOT commit a partial ZIP or leave temp files.
+	if saved, err := d.ExportWorkflowOutputsZip(context.Background(), []string{okID, failID}, "PartialCheck"); !errors.Is(err, controller.ErrOutputMediaOffline) || saved != "" {
+		t.Fatalf("ExportWorkflowOutputsZip = (%q, %v), want (\"\", ErrOutputMediaOffline)", saved, err)
+	}
+	if _, err := os.Stat(zipDest); !os.IsNotExist(err) {
+		t.Fatalf("partial ZIP must not be committed at %s (stat err=%v)", zipDest, err)
+	}
+	leftovers, err := os.ReadDir(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("expected temp zip files cleaned up, found %d leftover entries", len(leftovers))
+	}
+
+	// closeWebConsole must clear all four bridge share hooks, including shareLabelLookupHook.
+	d.closeWebConsole()
+	d.bridge.mu.Lock()
+	leakedMonitor := d.bridge.shareMonitorHook != nil
+	leakedTask := d.bridge.shareTaskLookupHook != nil
+	leakedPolicy := d.bridge.shareExternalAPIPolicyHook != nil
+	leakedLabel := d.bridge.shareLabelLookupHook != nil
+	d.bridge.mu.Unlock()
+	if leakedMonitor || leakedTask || leakedPolicy || leakedLabel {
+		t.Fatalf("closeWebConsole leaked bridge share hooks: monitor=%v task=%v policy=%v label=%v", leakedMonitor, leakedTask, leakedPolicy, leakedLabel)
+	}
+}

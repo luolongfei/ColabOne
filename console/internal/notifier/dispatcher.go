@@ -155,13 +155,45 @@ func (n *ColabOneNotifier) runWorker() {
 				return
 			default:
 			}
+			n.processQueuedItem(item)
+		}
+	}
+}
+
+func (n *ColabOneNotifier) processQueuedItem(item colabOneQueuedNotification) {
+	defer func() {
+		if r := recover(); r != nil {
+			var redactCfg ColabOneNotificationConfig
 			if item.overrideCfg != nil {
-				n.DispatchSyncWithConfig(n.workerCtx, *item.overrideCfg, item.event, item.opts)
-			} else {
-				n.DispatchSync(n.workerCtx, item.event)
+				redactCfg = *item.overrideCfg
+			}
+			msg := RedactSecrets(fmt.Sprintf("%v", r), redactCfg)
+			n.logf("error", "通知后台分发工作协程发生内部异常：%s", msg)
+		}
+	}()
+	if item.overrideCfg != nil {
+		n.DispatchSyncWithConfig(n.workerCtx, *item.overrideCfg, item.event, item.opts)
+	} else {
+		n.DispatchSync(n.workerCtx, item.event)
+	}
+}
+
+func colabOneNeedsPreviewImage(cfg ColabOneNotificationConfig, eligible []ColabOneNotificationChannel) bool {
+	for _, ch := range eligible {
+		switch ch.ID() {
+		case ChannelSystem:
+			return true
+		case ChannelTelegram:
+			if cfg.Telegram.SendPreviewImage {
+				return true
+			}
+		case ChannelEmail:
+			if cfg.Email.EmbedPreviewImage {
+				return true
 			}
 		}
 	}
+	return false
 }
 
 // HasEligibleChannelNow reports whether at least one notification channel can
@@ -301,6 +333,19 @@ func (n *ColabOneNotifier) dispatchSyncInternal(
 	if !event.IsTest && strings.TrimSpace(event.DedupeKey) != "" {
 		if !n.checkAndRecordDedupeNow(strings.TrimSpace(event.DedupeKey)) {
 			return results
+		}
+	}
+
+	if len(event.ImageBytes) > 0 && colabOneNeedsPreviewImage(cfg, eligible) {
+		if prepared, mimeType, prepErr := colabOneNormalizeEventPreviewImage(event.ImageBytes); prepErr == nil && len(prepared) > 0 {
+			event.ImageBytes = prepared
+			event.ImageMime = mimeType
+		} else {
+			if prepErr != nil {
+				n.logf("warning", "预览图像预处理失败，将降级为纯文本通知：%s", RedactSecrets(prepErr.Error(), cfg))
+			}
+			event.ImageBytes = nil
+			event.ImageMime = ""
 		}
 	}
 

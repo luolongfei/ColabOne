@@ -405,3 +405,132 @@ func TestEnsureDriveQuotaProject_DoesNotMutateUserOwnedPublicAPIProject(t *testi
 		t.Fatalf("expected dedicated ColabOne project %q, got (%q, %q)", expectedColabOnePID, pid, reason)
 	}
 }
+
+func TestEnsureDriveQuotaProject_PrunesDeletedCachedProjectAndRecoversV2(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", &ColabOneCredentials{
+		Token:        "access-tok-del",
+		RefreshToken: "refresh-tok-del",
+		ClientID:     COLABONE_OAUTH_CLIENT_ID,
+		Expiry:       time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		Scopes:       PUBLIC_SCOPES,
+	})
+	_ = vault.Set("google_profile", map[string]string{
+		"sub":   "sub-deleted-v1",
+		"email": "deleted@example.com",
+	})
+	v1PID := COLABONE_QUOTA_PROJECT_PREFIX + shortSHA256Hex("colabone-drive:sub-deleted-v1", 10)
+	v2PID := COLABONE_QUOTA_PROJECT_PREFIX + shortSHA256Hex("colabone-drive:v2:sub-deleted-v1", 10)
+	// Seed cached Colab Public API project as the deleted v1 project so EnsureDriveQuotaProject
+	// probes it first and records it in failedColabOne before listing CRM ACTIVE projects.
+	_ = vault.Set(colabOneVaultColabPublicAPIProjectKey, v1PID)
+
+	createdPIDs := make([]string, 0, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/projects/"+v1PID+"/services/"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"project deleted"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+			// v1PID is absent from ACTIVE CRM projects!
+			_ = json.NewEncoder(w).Encode(map[string]any{"projects": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/projects":
+			var body struct {
+				ProjectID string `json:"projectId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			createdPIDs = append(createdPIDs, body.ProjectID)
+			if body.ProjectID == v1PID {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":{"code":409,"status":"ALREADY_EXISTS","message":"deleted project pending purge"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "operations/create-v2", "done": true})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/projects/"+v2PID+"/services/drive.googleapis.com:enable"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"done": true})
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := NewColabOneAuth(
+		vault,
+		WithHTTPClient(srv.Client()),
+		WithCloudResourceManagerBaseURL(srv.URL),
+		WithServiceUsageBaseURL(srv.URL),
+		WithSleepFn(noSleep),
+	)
+
+	pid, reason := a.EnsureDriveQuotaProject(context.Background(), nil, false)
+	if pid != v2PID || reason != "created_colabone_project" {
+		t.Fatalf("expected EnsureDriveQuotaProject to prune deleted v1 and recover via v2 %q, got (%q, %q) created=%v", v2PID, pid, reason, createdPIDs)
+	}
+}
+
+func TestEnsureColabPublicAPIQuotaProject_LogsGPUSourceOnEnableFailure(t *testing.T) {
+	vault := newMemoryVault()
+	_ = vault.Set("colab", &ColabOneCredentials{
+		Token:        "access-tok-log",
+		RefreshToken: "refresh-tok-log",
+		ClientID:     COLABONE_OAUTH_CLIENT_ID,
+		Expiry:       time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		Scopes:       PUBLIC_SCOPES,
+	})
+	_ = vault.Set("google_profile", map[string]string{
+		"sub":   "sub-log-fail",
+		"email": "logfail@example.com",
+	})
+	pidExpected := COLABONE_QUOTA_PROJECT_PREFIX + shortSHA256Hex("colabone-drive:sub-log-fail", 10)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"projects": []map[string]any{
+					{"projectId": pidExpected, "lifecycleState": "ACTIVE"},
+				},
+			})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/projects/"+pidExpected+"/services/colaboratory.googleapis.com"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "DISABLED"})
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/projects/"+pidExpected+"/services/colaboratory.googleapis.com:enable"):
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"service usage permission denied"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := NewColabOneAuth(
+		vault,
+		WithHTTPClient(srv.Client()),
+		WithCloudResourceManagerBaseURL(srv.URL),
+		WithServiceUsageBaseURL(srv.URL),
+		WithSleepFn(noSleep),
+	)
+
+	type logEntry struct {
+		msg, source, level string
+	}
+	var logs []logEntry
+	pid, reason := a.EnsureColabPublicAPIQuotaProject(context.Background(), func(msg, source, level string) {
+		logs = append(logs, logEntry{msg: msg, source: source, level: level})
+	}, false)
+	if pid != "" || reason == "" {
+		t.Fatalf("expected failure when enable_colab_public_api returns 403, got pid=%q reason=%q", pid, reason)
+	}
+	foundGPUWarning := false
+	for _, entry := range logs {
+		if entry.source == "云盘" {
+			t.Fatalf("Colab Public API quota log must not use Drive source: %+v", entry)
+		}
+		if entry.source == "GPU" && entry.level == "warning" && strings.Contains(entry.msg, "Colab Public API") {
+			foundGPUWarning = true
+		}
+	}
+	if !foundGPUWarning {
+		t.Fatalf("expected GPU warning log for enable_colab_public_api failure, got logs=%+v", logs)
+	}
+}

@@ -235,12 +235,16 @@ func parseTrustedCFCountry(r *http.Request) string {
 }
 
 func resolveClientIPInfoWithTrust(r *http.Request, trustProxyHeaders bool) colabOneClientIPInfo {
+	return resolveClientIPInfoWithPredicate(r, trustProxyHeaders, isTrustedProxyAddr)
+}
+
+func resolveClientIPInfoWithPredicate(r *http.Request, trustProxyHeaders bool, isImmediateTrusted func(netip.Addr) bool) colabOneClientIPInfo {
 	if r == nil {
 		return colabOneClientIPInfo{IP: "unknown", Source: "remote-addr"}
 	}
 	if addr, ok := remoteAddrIP(r); ok {
 		remoteStr := addr.String()
-		if trustProxyHeaders && isTrustedProxyAddr(addr) {
+		if trustProxyHeaders && isImmediateTrusted != nil && isImmediateTrusted(addr) {
 			country := parseTrustedCFCountry(r)
 			if cfVals := r.Header.Values("CF-Connecting-IP"); len(cfVals) > 0 {
 				if parsed, valid := parseRightmostHeaderIP(cfVals); valid {
@@ -304,7 +308,10 @@ func resolveClientIPInfoWithTrust(r *http.Request, trustProxyHeaders bool) colab
 }
 
 func (w *ColabOneWebConsole) resolveClientIPInfo(r *http.Request) colabOneClientIPInfo {
-	return resolveClientIPInfoWithTrust(r, w.hasPublicOrigin())
+	if !w.matchesPublicOriginHost(r) {
+		return resolveClientIPInfoWithPredicate(r, false, nil)
+	}
+	return resolveClientIPInfoWithPredicate(r, true, w.isTrustedImmediateProxyAddr)
 }
 
 func canonicalizeShareIP(raw string) (string, bool) {

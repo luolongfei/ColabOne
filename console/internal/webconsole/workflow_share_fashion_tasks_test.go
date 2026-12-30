@@ -100,19 +100,22 @@ func TestWorkflowShareFashionGenerationTrackedAndMeteredBeforeResponse(t *testin
 			}
 			wc.mu.RLock()
 			used := wc.workflowShares[shareID].CUUsed
+			wfID := wc.shareTasks[taskID].WorkflowID
 			wc.mu.RUnlock()
 			if used < 0.1 {
 				t.Fatalf("host GPU model generation was not billed: %f", used)
 			}
-			// Release the synchronous bridge without closing its channel twice.
-			release <- struct{}{}
+			if wfID != "fashion-tryon-h3" {
+				t.Fatalf("expected fashion task WorkflowID=%q, got %q", "fashion-tryon-h3", wfID)
+			}
+			// CU exhaustion must actively cancel the in-flight GPU generation request.
 			select {
 			case rec := <-done:
-				if rec.Code != http.StatusOK {
-					t.Fatalf("generation response: %d %s", rec.Code, rec.Body.String())
+				if rec.Code == http.StatusOK {
+					t.Fatalf("expected CU-exhausted generation to be cancelled, got 200 body=%s", rec.Body.String())
 				}
 			case <-time.After(5 * time.Second):
-				t.Fatal("generation response remained blocked")
+				t.Fatal("CU exhaustion did not cancel the in-flight generation request")
 			}
 		})
 	}
@@ -383,5 +386,48 @@ func TestWorkflowShareFashionGenerationStoppedDuringPreflight(t *testing.T) {
 	defer mu.Unlock()
 	if generationCalled {
 		t.Fatal("generation started after the stop-all request")
+	}
+}
+
+func TestIsShareGPUTouchingCommandClassification(t *testing.T) {
+	gpuCases := []struct {
+		action  string
+		payload map[string]any
+	}{
+		{"comfyui.input.upload", nil},
+		{"comfyui.run", nil},
+		{"runtime.start", nil},
+		{"fashion.model.generate_hero", map[string]any{"engine": "colab_qwen21"}},
+		{"fashion.model.generate_views", map[string]any{"engine": ""}},
+		{"anime.cast.generate_views", map[string]any{"engine": "colab_qwen21"}},
+		{"anime.keyframe.generate", map[string]any{"engine": "colab_flux"}},
+		{"anime.keyframe.edit", nil},
+		{"audio.extract.upload.init", nil},
+		{"audio.extract.probe", nil},
+		{"audio.extract.sam3_preview", nil},
+		{"audio.library.import_output", map[string]any{"output_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+	}
+	for _, tc := range gpuCases {
+		if !isShareGPUTouchingCommand(tc.action, tc.payload) {
+			t.Errorf("expected %s (%v) to be classified as GPU-touching", tc.action, tc.payload)
+		}
+	}
+
+	nonGPUCases := []struct {
+		action  string
+		payload map[string]any
+	}{
+		{"fashion.model.generate_hero", map[string]any{"engine": "API_OPENAI"}},
+		{"fashion.model.generate_views", map[string]any{"engine": " api_volcengine "}},
+		{"anime.cast.generate_views", map[string]any{"engine": "API_VOLCENGINE"}},
+		{"anime.keyframe.generate", map[string]any{"engine": "api_openai"}},
+		{"audio.library.import_output", map[string]any{"data": "data:audio/wav;base64,AA=="}},
+		{"short_drama.create", map[string]any{"mode": "director"}},
+		{"audio.library.list", nil},
+	}
+	for _, tc := range nonGPUCases {
+		if isShareGPUTouchingCommand(tc.action, tc.payload) {
+			t.Errorf("expected %s (%v) to be classified as non-GPU", tc.action, tc.payload)
+		}
 	}
 }

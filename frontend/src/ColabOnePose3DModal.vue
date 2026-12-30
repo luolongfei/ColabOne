@@ -55,6 +55,7 @@ import {
   isColabOnePediatricAudience,
   isColabOnePediatricPose3DBodyType,
   mirrorColabOnePose3DState,
+  normalizeColabOnePose3DExportCamera,
   normalizeColabOnePose3DState,
   resolveColabOnePose3DAspect,
   resolveColabOnePose3DBodyTypeForAudience,
@@ -203,10 +204,22 @@ let themeObserver: MutationObserver | null = null;
 let previouslyFocusedEl: HTMLElement | null = null;
 let openMountGen = 0;
 let releasePose3dBack: (() => void) | null = null;
+let dialogPointerDown = false;
+let dialogPointerResetTimer: ReturnType<typeof setTimeout> | null = null;
 
 const aspectInfo = computed(() => resolveColabOnePose3DAspect(props.aspectPreset));
 
-const inferredView = computed(() => inferColabOnePose3DView(poseState.value));
+const inferredView = computed(() => {
+  const effectiveCam = normalizeColabOnePose3DExportCamera(
+    poseState.value.camera,
+    stageWidth.value / Math.max(1, stageHeight.value),
+    aspectInfo.value.ratio,
+  );
+  return inferColabOnePose3DView({
+    ...poseState.value,
+    camera: effectiveCam,
+  });
+});
 
 const targetRecommendedBodyType = computed<ColabOnePose3DBodyType | null>(() => {
   if (props.recommendedBodyType) return props.recommendedBodyType;
@@ -737,7 +750,7 @@ async function handleConfirm(): Promise<void> {
     // Atomically snapshot export aspect & flushed rig/camera state BEFORE async PNG encoding so
     // rendered pixels, saved poseData.camera, and poseSummary match 100% even if pointer orbits mid-encode.
     const { exportWidth, exportHeight, ratio: exportRatio } = aspectInfo.value;
-    const snappedState = activeEngine.prepareForSnapshot();
+    const snappedState = activeEngine.prepareForSnapshot(exportWidth, exportHeight);
     const blob = await activeEngine.captureSnapshotBlob(exportWidth, exportHeight);
     if (!props.open || confirmGen !== openMountGen || engine !== activeEngine) {
       return;
@@ -775,6 +788,37 @@ async function handleConfirm(): Promise<void> {
 function handleRequestClose(): void {
   if (isBusy.value) return;
   emit("close");
+}
+
+function clearDialogPointerResetTimer(): void {
+  if (dialogPointerResetTimer !== null) {
+    clearTimeout(dialogPointerResetTimer);
+    dialogPointerResetTimer = null;
+  }
+}
+
+function onDialogPointerDown(): void {
+  clearDialogPointerResetTimer();
+  dialogPointerDown = true;
+}
+
+function onDialogPointerUp(): void {
+  clearDialogPointerResetTimer();
+  dialogPointerResetTimer = setTimeout(() => {
+    dialogPointerResetTimer = null;
+    dialogPointerDown = false;
+  }, 0);
+}
+
+function onBackdropClick(ev: MouseEvent): void {
+  if (dialogPointerDown) {
+    dialogPointerDown = false;
+    clearDialogPointerResetTimer();
+    return;
+  }
+  if (ev.target === ev.currentTarget) {
+    handleRequestClose();
+  }
 }
 
 function isTextEditableTarget(target: EventTarget | null): boolean {
@@ -816,6 +860,7 @@ function trapDialogFocus(ev: KeyboardEvent): void {
 
 function handleKeydown(ev: KeyboardEvent): void {
   if (!props.open) return;
+  if (ev.isComposing || ev.keyCode === 229) return;
   if (ev.key === "Tab") {
     trapDialogFocus(ev);
     return;
@@ -989,6 +1034,8 @@ watch(
       mountEngine();
       dialogRef.value?.focus();
     } else {
+      clearDialogPointerResetTimer();
+      dialogPointerDown = false;
       window.removeEventListener("keydown", handleKeydown, true);
       releasePose3dBack?.();
       releasePose3dBack = null;
@@ -1004,6 +1051,8 @@ watch(
 
 onBeforeUnmount(() => {
   openMountGen += 1;
+  clearDialogPointerResetTimer();
+  dialogPointerDown = false;
   window.removeEventListener("keydown", handleKeydown, true);
   releasePose3dBack?.();
   releasePose3dBack = null;
@@ -1020,9 +1069,15 @@ onBeforeUnmount(() => {
       role="dialog"
       aria-modal="true"
       :aria-label="t('comfy.pose3dModalTitle')"
-      @click.self="handleRequestClose"
+      @click="onBackdropClick"
     >
-      <div ref="dialogRef" tabindex="-1" class="co-pose3d-dialog">
+      <div
+        ref="dialogRef"
+        tabindex="-1"
+        class="co-pose3d-dialog"
+        @pointerdown="onDialogPointerDown"
+        @pointerup="onDialogPointerUp"
+      >
         <!-- Top Toolbar -->
         <header class="co-pose3d-header">
           <div class="co-pose3d-header-left">
@@ -1338,6 +1393,38 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="co-pose3d-inspector-body">
+              <!-- Compact mobile-only fallback bar for actions hidden in <=440px top toolbar -->
+              <div class="co-pose3d-xs-actions" role="group" :aria-label="t('comfy.pose3dModalTitle')">
+                <button
+                  type="button"
+                  class="co-pose3d-xs-action-btn"
+                  :disabled="!canRedo"
+                  data-testid="pose3d-redo-xs-btn"
+                  @click="handleRedo"
+                >
+                  <PhArrowUUpRight :size="14" />
+                  <span>{{ t("comfy.pose3dRedo") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="co-pose3d-xs-action-btn"
+                  data-testid="pose3d-snap-xs-btn"
+                  @click="handleSnapGround"
+                >
+                  <PhAlignBottom :size="14" />
+                  <span>{{ t("comfy.pose3dSnapGround") }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="co-pose3d-xs-action-btn"
+                  data-testid="pose3d-reset-xs-btn"
+                  @click="handleResetPose"
+                >
+                  <PhArrowCounterClockwise :size="14" />
+                  <span>{{ t("comfy.pose3dReset") }}</span>
+                </button>
+              </div>
+
               <!-- TAB 1: Body Starter Presets -->
               <div v-if="activeTab === 'presets'" class="co-pose3d-section">
                 <p class="co-pose3d-helper-text">{{ t("comfy.pose3dPresetsHint") }}</p>
@@ -2659,9 +2746,43 @@ onBeforeUnmount(() => {
   }
 }
 
+.co-pose3d-xs-actions {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.co-pose3d-xs-action-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--co-border);
+  background: var(--co-surface);
+  color: var(--co-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.co-pose3d-xs-action-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 @media (max-width: 440px) {
   .co-pose3d-hide-xs {
     display: none;
+  }
+
+  .co-pose3d-xs-actions {
+    display: flex;
   }
 
   .co-pose3d-tab-btn svg {

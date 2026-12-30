@@ -19,10 +19,63 @@ import (
 )
 
 const (
-	colabOneMaxRawPreviewBytes  = 16 << 20
-	colabOneMaxPreviewDimension = 16384
-	colabOneMaxPreviewPixels    = int64(40_000_000)
+	colabOneMaxRawPreviewBytes     = 16 << 20
+	colabOneMaxPreviewDimension    = 16384
+	colabOneMaxPreviewPixels       = int64(25_000_000)
+	colabOneMaxPreviewDecodedBytes = int64(96 << 20)
+	colabOneFanoutPreviewMaxEdge   = 1280
+	colabOneFanoutPreviewMaxBytes  = 4 << 20
 )
+
+func colabOneColorModelBytesPerPixel(m color.Model) int64 {
+	switch m {
+	case color.RGBA64Model, color.NRGBA64Model:
+		return 8
+	case color.RGBAModel, color.NRGBAModel, color.YCbCrModel, color.NYCbCrAModel, color.CMYKModel:
+		return 4
+	case color.Gray16Model, color.Alpha16Model:
+		return 2
+	case color.GrayModel, color.AlphaModel:
+		return 1
+	default:
+		if _, isPalette := m.(color.Palette); isPalette {
+			return 1
+		}
+		// Conservative bound for custom/unknown color models (e.g. 16-bit RGBA).
+		return 8
+	}
+}
+
+func colabOneValidatePreviewDims(w, h int, model color.Model) bool {
+	if w <= 0 || h <= 0 || w > colabOneMaxPreviewDimension || h > colabOneMaxPreviewDimension {
+		return false
+	}
+	pixels := int64(w) * int64(h)
+	if pixels > colabOneMaxPreviewPixels {
+		return false
+	}
+	bpp := colabOneColorModelBytesPerPixel(model)
+	if pixels > colabOneMaxPreviewDecodedBytes/bpp {
+		return false
+	}
+	return true
+}
+
+// colabOneNormalizeEventPreviewImage decodes and downscales raw image bytes ONCE
+// before fanning an event out to multiple channels so large/16-bit inputs cannot
+// multiply peak memory or CPU across parallel channel workers.
+func colabOneNormalizeEventPreviewImage(raw []byte) ([]byte, string, error) {
+	data, mimeType, _, _, _, err := PreparePreviewImage(
+		raw,
+		colabOneFanoutPreviewMaxEdge,
+		colabOneFanoutPreviewMaxBytes,
+		true,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, mimeType, nil
+}
 
 var (
 	colabOneTestPreviewOnce  sync.Once
@@ -49,9 +102,7 @@ func PreparePreviewImage(
 	if cfgErr != nil {
 		return nil, "", "", 0, 0, fmt.Errorf("无法解码预览图像：%w", cfgErr)
 	}
-	if cfg.Width <= 0 || cfg.Height <= 0 ||
-		cfg.Width > colabOneMaxPreviewDimension || cfg.Height > colabOneMaxPreviewDimension ||
-		int64(cfg.Width)*int64(cfg.Height) > colabOneMaxPreviewPixels {
+	if !colabOneValidatePreviewDims(cfg.Width, cfg.Height, cfg.ColorModel) {
 		return nil, "", "", 0, 0, errors.New("预览图像尺寸超出安全限制")
 	}
 
@@ -61,9 +112,7 @@ func PreparePreviewImage(
 	}
 	bounds := img.Bounds()
 	srcW, srcH := bounds.Dx(), bounds.Dy()
-	if srcW <= 0 || srcH <= 0 ||
-		srcW > colabOneMaxPreviewDimension || srcH > colabOneMaxPreviewDimension ||
-		int64(srcW)*int64(srcH) > colabOneMaxPreviewPixels {
+	if !colabOneValidatePreviewDims(srcW, srcH, img.ColorModel()) {
 		return nil, "", "", 0, 0, errors.New("预览图像尺寸无效")
 	}
 

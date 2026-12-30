@@ -2918,7 +2918,7 @@ func (c *ColabOneController) backfillDriveOutputSize(cleanID string, authoritati
 	c.mu.Lock()
 	if curAcct := c.currentDriveAccountKeyLocked(); curAcct != "" && c.driveOutputs != nil {
 		if bucket := c.driveOutputs[curAcct]; bucket != nil {
-			if liveEntry := bucket[cleanID]; liveEntry != nil && liveEntry.Size <= 0 {
+			if liveEntry := bucket[cleanID]; liveEntry != nil && liveEntry.Size != authoritativeSize {
 				liveEntry.Size = authoritativeSize
 				persistedSize = true
 			}

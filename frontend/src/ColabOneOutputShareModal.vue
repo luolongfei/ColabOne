@@ -50,6 +50,7 @@ import {
   isColabOneInspectOutput,
   type ColabOneOutputGroup,
 } from "./colabOneOutputGallery";
+import { registerColabOneOverlayBack } from "./colabOneMobileHistory";
 import {
   generateColabOneSharePassword,
   type ColabOneOutputShareCreateRequest,
@@ -584,6 +585,7 @@ function hydrateSelectionFromInitialProps() {
 }
 
 let escapeBound = false;
+let releaseOverlayBack: (() => void) | null = null;
 
 function onModalKeydown(event: KeyboardEvent) {
   if (!props.open || event.key !== "Escape") return;
@@ -610,11 +612,35 @@ function unbindModalEscape() {
   window.removeEventListener("keydown", onModalKeydown, true);
 }
 
+function bindOverlayBack() {
+  releaseOverlayBack?.();
+  releaseOverlayBack = registerColabOneOverlayBack(() => {
+    if (openConfirmKey.value) {
+      openConfirmKey.value = "";
+      return false;
+    }
+    if (addMoreOpen.value) {
+      addMoreOpen.value = false;
+      return false;
+    }
+    if (!canClose.value) {
+      return false;
+    }
+    requestClose();
+  });
+}
+
+function unbindOverlayBack() {
+  releaseOverlayBack?.();
+  releaseOverlayBack = null;
+}
+
 watch(
   () => props.open,
   (isOpen, wasOpen) => {
     if (!isOpen) {
       unbindModalEscape();
+      unbindOverlayBack();
       if (wasOpen) {
         staleCreatedShareId.value = props.lastCreatedShare?.id || "";
       }
@@ -631,6 +657,7 @@ watch(
       return;
     }
     bindModalEscape();
+    bindOverlayBack();
     activeTab.value = props.initialTab || "create";
     noteDraft.value = "";
     ttlMode.value = "7d";
@@ -765,6 +792,7 @@ watch(
 onBeforeUnmount(() => {
   isUnmounted = true;
   unbindModalEscape();
+  unbindOverlayBack();
   clearCopiedFeedback();
 });
 </script>

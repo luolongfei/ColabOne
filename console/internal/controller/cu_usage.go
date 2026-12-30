@@ -1289,7 +1289,6 @@ func (s *ColabOneCUUsageStore) updateCurrentRunLocked(
 				}
 				if cleanTS > run.LastSampleAt {
 					run.LastSampleAt = cleanTS
-					run.LastRate = rate
 				}
 				run.Samples++
 				return true, false
@@ -1391,12 +1390,13 @@ func (s *ColabOneCUUsageStore) updateCurrentRunLocked(
 		runTopup := topupTotal
 		bridgeDT := dt
 
-		// On the first sample after BeginRun(), if the previous anchor predates this
-		// run by > 3 minutes (e.g. laptop woke from idle sleep), compute this run's
-		// initial delta against BeginRun's start_balance rather than swallowing any
-		// pre-run offline balance changes.
+		// On the first sample after BeginRun(), anchor against BeginRun's verified
+		// start_balance when the previous anchor is stale (> 3 minutes old) or
+		// predates StartedAt with a differing balance (e.g. pre-run settlement or
+		// top-up occurring within 180 seconds before start).
 		if run.Samples == 0 {
 			prevIsStale := prev == nil || prev.TS <= 0 || (run.StartedAt-prev.TS) > 180.0
+			anchorStartBalance := prevIsStale || (run.HasStartBalance && prev != nil && prev.TS < run.StartedAt && (!prev.HasBalance || math.Abs(run.StartBalance-prev.Balance) > colabOneCUEpsilon))
 			if cleanTS > run.StartedAt {
 				if bridgeDT <= 0 || bridgeDT > (cleanTS-run.StartedAt) {
 					bridgeDT = cleanTS - run.StartedAt
@@ -1404,7 +1404,7 @@ func (s *ColabOneCUUsageStore) updateCurrentRunLocked(
 			} else {
 				bridgeDT = 0
 			}
-			if prevIsStale {
+			if anchorStartBalance {
 				runConsumed = 0
 				runTopup = 0
 				if run.HasStartBalance && hasBalance {

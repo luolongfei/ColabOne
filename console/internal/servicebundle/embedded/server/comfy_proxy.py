@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import threading
 import time
@@ -748,9 +749,13 @@ class ColabOneCanvasProxyServer:
         if self.canvas_token:
             auth_headers = [v for k, v in raw_headers if k.lower() == "authorization"]
             if len(auth_headers) == 1:
-                expected_auth = ("Bearer " + self.canvas_token).encode("utf-8")
-                bearer_ok = hmac.compare_digest(
-                    auth_headers[0].encode("utf-8"), expected_auth
+                scheme, sep, token = auth_headers[0].partition(" ")
+                bearer_ok = (
+                    sep == " "
+                    and scheme.lower() == "bearer"
+                    and hmac.compare_digest(
+                        token.encode("utf-8"), self.canvas_token.encode("utf-8")
+                    )
                 )
 
         return (cookie_ok or bearer_ok), bearer_ok
@@ -2032,6 +2037,8 @@ class ColabOneComfyCanvasGateway:
                     break
                 if valid:
                     with self.lock:
+                        if self._tunnel_cancel.is_set() or not self.enabled:
+                            break
                         if not was_ready:
                             self.note("ComfyUI 原生画布已通过公网连通性和鉴权检查")
                         self.phase = "ready"
@@ -2041,6 +2048,8 @@ class ColabOneComfyCanvasGateway:
                     was_ready = True
                 elif was_ready:
                     with self.lock:
+                        if self._tunnel_cancel.is_set() or not self.enabled:
+                            break
                         if self.phase != "reconnecting":
                             self.note("画布公网连接暂时不可用，正在重新检查")
                         self.phase = "reconnecting"
@@ -2057,12 +2066,16 @@ class ColabOneComfyCanvasGateway:
                     if isinstance(exc, RuntimeError)
                     else "Cloudflare 画布连接失败，请检查网络与隧道配置"
                 )
+                failed_recorded = False
                 with self.lock:
-                    self.error = message
-                    self.phase = "failed"
-                    self.enabled = False
-                    self.url = ""
-                self.note(message, "error")
+                    if not self._tunnel_cancel.is_set():
+                        self.error = message
+                        self.phase = "failed"
+                        self.enabled = False
+                        self.url = ""
+                        failed_recorded = True
+                if failed_recorded:
+                    self.note(message, "error")
         finally:
             self._terminate_tunnel()
             if not self.enabled and not self._tunnel_cancel.is_set():
@@ -2071,27 +2084,87 @@ class ColabOneComfyCanvasGateway:
     def _terminate_tunnel(self) -> None:
         with self._proc_lock:
             proc = self._tunnel_proc
-            if proc is not None:
-                if proc.poll() is None:
+            token_path = self._token_path
+            self._tunnel_proc = None
+            self._token_path = None
+        if proc is not None:
+            pid = getattr(proc, "pid", None)
+            own_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else None
+            can_killpg = (
+                os.name == "posix"
+                and isinstance(pid, int)
+                and not isinstance(pid, bool)
+                and pid > 0
+                and hasattr(os, "killpg")
+                and pid != own_pgrp
+            )
+            leader_alive = proc.poll() is None
+            skip_pg = False
+            if not leader_alive and can_killpg:
+                try:
+                    os.kill(pid, 0)
+                    skip_pg = True
+                except ProcessLookupError:
+                    skip_pg = False
+                except OSError:
+                    skip_pg = True
+            if can_killpg and not skip_pg:
+                try:
+                    os.killpg(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            elif leader_alive:
+                try:
                     proc.terminate()
+                except OSError:
+                    pass
+            killed_pg = False
+            if leader_alive:
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    if can_killpg:
+                        try:
+                            os.killpg(pid, signal.SIGKILL)
+                            killed_pg = True
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     try:
-                        proc.wait(timeout=4)
+                        proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
-                        try:
-                            proc.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            pass
-                for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception:
-                            pass
-                self._tunnel_proc = None
-            if self._token_path is not None:
-                self._token_path.unlink(missing_ok=True)
-                self._token_path = None
+                        pass
+            if can_killpg and not skip_pg and not killed_pg:
+                pid_recycled = False
+                if proc.poll() is not None:
+                    try:
+                        os.kill(pid, 0)
+                        pid_recycled = True
+                    except ProcessLookupError:
+                        pid_recycled = False
+                    except OSError:
+                        pid_recycled = True
+                if not pid_recycled:
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        if token_path is not None:
+            try:
+                if not token_path.is_symlink():
+                    token_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def stop(self) -> dict:
         with self.control_lock:

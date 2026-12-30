@@ -112,6 +112,48 @@ func (w *ColabOneWebConsole) forgetShareGPUStartLocked(token string) {
 	}
 }
 
+func (w *ColabOneWebConsole) clearShareForceReleaseCooldownForShareLocked(shareID string) {
+	if len(w.lastShareForceReleaseAt) == 0 || shareID == "" {
+		return
+	}
+	suffix := ":" + shareID
+	for k := range w.lastShareForceReleaseAt {
+		if k == shareID || strings.HasSuffix(k, suffix) {
+			delete(w.lastShareForceReleaseAt, k)
+		}
+	}
+}
+
+func (w *ColabOneWebConsole) clearShareForceReleaseCooldownForEndpointLocked(endpoint string) {
+	if len(w.lastShareForceReleaseAt) == 0 || endpoint == "" {
+		return
+	}
+	prefix := endpoint + ":"
+	for k := range w.lastShareForceReleaseAt {
+		if strings.HasPrefix(k, prefix) {
+			delete(w.lastShareForceReleaseAt, k)
+		}
+	}
+}
+
+func isShareGPUTouchingCommand(action string, payload map[string]any) bool {
+	if strings.HasPrefix(action, "comfyui.") || strings.HasPrefix(action, "runtime.") {
+		return true
+	}
+	switch action {
+	case "fashion.model.generate_hero", "fashion.model.generate_views",
+		"anime.cast.generate_views", "anime.keyframe.generate", "anime.keyframe.edit":
+		engine := strings.ToLower(strings.TrimSpace(shareAsString(payload["engine"])))
+		return engine != "api_openai" && engine != "api_volcengine"
+	case "audio.extract.upload.init", "audio.extract.upload.chunk", "audio.extract.upload.finish",
+		"audio.extract.probe", "audio.extract.sam3_preview":
+		return true
+	case "audio.library.import_output":
+		return strings.TrimSpace(shareAsString(payload["data"])) == ""
+	}
+	return false
+}
+
 func shareSnapshotOperation(snap map[string]any) (map[string]any, bool) {
 	op := shareAsMap(snap["operation"])
 	return op, shareAsBool(op["running"])
@@ -148,6 +190,7 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 		rec      colabOneWorkflowShareRecord
 	}
 	var deleting []string
+	var exhaustedShares []string
 	changed, persist := false, false
 	w.mu.Lock()
 	if w.closed || (w.lastShareMonitorTime > 0 && ts <= w.lastShareMonitorTime) {
@@ -211,6 +254,7 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 				delete(w.shareGPUMeters, ep)
 				delete(w.sharePolicySynced, ep)
 				delete(w.shareMonitorInstances, ep)
+				w.clearShareForceReleaseCooldownForEndpointLocked(ep)
 				changed, persist = true, true
 			}
 		}
@@ -306,7 +350,7 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 				w.shareCUPendingPersist += delta
 			}
 			if owned && inst.RuntimeState == "ready" && (!w.sharePolicySynced[ep] || w.workflowShares[owner.ShareID].CULimit > 0) {
-				if rec, ok := w.workflowShares[owner.ShareID]; ok && !rec.DeleteRequested {
+				if rec, ok := w.workflowShares[owner.ShareID]; ok && !rec.DeleteRequested && rec.RevokedAt == 0 {
 					policies = append(policies, struct {
 						endpoint string
 						owner    colabOneShareGPUOwner
@@ -322,7 +366,7 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 		}
 		for sid, taskIDs := range tasksByShare {
 			rec, ok := w.workflowShares[sid]
-			if !ok || (!isShareCUExhausted(rec) && !rec.DeleteRequested && !rec.StopGPURequested) {
+			if !ok || (!isShareCUExhausted(rec) && !rec.DeleteRequested && !rec.StopGPURequested && rec.RevokedAt == 0) {
 				continue
 			}
 			key := ep + ":" + sid
@@ -342,15 +386,19 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 	}
 	w.shareActiveTaskCounts = counts
 	for sid, rec := range w.workflowShares {
+		_, starting := w.shareGPUStartLocked(sid)
+		hasBoundResources := w.shareHasGPULocked(sid) || starting || gpuCounts[sid] > 0 || counts[sid] > 0 || w.shareCommandInflight[sid] > 0 || w.shareRecoveredCommands[sid]
+		if isShareCUExhausted(rec) {
+			exhaustedShares = append(exhaustedShares, sid)
+		}
 		if rec.StopGPURequested && tick.InventoryReady {
-			_, starting := w.shareGPUStartLocked(sid)
-			if !w.shareHasGPULocked(sid) && !starting && gpuCounts[sid] == 0 && w.shareCommandInflight[sid] == 0 && !w.shareRecoveredCommands[sid] {
+			if !w.shareHasGPULocked(sid) && !starting && gpuCounts[sid] == 0 && w.shareCommandInflight[sid] == 0 && !w.shareRecoveredCommands[sid] && (rec.RevokedAt == 0 || counts[sid] == 0) {
 				rec.StopGPURequested = false
 				w.workflowShares[sid] = rec
 				persist = true
 			}
 		}
-		if rec.DeleteRequested || rec.StopGPURequested {
+		if rec.DeleteRequested || rec.StopGPURequested || (rec.RevokedAt > 0 && hasBoundResources) {
 			deleting = append(deleting, sid)
 		}
 	}
@@ -362,6 +410,10 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 	w.mu.Unlock()
 	if persist {
 		_ = w.persistWorkflowShares()
+	}
+	for _, sid := range exhaustedShares {
+		w.cancelShareCommandRequests(sid, false)
+		w.cancelShareFashionModelRequests(sid, false)
 	}
 	for _, policy := range policies {
 		if w.opts.CallBridge == nil {
@@ -376,11 +428,15 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 			}
 			w.mu.Unlock()
 			_ = w.persistWorkflowShares()
-			_, _ = w.releaseShareEndpoint(policyCtx, policy.endpoint, "无法确认远端 CU 配额保护，正在停止该分享算力")
+			releaseCtx, cancelRelease := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_, _ = w.releaseShareEndpoint(releaseCtx, policy.endpoint, "无法确认远端 CU 配额保护，正在停止该分享算力")
+			cancelRelease()
 		}
 		cancel()
 	}
 	for _, target := range targets {
+		w.cancelShareCommandRequests(target.shareID, false)
+		w.cancelShareFashionModelRequests(target.shareID, false)
 		if w.opts.CallBridge == nil {
 			break
 		}
@@ -405,8 +461,8 @@ func (w *ColabOneWebConsole) OnShareMonitorTick(ctx context.Context, tick ColabO
 		w.mu.RLock()
 		rec := w.workflowShares[sid]
 		w.mu.RUnlock()
-		_, _, _ = w.stopShareActiveResources(ctx, sid, true, !rec.DeleteRequested, true, "分享已停用或删除，正在释放对应 GPU 实例")
-		if tick.InventoryReady {
+		_, _, _ = w.stopShareActiveResources(ctx, sid, true, !rec.DeleteRequested && rec.RevokedAt == 0, true, "分享已停用或删除，正在释放对应 GPU 实例")
+		if tick.InventoryReady && rec.DeleteRequested {
 			_, _ = w.finalizeDeletedWorkflowShare(sid)
 		}
 	}
@@ -434,6 +490,7 @@ func (w *ColabOneWebConsole) releaseShareEndpoint(ctx context.Context, endpoint,
 		delete(w.shareGPUOwners, endpoint)
 		delete(w.sharePolicySynced, endpoint)
 		delete(w.shareGPUMeters, endpoint)
+		w.clearShareForceReleaseCooldownForEndpointLocked(endpoint)
 		if w.gpuOwnerRuntimeID == endpoint {
 			w.gpuOwnerShareID, w.gpuOwnerRuntimeID = "", ""
 		}
@@ -604,6 +661,7 @@ func (w *ColabOneWebConsole) finalizeDeletedWorkflowShare(shareID string) (bool,
 	delete(w.shareActiveTaskCounts, shareID)
 	delete(w.shareAuditLogs, shareID)
 	delete(w.shareLastOnlineCounts, shareID)
+	w.clearShareForceReleaseCooldownForShareLocked(shareID)
 	w.mu.Unlock()
 	_ = w.persistWorkflowShares()
 	w.persistWorkflowShareAuditLogs()
@@ -710,11 +768,7 @@ func (w *ColabOneWebConsole) beginShareCommandContext(ctx context.Context, share
 	if w.shareCommandContexts == nil {
 		w.shareCommandContexts = make(map[uint64]colabOneShareCommandContext)
 	}
-	gpu := strings.HasPrefix(action, "comfyui.") || strings.HasPrefix(action, "runtime.")
-	if action == "fashion.model.generate_hero" || action == "fashion.model.generate_views" {
-		engine := shareAsString(payload["engine"])
-		gpu = engine != "api_openai" && engine != "api_volcengine"
-	}
+	gpu := isShareGPUTouchingCommand(action, payload)
 	w.shareCommandContexts[requestID] = colabOneShareCommandContext{shareID: shareID, gpu: gpu, cancel: cancel}
 	w.shareCommandInflight[shareID]++
 	w.mu.Unlock()

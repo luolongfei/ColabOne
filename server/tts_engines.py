@@ -6213,7 +6213,7 @@ class ColabOneRemoteTtsRunner:
 
         # Release warm worker if it holds an engine we may evict.
         try:
-            with self._warm_state_lock:
+            with self._warm_lock:
                 warm_eid = (
                     self._warm_worker.engine_id
                     if self._warm_worker is not None
@@ -6221,8 +6221,18 @@ class ColabOneRemoteTtsRunner:
                 )
             if warm_eid and warm_eid not in keep_set:
                 self.release_warm_worker(reason="disk_cache_eviction")
-        except Exception:
-            pass
+        except Exception as exc:
+            warn_msg = f"磁盘缓存回收前释放常驻 TTS worker 失败：{exc}"
+            if task is not None:
+                _safe_task_note(task, warn_msg, "warning")
+            log_fn = getattr(self.runtime, "log", None) or getattr(
+                self.runtime, "add_log", None
+            )
+            if callable(log_fn):
+                try:
+                    log_fn(warn_msg, "warning")
+                except Exception:
+                    pass
 
         candidates: list[tuple[float, Path]] = []
         try:

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -676,9 +677,18 @@ func TestOutputRangeCacheSingleFlightCoalescingAndPartialCancel(t *testing.T) {
 		return w == parallel
 	})
 
-	// Cancel waiter 0 ONLY, then release gate: remaining 5 waiters succeed with exactly 1 Drive fetch!
+	// Cancel waiter 0 ONLY, wait for waiter count to decrement, then release gate.
 	cancelFirst()
-	time.Sleep(20 * time.Millisecond)
+	waitForRangeCondition(t, 2*time.Second, "waiter 0 detached from single-flight", func() bool {
+		h.ctrl.outputCacheMu.Lock()
+		fl := h.ctrl.outputRangeCacheInflight[fk]
+		w := 0
+		if fl != nil {
+			w = fl.waiters
+		}
+		h.ctrl.outputCacheMu.Unlock()
+		return w == parallel-1
+	})
 	close(gate)
 	wg.Wait()
 
@@ -734,7 +744,17 @@ func TestOutputRangeCacheSingleFlightCoalescingAndPartialCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for second single-flight")
 	}
-	time.Sleep(20 * time.Millisecond)
+	fk2 := outputRangeBlockFlightKey("drive", outID2, 0)
+	waitForRangeCondition(t, 2*time.Second, "both waiters attached to second single-flight", func() bool {
+		h.ctrl.outputCacheMu.Lock()
+		fl := h.ctrl.outputRangeCacheInflight[fk2]
+		w := 0
+		if fl != nil {
+			w = fl.waiters
+		}
+		h.ctrl.outputCacheMu.Unlock()
+		return w == 2
+	})
 	cancelA()
 	cancelB()
 	wg2.Wait()
@@ -795,15 +815,18 @@ func TestOutputRangeCacheLRUEvictionByBytesAndEntries(t *testing.T) {
 		}
 	}
 
-	// Populate block 0 and block 1 (total 4 MiB == cap).
+	// Populate block 0 and block 1 (total 4 MiB == cap) with deterministic timestamps.
 	fetchBlock(0)
-	time.Sleep(10 * time.Millisecond)
 	fetchBlock(1)
-	time.Sleep(10 * time.Millisecond)
+	h.ctrl.outputCacheMu.Lock()
+	h.ctrl.outputRangeCacheIndex.Entries[outputRangeBlockKey(outID, 0)].LastAccess = 1000
+	h.ctrl.outputRangeCacheIndex.Entries[outputRangeBlockKey(outID, 0)].CreatedAt = 1000
+	h.ctrl.outputRangeCacheIndex.Entries[outputRangeBlockKey(outID, 1)].LastAccess = 2000
+	h.ctrl.outputRangeCacheIndex.Entries[outputRangeBlockKey(outID, 1)].CreatedAt = 2000
+	h.ctrl.outputCacheMu.Unlock()
 
-	// Touch block 0 so block 1 becomes least recently used.
+	// Touch block 0 so its LastAccess updates to nowUnixFloat() (> 2000), making block 1 LRU.
 	fetchBlock(0)
-	time.Sleep(10 * time.Millisecond)
 
 	// Populate block 2 -> total 6 MiB > 4 MiB cap -> must evict block 1, keeping block 0 and block 2!
 	fetchBlock(2)
@@ -1381,4 +1404,182 @@ func TestOutputRangeCachePrefetchCapProbeBehaviorAndMinFileOverride(t *testing.T
 		t.Fatalf("expected 3rd prefetch skipped while cap full (want %d total block1 reqs, got %d)", colabOneRangeCachePrefetchConcurrency, got)
 	}
 	close(prefetchGate)
+}
+
+func TestOutputRangeCacheStaleSizeRefetchAndCommittedSizeAbort(t *testing.T) {
+	// 1) A03-2: Drive stale smaller positive Size (5 MiB vs authoritative 6 MiB) on block 2
+	// must re-fetch authoritative block 2, backfill Drive index size, and return HTTP 206.
+	t.Run("DriveStaleSmallerSizeRefetchesAndBackfills", func(t *testing.T) {
+		const staleSize = 5 << 20
+		const actualSize = 6 << 20
+		payload := makeDeterministicVideoPayload(actualSize, 41)
+		outID := "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a1"
+
+		var reqCount atomic.Int32
+		mockDrive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqCount.Add(1)
+			var start, end int
+			_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+			if end >= len(payload) {
+				end = len(payload) - 1
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+			w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+		}))
+		defer mockDrive.Close()
+
+		h := newTestHarness(t, false)
+		h.ctrl.driveAPIBaseURL = mockDrive.URL
+		h.ctrl.driveHTTPClient = mockDrive.Client()
+		h.auth.driveScope = true
+		_ = h.vault.Set("colab", map[string]any{"token": "tok-stale"})
+		_ = h.vault.Set("google_profile", map[string]any{"sub": "sub-stale"})
+		h.ctrl.mu.Lock()
+		h.ctrl.driveOutputs["sub:sub-stale"] = map[string]*ColabOneDriveOutputRecord{
+			outID: {
+				ID: outID, Kind: "video", Filename: "stale.mp4", Extension: "mp4", Mime: "video/mp4",
+				Size: staleSize, DriveSynced: true, DriveMode: "drive_api", DriveFileID: "fid-stale",
+			},
+		}
+		h.ctrl.mu.Unlock()
+
+		// Request inside stale last block (block 2: offset 4 MiB .. 4 MiB + 4095).
+		start := int64(4 << 20)
+		end := start + 4095
+		req := httptest.NewRequest(http.MethodGet, "/media/outputs/"+outID, nil)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		rec := httptest.NewRecorder()
+		h.ctrl.ServeOutputMediaHTTP(context.Background(), rec, req, outID)
+		if rec.Code != http.StatusPartialContent {
+			t.Fatalf("expected 206 after authoritative size refetch, got code=%d body=%q", rec.Code, rec.Body.String())
+		}
+		if !bytes.Equal(rec.Body.Bytes(), payload[start:end+1]) {
+			t.Fatal("returned slice mismatch after authoritative size refetch")
+		}
+		wantCR := fmt.Sprintf("bytes %d-%d/%d", start, end, actualSize)
+		if got := rec.Header().Get("Content-Range"); got != wantCR {
+			t.Fatalf("expected Content-Range %q, got %q", wantCR, got)
+		}
+		if reqCount.Load() != 2 {
+			t.Fatalf("expected 2 Drive requests (initial stale + authoritative retry), got %d", reqCount.Load())
+		}
+		h.ctrl.mu.Lock()
+		updatedSize := h.ctrl.driveOutputs["sub:sub-stale"][outID].Size
+		h.ctrl.mu.Unlock()
+		if updatedSize != actualSize {
+			t.Fatalf("expected backfillDriveOutputSize to update positive stale size to %d, got %d", actualSize, updatedSize)
+		}
+	})
+
+	// 2) A03-2: Runtime stale smaller Size (5 MiB vs authoritative 6 MiB) on block 2
+	// must re-fetch authoritative block 2 and return HTTP 206.
+	t.Run("RuntimeStaleSmallerSizeRefetches", func(t *testing.T) {
+		const staleSize = 5 << 20
+		const actualSize = 6 << 20
+		payload := makeDeterministicVideoPayload(actualSize, 43)
+		outID := "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2"
+
+		h := newTestHarness(t, false)
+		h.provider.addManagedSession("ep-rt-stale", "L4", "STANDARD", true)
+		h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+			if method == "GET" && strings.Contains(path, outID+"/asset") {
+				u, _ := url.Parse("http://local/" + path)
+				off, _ := strconv.Atoi(u.Query().Get("offset"))
+				end := off + int(colabOneMediaRuntimeChunkBytes)
+				if end > len(payload) {
+					end = len(payload)
+				}
+				return map[string]any{
+					"data":      base64.StdEncoding.EncodeToString(payload[off:end]),
+					"offset":    off,
+					"size":      len(payload),
+					"extension": "mp4",
+				}, nil
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		h.ctrl.Update(map[string]any{
+			"runtime": map[string]any{"state": "ready", "id": "ep-rt-stale"},
+			"comfy_outputs": []any{
+				map[string]any{"id": outID, "extension": "mp4", "mime": "video/mp4", "size": staleSize, "storage": "runtime"},
+			},
+		})
+
+		start := int64(4 << 20)
+		end := start + 4095
+		req := httptest.NewRequest(http.MethodGet, "/media/outputs/"+outID, nil)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		rec := httptest.NewRecorder()
+		h.ctrl.ServeOutputMediaHTTP(context.Background(), rec, req, outID)
+		if rec.Code != http.StatusPartialContent {
+			t.Fatalf("expected 206 after runtime authoritative refetch, got code=%d body=%q", rec.Code, rec.Body.String())
+		}
+		if !bytes.Equal(rec.Body.Bytes(), payload[start:end+1]) {
+			t.Fatal("runtime slice mismatch after authoritative refetch")
+		}
+		wantCR := fmt.Sprintf("bytes %d-%d/%d", start, end, actualSize)
+		if got := rec.Header().Get("Content-Range"); got != wantCR {
+			t.Fatalf("expected Content-Range %q, got %q", wantCR, got)
+		}
+	})
+
+	// 3) A03-3: If file size mutates mid-stream between block 0 (headers committed) and block 1,
+	// serveOutputMediaFromRangeCache MUST abort instead of splicing mixed-version bytes.
+	t.Run("MidStreamSizeMutationAbortsCleanly", func(t *testing.T) {
+		const sizeV1 = 5 << 20
+		const sizeV2 = 6 << 20
+		payloadV1 := makeDeterministicVideoPayload(sizeV1, 51)
+		payloadV2 := makeDeterministicVideoPayload(sizeV2, 52)
+		outID := "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3"
+
+		mockDrive := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var start, end int
+			_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+			if start == 0 {
+				// Block 0 served as version 1 (5 MiB).
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payloadV1)))
+				w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payloadV1[start : end+1])
+				return
+			}
+			// Block 1 served as version 2 (6 MiB) simulating upstream file overwrite.
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payloadV2)))
+			w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payloadV2[start : end+1])
+		}))
+		defer mockDrive.Close()
+
+		h := newTestHarness(t, false)
+		h.ctrl.driveAPIBaseURL = mockDrive.URL
+		h.ctrl.driveHTTPClient = mockDrive.Client()
+		h.auth.driveScope = true
+		_ = h.vault.Set("colab", map[string]any{"token": "tok-mut"})
+		_ = h.vault.Set("google_profile", map[string]any{"sub": "sub-mut"})
+
+		meta := &ColabOneOutputMediaMeta{
+			ID:          outID,
+			Size:        sizeV1,
+			Mime:        "video/mp4",
+			Extension:   "mp4",
+			Filename:    "mut.mp4",
+			Source:      "drive",
+			DriveFileID: "fid-mut",
+		}
+		// Span block 0 end through block 1 start (4096 bytes across 2 MiB boundary).
+		start := colabOneMediaRangeBlockBytes - 2048
+		end := colabOneMediaRangeBlockBytes + 2047
+		req := httptest.NewRequest(http.MethodGet, "/media/outputs/"+outID, nil)
+		rec := httptest.NewRecorder()
+		wroteHeaders, err := h.ctrl.serveOutputMediaFromRangeCache(context.Background(), rec, req, meta, fmt.Sprintf("bytes=%d-%d", start, end), start, end)
+		if !wroteHeaders || err == nil {
+			t.Fatalf("expected wroteHeaders=true and abort error on mid-stream size change, got wroteHeaders=%v err=%v", wroteHeaders, err)
+		}
+		if rec.Body.Len() != 2048 {
+			t.Fatalf("expected stream to abort immediately after block 0 without writing block 1 v2 bytes, got len=%d", rec.Body.Len())
+		}
+	})
 }

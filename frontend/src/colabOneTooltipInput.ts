@@ -30,7 +30,7 @@ function handleGlobalPointerDown(event: PointerEvent) {
   if (event.pointerType === "touch") {
     inputState.lastTouchAt = now;
     inputState.modality = "touch";
-  } else if (event.pointerType === "mouse") {
+  } else if (event.pointerType === "mouse" || event.pointerType === "pen") {
     inputState.modality = "mouse";
     inputState.lastTouchAt = 0;
   }
@@ -44,7 +44,7 @@ function handleGlobalPointerUpOrCancel(event: PointerEvent) {
 }
 
 function handleGlobalPointerMove(event: PointerEvent) {
-  if (event.pointerType !== "mouse") return;
+  if (event.pointerType !== "mouse" && event.pointerType !== "pen") return;
   const now = currentTimeMs();
   if (
     inputState.lastTouchAt > 0 &&

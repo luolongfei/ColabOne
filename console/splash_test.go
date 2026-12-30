@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -443,5 +444,50 @@ func TestColabOneSplashReactiveLifecycleWithTester(t *testing.T) {
 		if got := tt.StoreWrites(); len(got) > 0 {
 			t.Fatalf("reduceMotion=%v: unexpected store writes: %v", reduceMotion, got)
 		}
+	}
+}
+
+func TestColabOneSplashPositionForDisplaysReachabilityAndFallback(t *testing.T) {
+	displays := []mygo.Display{
+		{
+			ID:       1,
+			Primary:  true,
+			WorkArea: mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040},
+		},
+		{
+			ID:       2,
+			Primary:  false,
+			WorkArea: mygo.Rectangle{X: 1920, Y: 0, Width: 2560, Height: 1400},
+		},
+	}
+
+	// 1. Primary display match returns (0, 0) for native DPI-aware centering.
+	if x, y := colabOneSplashPositionForDisplays(mygo.WindowState{X: 200, Y: 100, Width: 1200, Height: 820}, displays, 448, 516); x != 0 || y != 0 {
+		t.Fatalf("primary display match = (%d, %d), want (0, 0)", x, y)
+	}
+
+	// 2. Secondary display match centers on the secondary display's work area.
+	wantX := 1920 + (2560-448)/2
+	wantY := 0 + (1400-516)/2
+	if x, y := colabOneSplashPositionForDisplays(mygo.WindowState{X: 2200, Y: 200, Width: 1200, Height: 820}, displays, 448, 516); x != wantX || y != wantY {
+		t.Fatalf("secondary display match = (%d, %d), want (%d, %d)", x, y, wantX, wantY)
+	}
+
+	// 3. Disconnected / off-screen saved bounds return (0, 0) instead of snapping to adjacent secondary display.
+	if x, y := colabOneSplashPositionForDisplays(mygo.WindowState{X: 5000, Y: 200, Width: 1200, Height: 820}, displays, 448, 516); x != 0 || y != 0 {
+		t.Fatalf("off-screen bounds = (%d, %d), want (0, 0)", x, y)
+	}
+
+	// 4. Tiny sliver overlap below MyGo's 100x50 reachability threshold returns (0, 0).
+	if x, y := colabOneSplashPositionForDisplays(mygo.WindowState{X: 1920 + 2560 - 60, Y: 200, Width: 1200, Height: 820}, displays, 448, 516); x != 0 || y != 0 {
+		t.Fatalf("sub-threshold sliver overlap = (%d, %d), want (0, 0)", x, y)
+	}
+
+	// 5. Spanning two monitors picks the display with larger intersection area.
+	if x, y := colabOneSplashPositionForDisplays(mygo.WindowState{X: 1620, Y: 100, Width: 1200, Height: 820}, displays, 448, 516); x != wantX || y != wantY {
+		t.Fatalf("mostly-secondary spanning window = (%d, %d), want (%d, %d)", x, y, wantX, wantY)
+	}
+	if x, y := colabOneSplashPositionForDisplays(mygo.WindowState{X: 1020, Y: 100, Width: 1200, Height: 820}, displays, 448, 516); x != 0 || y != 0 {
+		t.Fatalf("mostly-primary spanning window = (%d, %d), want (0, 0)", x, y)
 	}
 }

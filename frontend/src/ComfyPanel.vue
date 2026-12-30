@@ -23,6 +23,7 @@ import {
   Select as ASelect,
   SelectOption as ASelectOption,
   Space as ASpace,
+  Spin as ASpin,
   Switch as ASwitch,
   TabPane as ATabPane,
   Tabs as ATabs,
@@ -1260,6 +1261,8 @@ const pose3dSavingCount = ref(0);
 const pose3dSaving = computed(() => pose3dSavingCount.value > 0);
 const pose3dSavedSeq = ref(0);
 const fashionPoseResetSeq = ref(0);
+const audioExtractResetSeq = ref(0);
+const audioExtractUploading = ref(false);
 let fashionBatchErrorSeq = 0;
 const applyingModelViews = ref(false);
 const hasUploadingField = computed(
@@ -1267,10 +1270,15 @@ const hasUploadingField = computed(
     Object.values(uploadingFields.value).some(Boolean) ||
     Object.keys(reservedFashionNames.value).length > 0 ||
     pose3dSaving.value ||
-    applyingModelViews.value,
+    applyingModelViews.value ||
+    audioExtractUploading.value,
 );
 const uploadGen: Record<string, number> = {};
 const submittingRun = ref(false);
+const submittingOneShot = ref(false);
+const isSubmittingAnyRun = computed(
+  () => submittingRun.value || submittingOneShot.value,
+);
 let disposed = false;
 
 // Real-time workflow draft persistence state
@@ -1373,6 +1381,7 @@ function openAudioLibraryModal(opts?: {
   category?: string;
   targetField?: string;
 }) {
+  pauseParamDrawerMedia();
   audioLibraryModalMode.value = opts?.mode === "picker" ? "picker" : "manage";
   const cat = String(opts?.category || "all");
   audioLibraryModalCategory.value = (
@@ -1391,6 +1400,7 @@ function openAudioLibraryModal(opts?: {
 }
 
 function openAudioLibraryPickerForField(field: WorkflowField) {
+  pauseParamDrawerMedia();
   audioLibraryTargetField.value = field;
   audioLibraryModalMode.value = "picker";
   audioLibraryModalCategory.value = inferAudioLibraryCategoryForField(
@@ -1507,7 +1517,7 @@ async function handleApplyAnimeCastToQuick(
   payload: ColabOneAppliedAnimeCastPayload,
 ) {
   const wf = selectedWorkflow.value;
-  if (!wf || !isAnimeDramaWorkflow.value || submittingRun.value) return;
+  if (!wf || !isAnimeDramaWorkflow.value || isSubmittingAnyRun.value) return;
   animeRunScope.reset();
   animeRunExtraInputs.value = {};
   fieldValues.value["pipeline.episode_json"] = "";
@@ -1586,7 +1596,7 @@ async function handleSubmitAnimeEpisode(
   episodePayload: Record<string, unknown>,
 ) {
   const wf = selectedWorkflow.value;
-  if (!wf || !isAnimeDramaWorkflow.value || submittingRun.value) return;
+  if (!wf || !isAnimeDramaWorkflow.value || isSubmittingAnyRun.value) return;
   animeRunScope.reset();
   animeRunExtraInputs.value = {};
   fieldValues.value["pipeline.episode_json"] = "";
@@ -1636,7 +1646,7 @@ async function handleSubmitAnimeEpisode(
     );
     return;
   }
-  if (submittingRun.value) return;
+  if (isSubmittingAnyRun.value) return;
 
   const targetRuntimeId = props.state.runtime.id;
   const targetWorkflowId = wf.id;
@@ -2073,7 +2083,7 @@ function isFashionPoseNoteOnlyUpdate(
 
 function handleFashionUpdatePoseShots(nextShots: ColabOneFashionPoseShot[]) {
   const wf = selectedWorkflow.value;
-  if (!wf || !isFashionTryOnWorkflow.value || submittingRun.value) return;
+  if (!wf || !isFashionTryOnWorkflow.value || isSubmittingAnyRun.value) return;
   const prevShots = fashionPoseShots.value;
   const noteOnlyEdit = isFashionPoseNoteOnlyUpdate(prevShots, nextShots);
   ++draftRestoreGen;
@@ -2127,7 +2137,7 @@ async function handleFashionSavePose3d(
   options?: { silentToast?: boolean },
 ): Promise<boolean> {
   const wf = selectedWorkflow.value;
-  if (!wf || !isFashionTryOnWorkflow.value || submittingRun.value) {
+  if (!wf || !isFashionTryOnWorkflow.value || isSubmittingAnyRun.value) {
     return false;
   }
   const loadGen = draftLoadGen;
@@ -2192,7 +2202,7 @@ async function handleFashionSavePose3d(
       disposed ||
       loadGen !== draftLoadGen ||
       selectedWorkflowId.value !== targetWfId ||
-      submittingRun.value
+      isSubmittingAnyRun.value
     ) {
       return false;
     }
@@ -2377,7 +2387,7 @@ async function handleFashionBatchConvertPose3d(
   if (
     !wf ||
     !isFashionTryOnWorkflow.value ||
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     pose3dSaving.value ||
     pose3dBatchConverting.value
   ) {
@@ -2548,7 +2558,7 @@ async function handleFashionAddPoseRefFiles(
   if (
     !wf ||
     !isFashionTryOnWorkflow.value ||
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     !files.length
   ) {
     return;
@@ -3082,7 +3092,7 @@ async function handleFashionAddFiles(
   if (
     !wf ||
     !isFashionTryOnWorkflow.value ||
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     applyingModelViews.value ||
     !files.length
   ) {
@@ -3318,7 +3328,7 @@ function handleFashionRemovePhoto(
   const wf = selectedWorkflow.value;
   if (
     !wf ||
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     applyingModelViews.value ||
     isFashionSlotUploading(slotKey)
   )
@@ -3341,7 +3351,7 @@ function handleFashionPromotePhoto(
   slotKey: string,
 ) {
   if (
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     applyingModelViews.value ||
     isFashionSlotUploading(slotKey)
   )
@@ -3365,7 +3375,7 @@ function handleFashionChangeRole(
   role: string,
 ) {
   if (
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     applyingModelViews.value ||
     isFashionSlotUploading(slotKey)
   )
@@ -3644,7 +3654,7 @@ function handleAIProvidersUpdated(
 
 function openFashionModelStudio(tab: "create" | "library" = "create") {
   if (
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     hasUploadingField.value ||
     sharePaused.value ||
     (isShareMode.value && !shareAllowGpuUse.value && !shareAllowExternalApi.value)
@@ -3664,7 +3674,7 @@ async function handleApplyGeneratedModelViews(
     !isFashionTryOnWorkflow.value ||
     !views.length ||
     sharePaused.value ||
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     hasUploadingField.value
   )
     return;
@@ -3785,9 +3795,9 @@ async function resolveSlotAsDataURL(
   const preview = localPreviews.value[slotKey];
   const filename = uploadedNames.value[slotKey] || slotKey + ".png";
   if (pending && pending.data) {
-    const mime = /\\.jpe?g$/i.test(pending.filename)
+    const mime = /\.jpe?g$/i.test(pending.filename)
       ? "image/jpeg"
-      : /\\.webp$/i.test(pending.filename)
+      : /\.webp$/i.test(pending.filename)
         ? "image/webp"
         : "image/png";
     const dataUrl = pending.data.startsWith("data:")
@@ -3852,7 +3862,7 @@ async function runFashionTryOnExternalAPI() {
   if (
     !wf ||
     !isFashionExternalApiMode.value ||
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     hasUploadingField.value
   )
     return;
@@ -4888,7 +4898,7 @@ const voicePreviewBusy = computed(
 const engineActionBlocked = computed(
   () =>
     busy.value ||
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     voicePreviewLookingUp.value ||
     voicePreviewSubmitting.value ||
     Boolean(activeVoicePreviewTaskId.value) ||
@@ -4903,7 +4913,7 @@ const workflowQueueView = computed(() =>
     isShareMode: isShareMode.value,
     shareBusyOther: Boolean(props.shareBusyOther),
     comfyStarting: comfyStarting.value,
-    submittingRun: submittingRun.value,
+    submittingRun: isSubmittingAnyRun.value,
     hasUploadingField: hasUploadingField.value,
     localBusy:
       busy.value ||
@@ -4938,7 +4948,7 @@ const canSubmitWorkflowRun = computed(() => {
   if (isFashionExternalApiMode.value) {
     return (
       shareAllowExternalApi.value &&
-      !submittingRun.value &&
+      !isSubmittingAnyRun.value &&
       !hasUploadingField.value
     );
   }
@@ -6143,7 +6153,7 @@ function reconcileActiveVoicePreviewTask(
 async function triggerVoicePreview() {
   if (
     voicePreviewBusy.value ||
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     hasUploadingField.value
   ) {
     return;
@@ -7522,13 +7532,13 @@ function resetWorkflowEditorState(
 }
 
 function selectWorkflow(id: string) {
-  if (submittingRun.value || hasUploadingField.value) return;
+  if (isSubmittingAnyRun.value || hasUploadingField.value) return;
   pendingWorkflowId.value = "";
   selectedWorkflowId.value = id;
 }
 
 function openWorkflowDrawer(id: string, opts?: { preserveEngines?: boolean }) {
-  if (submittingRun.value || hasUploadingField.value) return;
+  if (isSubmittingAnyRun.value || hasUploadingField.value) return;
   const alreadySelected = selectedWorkflowId.value === id;
   selectWorkflow(id);
   if (!opts?.preserveEngines) {
@@ -7561,7 +7571,7 @@ function openWorkflowDrawer(id: string, opts?: { preserveEngines?: boolean }) {
 }
 
 function openStudioEntryDrawer(entry: ColabOneStudioWorkflowEntry) {
-  if (submittingRun.value || hasUploadingField.value) return;
+  if (isSubmittingAnyRun.value || hasUploadingField.value) return;
   const targetId = entry.isGroup
     ? digitalHumanSelection.value.workflowId || entry.primary.id
     : entry.primary.id;
@@ -7601,7 +7611,7 @@ function openQuickShareForEntry(entry: ColabOneStudioWorkflowEntry) {
 }
 
 function switchDigitalHumanEngine(targetWorkflowId: string) {
-  if (submittingRun.value || hasUploadingField.value) return;
+  if (isSubmittingAnyRun.value || hasUploadingField.value) return;
   const groupWfs = activeDigitalHumanGroup.value?.workflows || [];
   const nextWf = groupWfs.find((w) => w.id === targetWorkflowId);
   if (!nextWf) return;
@@ -8001,7 +8011,7 @@ function switchDigitalHumanEngine(targetWorkflowId: string) {
 
 function onDigitalHumanEngineKeydown(event: KeyboardEvent, currentIdx: number) {
   if (
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     hasUploadingField.value ||
     event.altKey ||
     event.ctrlKey ||
@@ -8059,6 +8069,7 @@ function openOutputsDrawerWithScope(
   deleteConfirmOutputId.value = "";
   outputMultiSelectMode.value = false;
   selectedOutputGroupIds.value = [];
+  lastSelectedOutputGroupId.value = "";
   outputsQueueStripExpanded.value = false;
   outputsWorkflowFilterMenuOpen.value = false;
   paramDrawerOpen.value = false;
@@ -8238,7 +8249,7 @@ watch(
       !paramDrawerOpen.value &&
       activeDigitalHumanGroup.value &&
       selectedWorkflowId.value !== nextWorkflowId &&
-      !submittingRun.value &&
+      !isSubmittingAnyRun.value &&
       !hasUploadingField.value
     ) {
       selectedWorkflowId.value = nextWorkflowId;
@@ -8343,7 +8354,11 @@ function fieldInputId(field: WorkflowField): string {
 }
 
 function resetFields() {
-  if (!selectedWorkflow.value || submittingRun.value || hasUploadingField.value) {
+  if (
+    !selectedWorkflow.value ||
+    isSubmittingAnyRun.value ||
+    hasUploadingField.value
+  ) {
     return;
   }
   const wf = selectedWorkflow.value;
@@ -8362,6 +8377,11 @@ function resetFields() {
   uploadingNames.value = {};
   clearAllReservedFashionSlots();
   appliedFashionModelRef.value = null;
+  if (wf.pipeline?.kind === "audio_extract") {
+    audioExtractUploading.value = false;
+    audioExtractResetSeq.value += 1;
+    audioExtractStudioRef.value?.reset?.();
+  }
   fieldValues.value = defaultFieldValues(wf.fields, colabOneLocaleCode.value);
   if (wf.pipeline?.kind === "fashion_tryon") {
     syncFashionRunEngineFromConfig(
@@ -8472,7 +8492,7 @@ async function handleMediaFile(
     preparedData?: string;
   },
 ): Promise<ColabOneMediaUploadResult> {
-  if (submittingRun.value || uploadingFields.value[field.key]) {
+  if (isSubmittingAnyRun.value || uploadingFields.value[field.key]) {
     return { ok: false };
   }
   const kind: "image" | "audio" =
@@ -8873,7 +8893,7 @@ async function handleMediaFile(
 }
 
 function clearMediaField(field: WorkflowField) {
-  if (submittingRun.value || uploadingFields.value[field.key]) {
+  if (isSubmittingAnyRun.value || uploadingFields.value[field.key]) {
     return;
   }
   ++draftRestoreGen;
@@ -9346,17 +9366,24 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
     return;
   }
 
-  if (isAudioExtractWorkflow.value && audioExtractStudioRef.value) {
-    const clipCheck = audioExtractStudioRef.value.validateClipRange();
-    if (!clipCheck.valid) {
-      reportError(clipCheck.error);
-      return;
-    }
-    if (audioExtractStudioRef.value.hasPendingLocalMedia()) {
-      const uploadedMid = await audioExtractStudioRef.value.ensureUploadedToRemote();
-      if (!uploadedMid) {
+  if (isAudioExtractWorkflow.value) {
+    if (audioExtractStudioRef.value) {
+      const clipCheck = audioExtractStudioRef.value.validateClipRange();
+      if (!clipCheck.valid) {
+        reportError(clipCheck.error);
         return;
       }
+    }
+    const hasAudioExtractMedia = Boolean(
+      audioExtractStudioRef.value?.getLocalFile() ||
+        String(fieldValues.value["pipeline.media_input_id"] || "").trim() ||
+        uploadedInputIds.value["1.audio"] ||
+        pendingUploads.value["1.audio"] ||
+        draftMediaMeta.value["1.audio"],
+    );
+    if (!hasAudioExtractMedia) {
+      reportError(t("comfy.oneShotNeedAudioMedia"));
+      return;
     }
   }
 
@@ -9365,6 +9392,22 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
   flushDraftSave(wf);
   submittingRun.value = true;
   try {
+    if (
+      isAudioExtractWorkflow.value &&
+      audioExtractStudioRef.value?.hasPendingLocalMedia()
+    ) {
+      const uploadedMid =
+        await audioExtractStudioRef.value.ensureUploadedToRemote();
+      if (
+        !uploadedMid ||
+        disposed ||
+        selectedWorkflowId.value !== targetWorkflowId ||
+        props.state.runtime.id !== targetRuntimeId
+      ) {
+        return;
+      }
+      flushDraftSave(wf);
+    }
     const visibleFieldKeySet = new Set(
       visibleFields.value.map((field) => field.key),
     );
@@ -9566,7 +9609,6 @@ async function executeWorkflowRun(skipPediatricPose3dGuard: boolean) {
 }
 
 // One-shot "Run & Release" (即跑即释) workflow state & handlers
-const submittingOneShot = ref(false);
 const oneShotBusy = ref(false);
 
 const oneShotWorkflow = computed(() =>
@@ -9601,7 +9643,7 @@ const oneShotAvailability = computed(() =>
     hasSelectedWorkflow: Boolean(selectedWorkflow.value),
     oneShot: oneShotWorkflow.value,
     operation: props.state.operation,
-    submitting: submittingRun.value || submittingOneShot.value,
+    submitting: isSubmittingAnyRun.value,
     uploading: hasUploadingField.value,
   }),
 );
@@ -9739,21 +9781,27 @@ async function executeOneShotWorkflowRun(skipPediatricPose3dGuard: boolean) {
   }
 
   let pendingAudioFile: File | null = null;
-  if (isAudioExtractWorkflow.value && audioExtractStudioRef.value) {
-    const clipCheck = audioExtractStudioRef.value.validateClipRange();
-    if (!clipCheck.valid) {
-      reportError(clipCheck.error);
-      return;
+  if (isAudioExtractWorkflow.value) {
+    if (audioExtractStudioRef.value) {
+      const clipCheck = audioExtractStudioRef.value.validateClipRange();
+      if (!clipCheck.valid) {
+        reportError(clipCheck.error);
+        return;
+      }
+      // Always stage the local file for a newly booting GPU (never rely on a stale remote media_input_id).
+      pendingAudioFile = audioExtractStudioRef.value.getLocalFile();
     }
-    // Always stage the local file for a newly booting GPU (never rely on a stale remote media_input_id).
-    pendingAudioFile = audioExtractStudioRef.value.getLocalFile();
-    if (!pendingAudioFile) {
+    const hasFallbackAudioField = Boolean(
+      draftMediaMeta.value["1.audio"] || pendingUploads.value["1.audio"],
+    );
+    if (!pendingAudioFile && !hasFallbackAudioField) {
       reportError(t("comfy.oneShotNeedAudioMedia"));
       return;
     }
   }
 
   const targetWorkflowId = wf.id;
+  const snapshotFieldValues = { ...fieldValues.value };
   flushDraftSave(wf);
   submittingOneShot.value = true;
   try {
@@ -9836,7 +9884,7 @@ async function executeOneShotWorkflowRun(skipPediatricPose3dGuard: boolean) {
 
     const { overrides, inputs } = buildColabOneWorkflowOverrides(
       wf,
-      fieldValues.value,
+      snapshotFieldValues,
       activeFields,
       {
         uploadedInputIds: {},
@@ -10245,6 +10293,15 @@ function clearPendingCompletedOutputTarget() {
   }
 }
 
+function outputGroupMatchesTaskId(
+  group: ColabOneOutputGroup,
+  taskId: string,
+): boolean {
+  if (!taskId) return false;
+  if (group.taskId && group.taskId === taskId) return true;
+  return group.items.some((it) => Boolean(it.task_id) && it.task_id === taskId);
+}
+
 function resolveTargetGroupForCompletedOutput(
   target: ColabOneCompletedWorkflowRecord,
   groups: readonly ColabOneOutputGroup[],
@@ -10252,16 +10309,27 @@ function resolveTargetGroupForCompletedOutput(
   if (target.groupId) {
     const byId = groups.find((g) => g.id === target.groupId);
     if (byId) return byId;
+    if (target.groupId.startsWith("item:")) {
+      const targetItemId = target.groupId.slice(5);
+      if (targetItemId) {
+        const byItemId = groups.find((g) =>
+          g.items.some((it) => it.id === targetItemId),
+        );
+        if (byItemId) return byItemId;
+      }
+    }
   }
   if (target.taskId) {
-    const byTask = groups.find((g) => g.taskId && g.taskId === target.taskId);
+    const byTask = groups.find((g) =>
+      outputGroupMatchesTaskId(g, target.taskId),
+    );
     if (byTask) return byTask;
     if (target.batchTaskIds && target.batchTaskIds.length > 0) {
       for (let i = target.batchTaskIds.length - 1; i >= 0; i -= 1) {
         const batchTaskId = target.batchTaskIds[i];
         if (!batchTaskId) continue;
-        const byBatchTask = groups.find(
-          (g) => g.taskId && g.taskId === batchTaskId,
+        const byBatchTask = groups.find((g) =>
+          outputGroupMatchesTaskId(g, batchTaskId),
         );
         if (byBatchTask) return byBatchTask;
       }
@@ -10272,8 +10340,8 @@ function resolveTargetGroupForCompletedOutput(
     for (let i = target.batchTaskIds.length - 1; i >= 0; i -= 1) {
       const batchTaskId = target.batchTaskIds[i];
       if (!batchTaskId) continue;
-      const byBatchTask = groups.find(
-        (g) => g.taskId && g.taskId === batchTaskId,
+      const byBatchTask = groups.find((g) =>
+        outputGroupMatchesTaskId(g, batchTaskId),
       );
       if (byBatchTask) return byBatchTask;
     }
@@ -10293,6 +10361,10 @@ function tryOpenCompletedOutputGroup(
     return false;
   }
   clearPendingCompletedOutputTarget();
+  if (targetGroup.drama?.kind === "intermediate") {
+    openDramaIntermediateModal(targetGroup);
+    return true;
+  }
   const canPreviewAny = targetGroup.items.some((item) =>
     canLoadOutputAsset(item),
   );
@@ -10300,6 +10372,10 @@ function tryOpenCompletedOutputGroup(
     return true;
   }
   const itemId = pickColabOnePreferredOutputItemId(targetGroup);
+  if (targetGroup.drama) {
+    openDramaReviewForGroup(targetGroup, itemId);
+    return true;
+  }
   openOutputGallery(targetGroup, itemId, "stage");
   return true;
 }
@@ -10316,7 +10392,7 @@ async function openCompletedOutput(
     const allBatchGroupsLoaded =
       batchIds.length > 0
         ? batchIds.every((id) =>
-            groupedOutputs.value.some((g) => g.taskId === id),
+            groupedOutputs.value.some((g) => outputGroupMatchesTaskId(g, id)),
           )
         : Boolean(
             resolveTargetGroupForCompletedOutput(target, groupedOutputs.value),
@@ -10476,6 +10552,7 @@ function registerOutputCardEl(groupId: string, el: unknown) {
 
 const outputMultiSelectMode = ref(false);
 const selectedOutputGroupIds = ref<string[]>([]);
+const lastSelectedOutputGroupId = ref("");
 
 const outputShareModalOpen = ref(false);
 const outputShareModalInitialTab = ref<"create" | "manage">("create");
@@ -10872,13 +10949,54 @@ function canDeleteGalleryModalItem(
 
 function toggleOutputMultiSelect() {
   if (isShareMode.value) return;
+  if (!outputMultiSelectMode.value && displayedGroupedOutputs.value.length === 0) {
+    return;
+  }
   outputMultiSelectMode.value = !outputMultiSelectMode.value;
   if (!outputMultiSelectMode.value) {
     selectedOutputGroupIds.value = [];
+    lastSelectedOutputGroupId.value = "";
   }
 }
 
-function toggleOutputGroupSelection(groupId: string) {
+function toggleOutputGroupSelection(
+  groupId: string,
+  event?: { shiftKey?: boolean; nativeEvent?: { shiftKey?: boolean } } | Event,
+) {
+  const shiftPressed = Boolean(
+    event &&
+      (("shiftKey" in event && Boolean((event as MouseEvent).shiftKey)) ||
+        ("nativeEvent" in event &&
+          Boolean(
+            (event as { nativeEvent?: { shiftKey?: boolean } }).nativeEvent
+              ?.shiftKey,
+          ))),
+  );
+  if (shiftPressed && lastSelectedOutputGroupId.value) {
+    const orderedIds = displayedGroupedOutputs.value.map((g) => g.id);
+    const anchorIdx = orderedIds.indexOf(lastSelectedOutputGroupId.value);
+    const targetIdx = orderedIds.indexOf(groupId);
+    if (anchorIdx !== -1 && targetIdx !== -1) {
+      const start = Math.min(anchorIdx, targetIdx);
+      const end = Math.max(anchorIdx, targetIdx);
+      const rangeIds = orderedIds.slice(start, end + 1);
+      const shouldSelect = !selectedOutputGroupIdSet.value.has(groupId);
+      if (shouldSelect) {
+        const nextSet = new Set(selectedOutputGroupIds.value);
+        for (const id of rangeIds) {
+          nextSet.add(id);
+        }
+        selectedOutputGroupIds.value = Array.from(nextSet);
+      } else {
+        const removeSet = new Set(rangeIds);
+        selectedOutputGroupIds.value = selectedOutputGroupIds.value.filter(
+          (id) => !removeSet.has(id),
+        );
+      }
+      lastSelectedOutputGroupId.value = groupId;
+      return;
+    }
+  }
   if (selectedOutputGroupIdSet.value.has(groupId)) {
     selectedOutputGroupIds.value = selectedOutputGroupIds.value.filter(
       (id) => id !== groupId,
@@ -10886,14 +11004,19 @@ function toggleOutputGroupSelection(groupId: string) {
   } else {
     selectedOutputGroupIds.value = [...selectedOutputGroupIds.value, groupId];
   }
+  lastSelectedOutputGroupId.value = groupId;
 }
 
 function selectAllOutputGroups() {
   selectedOutputGroupIds.value = displayedGroupedOutputs.value.map((g) => g.id);
+  lastSelectedOutputGroupId.value =
+    displayedGroupedOutputs.value[displayedGroupedOutputs.value.length - 1]
+      ?.id || "";
 }
 
 function clearOutputGroupSelection() {
   selectedOutputGroupIds.value = [];
+  lastSelectedOutputGroupId.value = "";
 }
 
 function openOutputShareForGroups(groupIds: string[]) {
@@ -10931,6 +11054,7 @@ function openMultiSelectShare() {
   const ids = [...selectedOutputGroupIds.value];
   outputMultiSelectMode.value = false;
   selectedOutputGroupIds.value = [];
+  lastSelectedOutputGroupId.value = "";
   openOutputShareForGroups(ids);
 }
 
@@ -11156,6 +11280,16 @@ const showOutputsQueryBar = computed(
     hasActiveOutputsQueryReset.value,
 );
 
+function getOutputListRowPrimaryItem(
+  group: ColabOneOutputGroup,
+): WorkflowOutput | null {
+  if (group.drama && group.drama.kind !== "intermediate") {
+    const active = getActiveDramaCutItem(group);
+    if (active) return active;
+  }
+  return group.items[0] ?? null;
+}
+
 const displayedGroupedOutputs = computed<ColabOneOutputGroup[]>(() =>
   filterAndSortColabOneOutputGroups(filteredGroupedOutputs.value, {
     searchQuery: outputsSearchQuery.value,
@@ -11164,12 +11298,13 @@ const displayedGroupedOutputs = computed<ColabOneOutputGroup[]>(() =>
     sortKey: outputsSortKey.value,
     isGroupUnread: isOutputGroupUnread,
     getExtraSearchText: (group) => {
-      const primary = group.items[0];
-      const titleInfo = group.isAlbum
-        ? getOutputGroupTitleInfo(group)
-        : primary
-          ? getOutputItemTitleInfo(primary)
-          : null;
+      const primary = getOutputListRowPrimaryItem(group);
+      const titleInfo =
+        group.isAlbum || group.drama
+          ? getOutputGroupTitleInfo(group)
+          : primary
+            ? getOutputItemTitleInfo(primary)
+            : null;
       const summary = group.taskId
         ? tb(taskSummaryById.value.get(group.taskId) || "")
         : primary?.task_id
@@ -11180,6 +11315,7 @@ const displayedGroupedOutputs = computed<ColabOneOutputGroup[]>(() =>
       return [
         titleInfo?.compactTitle || "",
         titleInfo?.fullTooltip || "",
+        primary?.filename || "",
         summary,
         provHint,
         wfTranslated,
@@ -11188,7 +11324,7 @@ const displayedGroupedOutputs = computed<ColabOneOutputGroup[]>(() =>
         .join(" ");
     },
     getSortName: (group) => {
-      const primary = group.items[0];
+      const primary = getOutputListRowPrimaryItem(group);
       if (group.isAlbum) {
         return getOutputGroupTitleInfo(group).compactTitle || group.title;
       }
@@ -11201,18 +11337,27 @@ const displayedGroupedOutputs = computed<ColabOneOutputGroup[]>(() =>
   }),
 );
 
+const displayedOutputListRows = computed(() =>
+  displayedGroupedOutputs.value.map((group) => ({
+    group,
+    primaryItem: getOutputListRowPrimaryItem(group),
+  })),
+);
+
 function getOutputListRowTitleInfo(group: ColabOneOutputGroup) {
   if (group.drama) {
     return getOutputGroupTitleInfo(group);
   }
-  if (group.isAlbum || !group.items[0]) {
+  const primary = getOutputListRowPrimaryItem(group);
+  if (group.isAlbum || !primary) {
     return getOutputGroupTitleInfo(group);
   }
-  return getOutputItemTitleInfo(group.items[0]);
+  return getOutputItemTitleInfo(primary);
 }
 
 function getOutputListRowTaskSummary(group: ColabOneOutputGroup): string {
-  const tid = group.taskId || group.items[0]?.task_id || "";
+  const primary = getOutputListRowPrimaryItem(group);
+  const tid = group.taskId || primary?.task_id || "";
   if (!tid) return "";
   const raw = taskSummaryById.value.get(tid) || "";
   return raw ? tb(raw) : "";
@@ -11221,15 +11366,20 @@ function getOutputListRowTaskSummary(group: ColabOneOutputGroup): string {
 function getOutputListRowCoverItem(
   group: ColabOneOutputGroup,
 ): WorkflowOutput | null {
+  if (group.drama && group.drama.kind !== "intermediate") {
+    const active = getActiveDramaCutItem(group);
+    if (active) return active;
+  }
   return group.coverItems[0] || group.items[0] || null;
 }
 
 function getOutputListRowProvenanceKey(group: ColabOneOutputGroup): string {
-  return group.isAlbum ? group.id : group.items[0]?.id || group.id;
+  const primary = getOutputListRowPrimaryItem(group);
+  return group.isAlbum ? group.id : primary?.id || group.id;
 }
 
 function getOutputListRowProvenanceHint(group: ColabOneOutputGroup): string {
-  const item = group.items[0];
+  const item = getOutputListRowPrimaryItem(group);
   if (!item) return "";
   const rc = resolveColabOneOutputRunConfig(item);
   const eng = formatColabOneShortEngineName(rc?.engine, rc?.engine_label);
@@ -11253,7 +11403,8 @@ function getOutputListRowProvenanceHint(group: ColabOneOutputGroup): string {
 }
 
 function getOutputListRowElapsed(group: ColabOneOutputGroup): number {
-  return group.isAlbum ? group.totalElapsed : group.items[0]?.elapsed || 0;
+  const primary = getOutputListRowPrimaryItem(group);
+  return group.isAlbum ? group.totalElapsed : primary?.elapsed || 0;
 }
 
 function getOutputListRowSize(group: ColabOneOutputGroup): number {
@@ -11268,12 +11419,14 @@ function getOutputListRowSize(group: ColabOneOutputGroup): number {
 
 function getOutputListRowCUBadge(group: ColabOneOutputGroup): string {
   if (group.isAlbum) return formatGroupCUBadge(group);
-  return group.items[0] ? formatOutputCUBadge(group.items[0]) : "";
+  const primary = getOutputListRowPrimaryItem(group);
+  return primary ? formatOutputCUBadge(primary) : "";
 }
 
 function getOutputListRowCUTooltip(group: ColabOneOutputGroup): string {
   if (group.isAlbum) return formatGroupCUTooltip(group);
-  return group.items[0] ? formatOutputCUTooltip(group.items[0]) : "";
+  const primary = getOutputListRowPrimaryItem(group);
+  return primary ? formatOutputCUTooltip(primary) : "";
 }
 
 function formatOutputCreatedAtParts(epochSeconds: number | null | undefined): {
@@ -11292,9 +11445,9 @@ function formatOutputCreatedAtParts(epochSeconds: number | null | undefined): {
   return { date: formatted, time: "" };
 }
 
-function openOutputListRowPreview(group: ColabOneOutputGroup) {
+function openOutputListRowPreview(group: ColabOneOutputGroup, event?: Event) {
   if (outputMultiSelectMode.value) {
-    toggleOutputGroupSelection(group.id);
+    toggleOutputGroupSelection(group.id, event);
     return;
   }
   if (group.drama?.kind === "intermediate") {
@@ -11305,15 +11458,20 @@ function openOutputListRowPreview(group: ColabOneOutputGroup) {
     openDramaReviewForGroup(group);
     return;
   }
-  const first = group.items[0];
-  if (!first) return;
-  openOutputGallery(group, first.id, "stage");
+  const primary = getOutputListRowPrimaryItem(group);
+  if (!primary) return;
+  openOutputGallery(group, primary.id, "stage");
 }
 
 watch(activeOutputsWorkflowFilterKey, () => {
   deleteConfirmOutputId.value = "";
+  lastSelectedOutputGroupId.value = "";
   outputsQueueStripExpanded.value = false;
   clearInlineAutoplay();
+});
+
+watch([outputsSearchQuery, outputsKindFilter, outputsUnreadOnly], () => {
+  deleteConfirmOutputId.value = "";
 });
 
 watch(
@@ -11352,6 +11510,7 @@ watch(
       displayedGroupedOutputs.value.length === 0
     ) {
       outputMultiSelectMode.value = false;
+      lastSelectedOutputGroupId.value = "";
     }
     if (outputsDrawerOpen.value && !disposed) {
       void nextTick(() => {
@@ -11814,7 +11973,7 @@ async function applyRunConfigToWorkflow(
   sourceLabel = "",
 ) {
   if (
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     hasUploadingField.value ||
     (isShareMode.value && sharePaused.value)
   ) {
@@ -11833,7 +11992,20 @@ async function applyRunConfigToWorkflow(
     return;
   }
 
-  if (selectedWorkflowId.value !== targetWf.id || !paramDrawerOpen.value) {
+  const isSiblingDigitalHuman = Boolean(
+    activeDigitalHumanGroup.value?.workflows.some((w) => w.id === targetWf.id) &&
+      selectedWorkflowId.value &&
+      selectedWorkflowId.value !== targetWf.id,
+  );
+  if (isSiblingDigitalHuman) {
+    switchDigitalHumanEngine(targetWf.id);
+    outputsDrawerOpen.value = false;
+    paramDrawerOpen.value = true;
+    await nextTick();
+  } else if (
+    selectedWorkflowId.value !== targetWf.id ||
+    !paramDrawerOpen.value
+  ) {
     openWorkflowDrawer(targetWf.id, { preserveEngines: true });
     await nextTick();
   }
@@ -11844,9 +12016,6 @@ async function applyRunConfigToWorkflow(
   draftRestoring = false;
   draftWorkflowId = targetWf.id;
 
-  const nextValues: Record<string, string | number | boolean> = {
-    ...fieldValues.value,
-  };
   const fieldByKey = new Map<string, WorkflowField>();
   for (const f of targetWf.fields) {
     fieldByKey.set(f.key, f);
@@ -11893,7 +12062,7 @@ async function applyRunConfigToWorkflow(
       params["pipeline.custom_pose_prompts"] === undefined &&
       fieldByKey.has("pipeline.custom_pose_prompts")
     ) {
-      nextValues["pipeline.custom_pose_prompts"] = "";
+      params["pipeline.custom_pose_prompts"] = "";
     }
   } else if (
     targetWf.id === "digital-human-infinitetalk" ||
@@ -11935,26 +12104,131 @@ async function applyRunConfigToWorkflow(
     }
   }
 
-  let appliedCount = 0;
+  const activeMediaMeta: Record<string, ColabOneWorkflowDraftMediaMeta> = {};
+  for (const f of targetWf.fields) {
+    if (f.field_type !== "image" && f.field_type !== "audio") continue;
+    if (draftMediaMeta.value[f.key]) {
+      activeMediaMeta[f.key] = draftMediaMeta.value[f.key];
+    } else if (pendingUploads.value[f.key]) {
+      activeMediaMeta[f.key] = {
+        id: "",
+        filename: pendingUploads.value[f.key].filename,
+        kind: f.field_type,
+        mime: "",
+        size: 0,
+        sha256: "",
+        updated_at: 0,
+      };
+    } else if (uploadedInputIds.value[f.key] || uploadedNames.value[f.key]) {
+      activeMediaMeta[f.key] = {
+        id: uploadedInputIds.value[f.key] || "",
+        filename:
+          uploadedNames.value[f.key] ||
+          String(fieldValues.value[f.key] || ""),
+        kind: f.field_type,
+        mime: "",
+        size: 0,
+        sha256: "",
+        updated_at: 0,
+      };
+    }
+  }
+
+  const sanitizedParams: Record<string, string | number | boolean> = {};
+  const explicitParamKeys = new Set<string>();
+  const SKIPPED_IMPORT_META_KEYS = new Set([
+    "pipeline.photo_meta",
+    "pipeline.model_photo_roles",
+    "pipeline.garment_photo_roles",
+  ]);
   for (const [key, rawVal] of Object.entries(params)) {
     if (
-      key === "pipeline.photo_meta" ||
-      key === "pipeline.model_photo_roles" ||
-      key === "pipeline.garment_photo_roles" ||
+      SKIPPED_IMPORT_META_KEYS.has(key) ||
       key.startsWith("pipeline.pose_ref_") ||
       key.startsWith("pipeline.pose_3d_")
     ) {
       continue;
     }
     const field = fieldByKey.get(key);
-    if (!field || field.field_type === "image" || field.field_type === "audio")
+    if (!field || field.field_type === "image" || field.field_type === "audio") {
       continue;
+    }
     if (
       typeof rawVal === "string" ||
-      typeof rawVal === "number" ||
+      (typeof rawVal === "number" && Number.isFinite(rawVal)) ||
       typeof rawVal === "boolean"
     ) {
-      nextValues[key] = rawVal;
+      sanitizedParams[key] = rawVal;
+      explicitParamKeys.add(key);
+    }
+  }
+  for (const metaKey of SKIPPED_IMPORT_META_KEYS) {
+    const existingVal = fieldValues.value[metaKey];
+    if (typeof existingVal === "string" && existingVal) {
+      sanitizedParams[metaKey] = existingVal;
+    }
+  }
+
+  const baseDefaults = defaultFieldValues(
+    targetWf.fields,
+    colabOneLocaleCode.value,
+  );
+  const nextValues = mergeColabOneWorkflowDraftFields(
+    targetWf.fields,
+    sanitizedParams,
+    colabOneLocaleCode.value,
+    activeMediaMeta,
+  );
+
+  let appliedCount = 0;
+  for (const key of explicitParamKeys) {
+    const field = fieldByKey.get(key);
+    if (!field) continue;
+    const rawVal = sanitizedParams[key];
+    if (field.field_type === "boolean") {
+      const normalized =
+        typeof rawVal === "boolean"
+          ? rawVal
+          : typeof rawVal === "string"
+            ? rawVal.trim().toLowerCase() === "true" ||
+              rawVal.trim().toLowerCase() === "1"
+              ? true
+              : rawVal.trim().toLowerCase() === "false" ||
+                  rawVal.trim().toLowerCase() === "0"
+                ? false
+                : undefined
+            : undefined;
+      if (normalized !== undefined && nextValues[key] === normalized) {
+        appliedCount += 1;
+      }
+    } else if (field.field_type === "integer" || field.field_type === "number") {
+      if (
+        (typeof rawVal === "string" && rawVal.trim() === "") ||
+        (typeof rawVal === "number" && Number.isFinite(rawVal)) ||
+        (typeof rawVal === "string" && Number.isFinite(Number(rawVal.trim())))
+      ) {
+        appliedCount += 1;
+      }
+    } else if (field.field_type === "select") {
+      const candidate =
+        typeof rawVal === "string" ||
+        (typeof rawVal === "number" && Number.isFinite(rawVal))
+          ? String(rawVal).trim()
+          : "";
+      if (
+        candidate &&
+        (nextValues[key] === candidate ||
+          (field.key === "pipeline.voice_preset" &&
+            candidate.toLowerCase() === "custom" &&
+            nextValues[key] === "custom"))
+      ) {
+        appliedCount += 1;
+      }
+    } else if (field.field_type === "text" || field.field_type === "textarea") {
+      if (typeof rawVal === "string" && nextValues[key] === rawVal) {
+        appliedCount += 1;
+      }
+    } else if (nextValues[key] !== baseDefaults[key]) {
       appliedCount += 1;
     }
   }
@@ -12087,7 +12361,7 @@ function handleReuseOutputConfig(
 
 function handleTriggerConfigImport() {
   if (
-    submittingRun.value ||
+    isSubmittingAnyRun.value ||
     hasUploadingField.value ||
     (isShareMode.value && sharePaused.value)
   ) {
@@ -12138,8 +12412,15 @@ function openSavePresetModal(
   savePresetModalOpen.value = true;
 }
 
+function onSavePresetPressEnter(e?: KeyboardEvent) {
+  if (e && (e.isComposing || e.keyCode === 229)) return;
+  void handleConfirmSavePreset();
+}
+
 async function handleConfirmSavePreset() {
-  if (isShareMode.value && sharePaused.value) return;
+  if (workflowPresetsSaving.value || (isShareMode.value && sharePaused.value)) {
+    return;
+  }
   const cfg = savePresetPendingConfig.value;
   const name = savePresetName.value.trim();
   if (!cfg || !name) {
@@ -13094,7 +13375,24 @@ function onOutputMediaReady(item: WorkflowOutput) {
   }
 }
 
-function onOutputMediaPlaying(item: WorkflowOutput) {
+function pauseOtherOutputsDrawerMedia(evt?: Event) {
+  if (typeof document === "undefined") return;
+  const current = (evt?.target as HTMLMediaElement | null) || null;
+  const root = document.querySelector(".co-comfy-outputs-drawer-root");
+  if (!root) return;
+  root.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
+    if (el !== current && !el.paused) {
+      try {
+        el.pause();
+      } catch {
+        // Ignore media elements not yet initialized.
+      }
+    }
+  });
+}
+
+function onOutputMediaPlaying(item: WorkflowOutput, evt?: Event) {
+  pauseOtherOutputsDrawerMedia(evt);
   onOutputMediaReady(item);
   clearInlineAutoplay(item.id);
   markOutputItemsRead([item.id]);
@@ -13433,6 +13731,7 @@ watch(outputsDrawerOpen, (open) => {
     streamFallbackToBlob.value = {};
     outputMultiSelectMode.value = false;
     selectedOutputGroupIds.value = [];
+    lastSelectedOutputGroupId.value = "";
     closeOutputGallery();
     if (outputShareModalOpen.value) {
       closeOutputShareModal();
@@ -14597,7 +14896,7 @@ watch(
     galleryModalOpen,
     outputShareModalOpen,
     activeOutputsWorkflowFilterKey,
-    filteredGroupedOutputs,
+    displayedGroupedOutputs,
     gpuReady,
     exportingOutputs,
     exportingDriveOutputs,
@@ -14620,7 +14919,7 @@ watch(
       deleteConfirmOutputId.value = "";
       return;
     }
-    const albumGroup = filteredGroupedOutputs.value.find(
+    const albumGroup = displayedGroupedOutputs.value.find(
       (g) => g.isAlbum && g.id === id,
     );
     if (albumGroup) {
@@ -14635,7 +14934,7 @@ watch(
       }
       return;
     }
-    const singleGroup = filteredGroupedOutputs.value.find(
+    const singleGroup = displayedGroupedOutputs.value.find(
       (g) => !g.isAlbum && g.items.some((it) => it.id === id),
     );
     const singleItem = singleGroup?.items.find((it) => it.id === id);
@@ -15680,7 +15979,7 @@ defineExpose({
             'is-selected':
               paramDrawerOpen &&
               entry.workflows.some((w) => w.id === selectedWorkflowId),
-            'is-disabled': submittingRun || hasUploadingField,
+            'is-disabled': isSubmittingAnyRun || hasUploadingField,
           }"
           :data-workflow-entry-key="
             entry.isGroup ? COLABONE_DIGITAL_HUMAN_GROUP_KEY : entry.key
@@ -15689,7 +15988,7 @@ defineExpose({
           <button
             type="button"
             class="co-comfy-wf-card-trigger"
-            :disabled="submittingRun || hasUploadingField"
+            :disabled="isSubmittingAnyRun || hasUploadingField"
             :aria-expanded="
               paramDrawerOpen &&
               entry.workflows.some((w) => w.id === selectedWorkflowId)
@@ -15791,7 +16090,7 @@ defineExpose({
           <div
             class="co-comfy-wf-card-footer"
             @click="
-              !submittingRun &&
+              !isSubmittingAnyRun &&
               !hasUploadingField &&
               openStudioEntryDrawer(entry)
             "
@@ -15896,7 +16195,7 @@ defineExpose({
               <button
                 type="button"
                 class="co-comfy-wf-cta"
-                :disabled="submittingRun || hasUploadingField"
+                :disabled="isSubmittingAnyRun || hasUploadingField"
                 @click.stop="openStudioEntryDrawer(entry)"
               >
                 <PhSlidersHorizontal :size="14" aria-hidden="true" />
@@ -16258,7 +16557,7 @@ defineExpose({
                     'is-selected':
                       paramDrawerOpen &&
                       entry.workflows.some((w) => w.id === selectedWorkflowId),
-                    'is-disabled': submittingRun || hasUploadingField,
+                    'is-disabled': isSubmittingAnyRun || hasUploadingField,
                     'has-delete':
                       !entry.isGroup && entry.primary.source === 'custom',
                   }"
@@ -16267,7 +16566,7 @@ defineExpose({
                   <button
                     type="button"
                     class="co-comfy-wf-card-trigger"
-                    :disabled="submittingRun || hasUploadingField"
+                    :disabled="isSubmittingAnyRun || hasUploadingField"
                     @pointerdown="
                       group.sortable &&
                       $event.pointerType === 'mouse' &&
@@ -16384,7 +16683,7 @@ defineExpose({
                   <div
                     class="co-comfy-wf-card-footer"
                     @click="
-                      !submittingRun &&
+                      !isSubmittingAnyRun &&
                       !hasUploadingField &&
                       openStudioEntryDrawer(entry)
                     "
@@ -16509,7 +16808,7 @@ defineExpose({
                       <button
                         type="button"
                         class="co-comfy-wf-cta"
-                        :disabled="submittingRun || hasUploadingField"
+                        :disabled="isSubmittingAnyRun || hasUploadingField"
                         @click.stop="openStudioEntryDrawer(entry)"
                       >
                         <PhSlidersHorizontal :size="14" aria-hidden="true" />
@@ -17213,7 +17512,7 @@ defineExpose({
                   class="co-comfy-preset-save-inline"
                   data-testid="comfy-save-preset-btn"
                   :disabled="
-                    submittingRun ||
+                    isSubmittingAnyRun ||
                     hasUploadingField ||
                     (isShareMode && sharePaused)
                   "
@@ -17242,7 +17541,7 @@ defineExpose({
                     type="button"
                     class="co-comfy-preset-apply"
                     :disabled="
-                      submittingRun ||
+                      isSubmittingAnyRun ||
                       hasUploadingField ||
                       (isShareMode && sharePaused)
                     "
@@ -17318,7 +17617,7 @@ defineExpose({
                   class="co-comfy-drawer-more-item"
                   data-testid="comfy-import-config-btn"
                   :disabled="
-                    submittingRun ||
+                    isSubmittingAnyRun ||
                     hasUploadingField ||
                     (isShareMode && sharePaused)
                   "
@@ -17339,7 +17638,7 @@ defineExpose({
                     type="button"
                     class="co-comfy-drawer-more-item is-danger co-comfy-reset-btn"
                     data-testid="comfy-reset-defaults-btn"
-                    :disabled="submittingRun || hasUploadingField"
+                    :disabled="isSubmittingAnyRun || hasUploadingField"
                     @click="
                       presetsPopoverOpen = false;
                       resetFields();
@@ -17503,7 +17802,7 @@ defineExpose({
                 ? 'co-comfy-engine-switcher-hint'
                 : undefined
             "
-            :aria-disabled="submittingRun || hasUploadingField || undefined"
+            :aria-disabled="isSubmittingAnyRun || hasUploadingField || undefined"
           >
             <button
               v-for="(engineWf, engineIdx) in activeDigitalHumanGroup.workflows"
@@ -17529,7 +17828,7 @@ defineExpose({
               :aria-checked="engineWf.id === selectedWorkflowId"
               :data-engine-id="engineWf.id"
               :data-testid="'comfy-engine-option-' + engineWf.id"
-              :disabled="submittingRun || hasUploadingField"
+              :disabled="isSubmittingAnyRun || hasUploadingField"
               @click="switchDigitalHumanEngine(engineWf.id)"
               @keydown="onDigitalHumanEngineKeydown($event, engineIdx)"
             >
@@ -17661,7 +17960,7 @@ defineExpose({
               :aria-checked="fashionRunEngine === 'colab_minimax'"
               data-testid="fashion-run-engine-colab"
               :disabled="
-                submittingRun ||
+                isSubmittingAnyRun ||
                 hasUploadingField ||
                 (isShareMode && (!shareAllowGpuUse || shareCuExhausted))
               "
@@ -17683,7 +17982,7 @@ defineExpose({
               :aria-checked="fashionRunEngine === 'colab_flux2'"
               data-testid="fashion-run-engine-flux2"
               :disabled="
-                submittingRun ||
+                isSubmittingAnyRun ||
                 hasUploadingField ||
                 (isShareMode && (!shareAllowGpuUse || shareCuExhausted))
               "
@@ -17705,7 +18004,7 @@ defineExpose({
               :aria-checked="fashionRunEngine === 'colab_qwen_edit'"
               data-testid="fashion-run-engine-qwen-edit"
               :disabled="
-                submittingRun ||
+                isSubmittingAnyRun ||
                 hasUploadingField ||
                 (isShareMode && (!shareAllowGpuUse || shareCuExhausted))
               "
@@ -17727,7 +18026,7 @@ defineExpose({
               :class="{ 'is-selected': fashionRunEngine === 'api_volcengine' }"
               :aria-checked="fashionRunEngine === 'api_volcengine'"
               data-testid="fashion-run-engine-volcengine"
-              :disabled="submittingRun || hasUploadingField"
+              :disabled="isSubmittingAnyRun || hasUploadingField"
               @click="selectFashionRunEngine('api_volcengine')"
             >
               <span class="co-fashion-engine-pill-title">
@@ -17746,7 +18045,7 @@ defineExpose({
               :class="{ 'is-selected': fashionRunEngine === 'api_openai' }"
               :aria-checked="fashionRunEngine === 'api_openai'"
               data-testid="fashion-run-engine-openai"
-              :disabled="submittingRun || hasUploadingField"
+              :disabled="isSubmittingAnyRun || hasUploadingField"
               @click="selectFashionRunEngine('api_openai')"
             >
               <span class="co-fashion-engine-pill-title">
@@ -17788,7 +18087,7 @@ defineExpose({
                 :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_qwen_edit' }"
                 :aria-checked="fashionHandRefinerEngine === 'colab_qwen_edit'"
                 data-testid="fashion-hand-refiner-qwen-edit"
-                :disabled="submittingRun || hasUploadingField"
+                :disabled="isSubmittingAnyRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('colab_qwen_edit')"
               >
                 <span class="co-fashion-engine-pill-title">
@@ -17806,7 +18105,7 @@ defineExpose({
                 :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_flux2' }"
                 :aria-checked="fashionHandRefinerEngine === 'colab_flux2'"
                 data-testid="fashion-hand-refiner-flux2"
-                :disabled="submittingRun || hasUploadingField"
+                :disabled="isSubmittingAnyRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('colab_flux2')"
               >
                 <span class="co-fashion-engine-pill-title">
@@ -17824,7 +18123,7 @@ defineExpose({
                 :class="{ 'is-selected': fashionHandRefinerEngine === 'colab_minimax' }"
                 :aria-checked="fashionHandRefinerEngine === 'colab_minimax'"
                 data-testid="fashion-hand-refiner-minimax"
-                :disabled="submittingRun || hasUploadingField"
+                :disabled="isSubmittingAnyRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('colab_minimax')"
               >
                 <span class="co-fashion-engine-pill-title">
@@ -17843,7 +18142,7 @@ defineExpose({
                 :class="{ 'is-selected': fashionHandRefinerEngine === 'api_openai' }"
                 :aria-checked="fashionHandRefinerEngine === 'api_openai'"
                 data-testid="fashion-hand-refiner-openai"
-                :disabled="submittingRun || hasUploadingField"
+                :disabled="isSubmittingAnyRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('api_openai')"
               >
                 <span class="co-fashion-engine-pill-title">
@@ -17862,7 +18161,7 @@ defineExpose({
                 :class="{ 'is-selected': fashionHandRefinerEngine === 'api_volcengine' }"
                 :aria-checked="fashionHandRefinerEngine === 'api_volcengine'"
                 data-testid="fashion-hand-refiner-volcengine"
-                :disabled="submittingRun || hasUploadingField"
+                :disabled="isSubmittingAnyRun || hasUploadingField"
                 @click="selectFashionHandRefinerEngine('api_volcengine')"
               >
                 <span class="co-fashion-engine-pill-title">
@@ -17934,7 +18233,7 @@ defineExpose({
                   group="model"
                   :items="fashionModelPhotoItems"
                   :max-count="COLABONE_FASHION_MAX_REFS_PER_GROUP"
-                  :disabled="submittingRun || applyingModelViews"
+                  :disabled="isSubmittingAnyRun || applyingModelViews"
                   :active="paramDrawerOpen"
                   :dropzone-id="fashionModelDropzoneId"
                   @add-files="(files) => handleFashionAddFiles('model', files)"
@@ -17953,7 +18252,7 @@ defineExpose({
                   group="garment"
                   :items="fashionGarmentPhotoItems"
                   :max-count="COLABONE_FASHION_MAX_REFS_PER_GROUP"
-                  :disabled="submittingRun || applyingModelViews"
+                  :disabled="isSubmittingAnyRun || applyingModelViews"
                   :active="paramDrawerOpen"
                   :dropzone-id="fashionGarmentDropzoneId"
                   @add-files="(files) => handleFashionAddFiles('garment', files)"
@@ -17974,7 +18273,7 @@ defineExpose({
                   :pose-3d-saving="pose3dSaving"
                   :pose-3d-batch-converting="pose3dBatchConverting"
                   :pose-3d-saved-seq="pose3dSavedSeq"
-                  :disabled="submittingRun || applyingModelViews || pose3dBatchConverting"
+                  :disabled="isSubmittingAnyRun || applyingModelViews || pose3dBatchConverting"
                   :active="paramDrawerOpen"
                   :reset-seq="fashionPoseResetSeq"
                   :ai-prompt-ready="aiPromptReady"
@@ -17997,12 +18296,14 @@ defineExpose({
                 :is-output-preview-loading="(id) => Boolean(fetchingOutputs[id])"
                 :runtime-id="props.state.runtime.id"
                 :gpu-ready="gpuReady"
-                :running="submittingRun"
+                :running="isSubmittingAnyRun"
+                :reset-seq="audioExtractResetSeq"
                 :share-mode="isShareMode"
                 :can-apply-anime-cast="
                   !isShareMode || workflows.some((w) => w.id === 'anime-drama-2d')
                 "
                 @update-field="handleAudioExtractUpdateField"
+                @uploading-change="(v) => (audioExtractUploading = v)"
                 @open-audio-library="openAudioLibraryModal"
                 @notify="(msg, kind) => emit('notify', msg, kind)"
               />
@@ -18013,7 +18314,7 @@ defineExpose({
                 :value="fieldValues[field.key]"
                 :input-id="fieldInputId(field)"
                 :node-meta="formatFieldNodeMeta(field)"
-                :disabled="submittingRun || applyingModelViews"
+                :disabled="isSubmittingAnyRun || applyingModelViews"
                 :force-required="isFieldForceRequired(field)"
                 :required-hint="fieldRequiredHint(field)"
                 :uploading="!!uploadingFields[field.key]"
@@ -18116,7 +18417,7 @@ defineExpose({
                     :node-meta="formatFieldNodeMeta(field)"
                     :wide="isWideAdvancedField(field)"
                     :compact="true"
-                    :disabled="submittingRun || applyingModelViews"
+                    :disabled="isSubmittingAnyRun || applyingModelViews"
                     :force-required="isFieldForceRequired(field)"
                     :required-hint="fieldRequiredHint(field)"
                     :uploading="!!uploadingFields[field.key]"
@@ -18672,10 +18973,11 @@ defineExpose({
       <template #extra>
         <ASpace v-if="!isShareMode" :size="6" wrap>
           <AButton
-            v-if="filteredGroupedOutputs.length > 0"
+            v-if="displayedGroupedOutputs.length > 0 || outputMultiSelectMode"
             size="small"
             :type="outputMultiSelectMode ? 'primary' : 'default'"
             :ghost="outputMultiSelectMode"
+            :disabled="displayedGroupedOutputs.length === 0 && !outputMultiSelectMode"
             data-testid="comfy-outputs-multi-select-toggle"
             @click="toggleOutputMultiSelect"
           >
@@ -19412,7 +19714,7 @@ defineExpose({
                 v-if="isOutputsWorkflowScoped && scopedOutputsStudioEntry"
                 size="small"
                 type="primary"
-                :disabled="submittingRun || hasUploadingField"
+                :disabled="isSubmittingAnyRun || hasUploadingField"
                 data-testid="comfy-outputs-empty-configure-btn"
                 @click="openStudioEntryDrawer(scopedOutputsStudioEntry)"
               >
@@ -19653,21 +19955,21 @@ defineExpose({
                 "
                 @click="
                   outputMultiSelectMode
-                    ? toggleOutputGroupSelection(group.id)
+                    ? toggleOutputGroupSelection(group.id, $event)
                     : group.drama?.kind === 'intermediate'
                       ? openDramaIntermediateModal(group)
                       : openOutputGallery(group)
                 "
                 @keydown.enter.prevent="
                   outputMultiSelectMode
-                    ? toggleOutputGroupSelection(group.id)
+                    ? toggleOutputGroupSelection(group.id, $event)
                     : group.drama?.kind === 'intermediate'
                       ? openDramaIntermediateModal(group)
                       : openOutputGallery(group)
                 "
                 @keydown.space.prevent="
                   outputMultiSelectMode
-                    ? toggleOutputGroupSelection(group.id)
+                    ? toggleOutputGroupSelection(group.id, $event)
                     : group.drama?.kind === 'intermediate'
                       ? openDramaIntermediateModal(group)
                       : openOutputGallery(group)
@@ -20076,7 +20378,7 @@ defineExpose({
                       type="link"
                       class="co-comfy-prov-action-btn"
                       :disabled="
-                        submittingRun ||
+                        isSubmittingAnyRun ||
                         hasUploadingField ||
                         (isShareMode && sharePaused)
                       "
@@ -20450,21 +20752,21 @@ defineExpose({
                 "
                 @click="
                   outputMultiSelectMode
-                    ? toggleOutputGroupSelection(group.id)
+                    ? toggleOutputGroupSelection(group.id, $event)
                     : item.kind === 'image' && getOutputPreviewSrc(item)
                       ? openOutputGallery(group, item.id, 'stage')
                       : undefined
                 "
                 @keydown.enter.self.prevent="
                   outputMultiSelectMode
-                    ? toggleOutputGroupSelection(group.id)
+                    ? toggleOutputGroupSelection(group.id, $event)
                     : item.kind === 'image' && getOutputPreviewSrc(item)
                       ? openOutputGallery(group, item.id, 'stage')
                       : undefined
                 "
                 @keydown.space.self.prevent="
                   outputMultiSelectMode
-                    ? toggleOutputGroupSelection(group.id)
+                    ? toggleOutputGroupSelection(group.id, $event)
                     : item.kind === 'image' && getOutputPreviewSrc(item)
                       ? openOutputGallery(group, item.id, 'stage')
                       : undefined
@@ -20512,7 +20814,8 @@ defineExpose({
                   @loadedmetadata="onOutputMediaReady(item)"
                   @loadeddata="onOutputMediaReady(item)"
                   @canplay="onOutputMediaReady(item)"
-                  @playing="onOutputMediaPlaying(item)"
+                  @play="pauseOtherOutputsDrawerMedia($event)"
+                  @playing="onOutputMediaPlaying(item, $event)"
                   @ended="clearInlineAutoplay(item.id)"
                   @error="onOutputMediaError(item)"
                 />
@@ -20531,7 +20834,8 @@ defineExpose({
                     @loadedmetadata="onOutputMediaReady(item)"
                     @loadeddata="onOutputMediaReady(item)"
                     @canplay="onOutputMediaReady(item)"
-                    @playing="onOutputMediaPlaying(item)"
+                    @play="pauseOtherOutputsDrawerMedia($event)"
+                    @playing="onOutputMediaPlaying(item, $event)"
                     @ended="clearInlineAutoplay(item.id)"
                     @error="onOutputMediaError(item)"
                   />
@@ -20611,7 +20915,7 @@ defineExpose({
                     :aria-hidden="outputMultiSelectMode ? 'true' : undefined"
                     @click.stop="
                       outputMultiSelectMode
-                        ? toggleOutputGroupSelection(group.id)
+                        ? toggleOutputGroupSelection(group.id, $event)
                         : openExternalURL(getOutputDriveOpenUrl(item))
                     "
                   >
@@ -20657,7 +20961,7 @@ defineExpose({
                   :aria-hidden="outputMultiSelectMode ? 'true' : undefined"
                   @click.stop="
                     outputMultiSelectMode
-                      ? toggleOutputGroupSelection(group.id)
+                      ? toggleOutputGroupSelection(group.id, $event)
                       : requestInlinePreview(item)
                   "
                 >
@@ -21068,7 +21372,7 @@ defineExpose({
                       type="link"
                       class="co-comfy-prov-action-btn"
                       :disabled="
-                        submittingRun ||
+                        isSubmittingAnyRun ||
                         hasUploadingField ||
                         (isShareMode && sharePaused)
                       "
@@ -21748,7 +22052,7 @@ defineExpose({
             </div>
 
             <article
-              v-for="group in displayedGroupedOutputs"
+              v-for="{ group, primaryItem } in displayedOutputListRows"
               :key="group.id"
               :ref="(el) => registerOutputCardEl(group.id, el)"
               :data-output-group-id="group.id"
@@ -21763,7 +22067,7 @@ defineExpose({
               data-testid="comfy-output-list-row"
               @click="
                 outputMultiSelectMode
-                  ? toggleOutputGroupSelection(group.id)
+                  ? toggleOutputGroupSelection(group.id, $event)
                   : undefined
               "
             >
@@ -21782,7 +22086,7 @@ defineExpose({
                 >
                   <ACheckbox
                     :checked="selectedOutputGroupIdSet.has(group.id)"
-                    @change="toggleOutputGroupSelection(group.id)"
+                    @change="(e) => toggleOutputGroupSelection(group.id, e)"
                   />
                 </div>
 
@@ -21811,7 +22115,7 @@ defineExpose({
                       @click.stop="
                         group.isAlbum
                           ? toggleOutputGroupRead(group)
-                          : group.items[0] && toggleOutputItemRead(group.items[0])
+                          : primaryItem && toggleOutputItemRead(primaryItem)
                       "
                     >
                       <span class="co-comfy-read-dot" aria-hidden="true" />
@@ -21826,7 +22130,7 @@ defineExpose({
                         ? t('outputGallery.openAlbum')
                         : t('comfy.outputsPreviewBtn')
                     "
-                    @click.stop="openOutputListRowPreview(group)"
+                    @click.stop="openOutputListRowPreview(group, $event)"
                   >
                     <img
                       v-if="
@@ -21908,7 +22212,7 @@ defineExpose({
                           type="button"
                           class="co-comfy-list-title-btn"
                           data-testid="comfy-output-smart-title"
-                          @click.stop="openOutputListRowPreview(group)"
+                          @click.stop="openOutputListRowPreview(group, $event)"
                         >
                           {{ getOutputListRowTitleInfo(group).compactTitle }}
                         </button>
@@ -21940,11 +22244,11 @@ defineExpose({
 
                     <div class="co-comfy-list-subline">
                       <ColabOneTooltip
-                        v-if="group.items[0]?.filename"
-                        :title="group.items[0].filename"
+                        v-if="primaryItem?.filename"
+                        :title="primaryItem.filename"
                       >
                         <span class="co-comfy-mono co-comfy-list-filename">
-                          {{ group.items[0].filename }}
+                          {{ primaryItem.filename }}
                         </span>
                       </ColabOneTooltip>
                     </div>
@@ -21995,9 +22299,9 @@ defineExpose({
                       </ATag>
                       <button
                         v-if="
-                          group.items[0] &&
+                          primaryItem &&
                           getOutputProvenanceBadges(
-                            group.items[0],
+                            primaryItem,
                             group.isAlbum ? group.totalElapsed : undefined,
                           ).length > 0
                         "
@@ -22053,11 +22357,11 @@ defineExpose({
                     }}
                   </ATag>
                   <ATag
-                    v-else-if="group.items[0]"
-                    :color="outputKindColor(group.items[0].kind)"
+                    v-else-if="primaryItem"
+                    :color="outputKindColor(primaryItem.kind)"
                     class="co-comfy-list-type-tag"
                   >
-                    {{ outputKindLabel(group.items[0].kind) }}
+                    {{ outputKindLabel(primaryItem.kind) }}
                   </ATag>
                 </div>
 
@@ -22181,9 +22485,9 @@ defineExpose({
                   </ATag>
                   <button
                     v-if="
-                      group.items[0] &&
+                      primaryItem &&
                       getOutputProvenanceBadges(
-                        group.items[0],
+                        primaryItem,
                         group.isAlbum ? group.totalElapsed : undefined,
                       ).length > 0
                     "
@@ -22278,14 +22582,14 @@ defineExpose({
                           : t('comfy.outputsPreviewBtn')
                       "
                       data-testid="comfy-output-list-preview-btn"
-                      @click="openOutputListRowPreview(group)"
+                      @click="openOutputListRowPreview(group, $event)"
                     >
                       <template #icon>
                         <PhImages v-if="group.isAlbum" :size="14" />
                         <PhPlay
                           v-else-if="
-                            group.items[0]?.kind === 'video' ||
-                            group.items[0]?.kind === 'audio'
+                            primaryItem?.kind === 'video' ||
+                            primaryItem?.kind === 'audio'
                           "
                           :size="14"
                         />
@@ -22317,11 +22621,11 @@ defineExpose({
                       </AButton>
                     </ColabOneTooltip>
                   </template>
-                  <template v-else-if="group.items[0]">
+                  <template v-else-if="primaryItem">
                     <ColabOneTooltip
                       v-if="!isShareMode || shareCanDownloadOutput"
                       :title="
-                        !canLoadOutputAsset(group.items[0])
+                        !canLoadOutputAsset(primaryItem)
                           ? isShareMode
                             ? t('workflowShare.guestOfflineBannerTitle')
                             : t('comfy.exportLocalNeedDriveApiTooltip')
@@ -22331,14 +22635,14 @@ defineExpose({
                       <AButton
                         size="small"
                         class="co-comfy-icon-action-btn"
-                        :loading="!!exportingOutputs[group.items[0].id]"
+                        :loading="!!exportingOutputs[primaryItem.id]"
                         :disabled="
-                          !canLoadOutputAsset(group.items[0]) ||
-                          !!deletingOutputs[group.items[0].id] ||
-                          isItemParentGroupBusy(group.items[0].id)
+                          !canLoadOutputAsset(primaryItem) ||
+                          !!deletingOutputs[primaryItem.id] ||
+                          isItemParentGroupBusy(primaryItem.id)
                         "
                         :aria-label="t('comfy.exportLocal')"
-                        @click="exportOutput(group.items[0])"
+                        @click="exportOutput(primaryItem)"
                       >
                         <template #icon>
                           <PhDownloadSimple :size="14" />
@@ -22458,10 +22762,10 @@ defineExpose({
                       </AButton>
                     </ColabOneTooltip>
                   </template>
-                  <template v-else-if="group.items[0]">
+                  <template v-else-if="primaryItem">
                     <template v-if="isShareMode">
                       <ColabOneTooltip
-                        v-if="isOutputExportedToDrive(group.items[0])"
+                        v-if="isOutputExportedToDrive(primaryItem)"
                         :title="t('comfy.savedToHostDriveBtn')"
                       >
                         <span
@@ -22474,20 +22778,20 @@ defineExpose({
                         </span>
                       </ColabOneTooltip>
                       <ColabOneTooltip
-                        v-else-if="canSaveOutputToHostDrive(group.items[0])"
+                        v-else-if="canSaveOutputToHostDrive(primaryItem)"
                         :title="t('comfy.saveToHostDriveBtn')"
                       >
                         <AButton
                           size="small"
                           class="co-comfy-icon-action-btn co-comfy-export-drive-btn"
-                          :loading="!!exportingDriveOutputs[group.items[0].id]"
+                          :loading="!!exportingDriveOutputs[primaryItem.id]"
                           :disabled="
-                            !canSaveOutputToHostDrive(group.items[0]) ||
-                            !!deletingOutputs[group.items[0].id] ||
-                            isItemParentGroupBusy(group.items[0].id)
+                            !canSaveOutputToHostDrive(primaryItem) ||
+                            !!deletingOutputs[primaryItem.id] ||
+                            isItemParentGroupBusy(primaryItem.id)
                           "
                           data-testid="comfy-share-output-save-host-drive"
-                          @click="saveOutputToHostDrive(group.items[0])"
+                          @click="saveOutputToHostDrive(primaryItem)"
                         >
                           <template #icon><PhCloudArrowUp :size="14" /></template>
                         </AButton>
@@ -22495,13 +22799,13 @@ defineExpose({
                     </template>
                     <ColabOneTooltip
                       v-else-if="
-                        isOutputDriveBacked(group.items[0]) ||
-                        (!gpuReady && !isOutputLocalAPI(group.items[0]))
+                        isOutputDriveBacked(primaryItem) ||
+                        (!gpuReady && !isOutputLocalAPI(primaryItem))
                       "
                       :title="
-                        getOutputDrivePath(group.items[0])
+                        getOutputDrivePath(primaryItem)
                           ? formatColabOneDrivePath(
-                              getOutputDrivePath(group.items[0]),
+                              getOutputDrivePath(primaryItem),
                             )
                           : t('comfy.openOutputInDriveTooltip')
                       "
@@ -22512,7 +22816,7 @@ defineExpose({
                         :aria-label="t('comfy.openOutputInDrive')"
                         data-testid="comfy-output-open-drive"
                         @click="
-                          openExternalURL(getOutputDriveOpenUrl(group.items[0]))
+                          openExternalURL(getOutputDriveOpenUrl(primaryItem))
                         "
                       >
                         <template #icon><PhArrowSquareOut :size="14" /></template>
@@ -22521,15 +22825,15 @@ defineExpose({
                     <ColabOneTooltip
                       v-else
                       :title="
-                        isOutputExportedToDrive(group.items[0])
+                        isOutputExportedToDrive(primaryItem)
                           ? t('comfy.exportDriveDoneTooltip', {
                               path: formatColabOneDrivePath(
-                                getOutputDrivePath(group.items[0]) ||
-                                  `My Drive/${group.items[0].drive_mode === 'colab_drivefs' ? 'ColabOne_Drive_Mount' : 'ColabOne_Drive'}/outputs/${group.items[0].filename}`,
+                                getOutputDrivePath(primaryItem) ||
+                                  `My Drive/${primaryItem.drive_mode === 'colab_drivefs' ? 'ColabOne_Drive_Mount' : 'ColabOne_Drive'}/outputs/${primaryItem.filename}`,
                               ),
                             })
                           : state.setup.drive ||
-                              (isOutputLocalAPI(group.items[0]) &&
+                              (isOutputLocalAPI(primaryItem) &&
                                 driveOutputsCanDirectRead)
                             ? t('comfy.exportDriveReadyTooltipFolder', {
                                 folder: activeDriveFolderName,
@@ -22541,20 +22845,20 @@ defineExpose({
                         size="small"
                         class="co-comfy-icon-action-btn co-comfy-export-drive-btn"
                         :class="{
-                          'is-exported': isOutputExportedToDrive(group.items[0]),
+                          'is-exported': isOutputExportedToDrive(primaryItem),
                         }"
-                        :loading="!!exportingDriveOutputs[group.items[0].id]"
+                        :loading="!!exportingDriveOutputs[primaryItem.id]"
                         :disabled="
-                          (!gpuReady && !isOutputLocalAPI(group.items[0])) ||
-                          !!deletingOutputs[group.items[0].id] ||
-                          isItemParentGroupBusy(group.items[0].id)
+                          (!gpuReady && !isOutputLocalAPI(primaryItem)) ||
+                          !!deletingOutputs[primaryItem.id] ||
+                          isItemParentGroupBusy(primaryItem.id)
                         "
                         data-testid="comfy-output-export-drive"
-                        @click="exportOutputToDrive(group.items[0])"
+                        @click="exportOutputToDrive(primaryItem)"
                       >
                         <template #icon>
                           <PhCloudCheck
-                            v-if="isOutputExportedToDrive(group.items[0])"
+                            v-if="isOutputExportedToDrive(primaryItem)"
                             :size="14"
                           />
                           <PhCloudArrowUp v-else :size="14" />
@@ -22627,38 +22931,38 @@ defineExpose({
                     </span>
                   </APopconfirm>
                   <APopconfirm
-                    v-else-if="group.items[0]"
-                    :open="deleteConfirmOutputId === group.items[0].id"
+                    v-else-if="primaryItem"
+                    :open="deleteConfirmOutputId === primaryItem.id"
                     :title="t('comfy.deleteOutputTitle')"
                     :description="
                       !isShareMode &&
-                      !isOutputLocalAPI(group.items[0]) &&
-                      (isOutputDriveBacked(group.items[0]) || !gpuReady)
-                        ? isOutputMountModeDriveOnly(group.items[0])
+                      !isOutputLocalAPI(primaryItem) &&
+                      (isOutputDriveBacked(primaryItem) || !gpuReady)
+                        ? isOutputMountModeDriveOnly(primaryItem)
                           ? t('comfy.deleteDriveMountOutputDesc', {
-                              name: group.items[0].filename,
+                              name: primaryItem.filename,
                             })
                           : t('comfy.deleteDriveOutputDesc', {
-                              name: group.items[0].filename,
+                              name: primaryItem.filename,
                             })
                         : t('comfy.deleteOutputDesc', {
-                            name: group.items[0].filename,
+                            name: primaryItem.filename,
                           })
                     "
                     :ok-text="t('common.confirmDelete')"
                     :cancel-text="t('common.cancel')"
                     :disabled="
-                      !canDeleteOutputItem(group.items[0]) ||
-                      !!exportingOutputs[group.items[0].id] ||
-                      !!exportingDriveOutputs[group.items[0].id] ||
-                      !!deletingOutputs[group.items[0].id] ||
-                      isItemParentGroupBusy(group.items[0].id)
+                      !canDeleteOutputItem(primaryItem) ||
+                      !!exportingOutputs[primaryItem.id] ||
+                      !!exportingDriveOutputs[primaryItem.id] ||
+                      !!deletingOutputs[primaryItem.id] ||
+                      isItemParentGroupBusy(primaryItem.id)
                     "
                     :ok-button-props="{ danger: true }"
                     placement="topRight"
                     @open-change="
                       (open) => {
-                        const targetId = group.items[0]?.id || '';
+                        const targetId = primaryItem?.id || '';
                         if (open && targetId) {
                           deleteConfirmOutputId = targetId;
                         } else if (deleteConfirmOutputId === targetId) {
@@ -22668,24 +22972,24 @@ defineExpose({
                     "
                     @confirm="
                       deleteConfirmOutputId = '';
-                      group.items[0] && deleteOutput(group.items[0]);
+                      primaryItem && deleteOutput(primaryItem);
                     "
                   >
                     <span class="co-popconfirm-anchor">
                       <ColabOneTooltip
                         :title="t('comfy.deleteOutputAria')"
-                        :disabled="deleteConfirmOutputId === group.items[0].id"
+                        :disabled="deleteConfirmOutputId === primaryItem.id"
                       >
                         <AButton
                           size="small"
                           danger
                           class="co-comfy-icon-action-btn co-comfy-output-delete-btn"
-                          :loading="!!deletingOutputs[group.items[0].id]"
+                          :loading="!!deletingOutputs[primaryItem.id]"
                           :disabled="
-                            !canDeleteOutputItem(group.items[0]) ||
-                            !!exportingOutputs[group.items[0].id] ||
-                            !!exportingDriveOutputs[group.items[0].id] ||
-                            isItemParentGroupBusy(group.items[0].id)
+                            !canDeleteOutputItem(primaryItem) ||
+                            !!exportingOutputs[primaryItem.id] ||
+                            !!exportingDriveOutputs[primaryItem.id] ||
+                            isItemParentGroupBusy(primaryItem.id)
                           "
                           :aria-label="t('comfy.deleteOutputAria')"
                         >
@@ -22714,11 +23018,11 @@ defineExpose({
                     }}
                   </ATag>
                   <ATag
-                    v-else-if="group.items[0]"
-                    :color="outputKindColor(group.items[0].kind)"
+                    v-else-if="primaryItem"
+                    :color="outputKindColor(primaryItem.kind)"
                     class="co-comfy-list-mini-tag"
                   >
-                    {{ outputKindLabel(group.items[0].kind) }}
+                    {{ outputKindLabel(primaryItem.kind) }}
                   </ATag>
                   <span class="co-comfy-list-mobile-chip co-comfy-mono">
                     {{ formatOutputSize(getOutputListRowSize(group)) }}
@@ -22783,9 +23087,9 @@ defineExpose({
                   </ATag>
                   <button
                     v-if="
-                      group.items[0] &&
+                      primaryItem &&
                       getOutputProvenanceBadges(
-                        group.items[0],
+                        primaryItem,
                         group.isAlbum ? group.totalElapsed : undefined,
                       ).length > 0
                     "
@@ -22825,12 +23129,12 @@ defineExpose({
               <!-- Collapsible Provenance Badges & Config Reuse Sub-row (List View) -->
               <div
                 v-if="
-                  group.items[0] &&
+                  primaryItem &&
                   isOutputProvenanceExpanded(
                     getOutputListRowProvenanceKey(group),
                   ) &&
                   getOutputProvenanceBadges(
-                    group.items[0],
+                    primaryItem,
                     group.isAlbum ? group.totalElapsed : undefined,
                   ).length > 0
                 "
@@ -22841,7 +23145,7 @@ defineExpose({
                 <div class="co-comfy-prov-badges">
                   <span
                     v-for="badge in getOutputProvenanceBadges(
-                      group.items[0],
+                      primaryItem,
                       group.isAlbum ? group.totalElapsed : undefined,
                     )"
                     :key="badge.key"
@@ -22861,7 +23165,7 @@ defineExpose({
                   </span>
                 </div>
                 <div
-                  v-if="hasOutputReusableConfig(group.items[0])"
+                  v-if="hasOutputReusableConfig(primaryItem)"
                   class="co-comfy-prov-actions"
                 >
                   <AButton
@@ -22872,7 +23176,7 @@ defineExpose({
                     @click="
                       group.isAlbum
                         ? openOutputConfigDetailForGroup(group)
-                        : openOutputConfigDetailForItem(group.items[0])
+                        : openOutputConfigDetailForItem(primaryItem)
                     "
                   >
                     <template #icon><PhSlidersHorizontal :size="12" /></template>
@@ -22883,14 +23187,14 @@ defineExpose({
                     type="link"
                     class="co-comfy-prov-action-btn"
                     :disabled="
-                      submittingRun ||
+                      isSubmittingAnyRun ||
                       hasUploadingField ||
                       (isShareMode && sharePaused)
                     "
                     data-testid="comfy-output-reuse-config-btn"
                     @click="
                       handleReuseOutputConfig(
-                        group.items[0],
+                        primaryItem,
                         getOutputListRowTitleInfo(group).compactTitle,
                       )
                     "
@@ -22905,7 +23209,7 @@ defineExpose({
                     data-testid="comfy-output-export-config-btn"
                     @click="
                       handleExportOutputConfig(
-                        group.items[0],
+                        primaryItem,
                         getOutputListRowTitleInfo(group).compactTitle,
                       )
                     "
@@ -22921,7 +23225,7 @@ defineExpose({
                     data-testid="comfy-output-save-preset-btn"
                     @click="
                       openSavePresetModal(
-                        resolveColabOneOutputRunConfig(group.items[0]),
+                        resolveColabOneOutputRunConfig(primaryItem),
                         getOutputListRowTitleInfo(group).compactTitle,
                       )
                     "
@@ -23045,7 +23349,7 @@ defineExpose({
       :item-count="outputConfigDetailTarget?.itemCount || 1"
       :is-share-mode="isShareMode"
       :disable-reuse="
-        submittingRun || hasUploadingField || (isShareMode && sharePaused)
+        isSubmittingAnyRun || hasUploadingField || (isShareMode && sharePaused)
       "
       :disable-save-preset="isShareMode && sharePaused"
       :format-elapsed="formatOutputElapsed"
@@ -23082,7 +23386,7 @@ defineExpose({
             :maxlength="80"
             :placeholder="t('outputProvenance.presetNamePlaceholder')"
             data-testid="comfy-save-preset-name-input"
-            @press-enter="handleConfirmSavePreset"
+            @press-enter="onSavePresetPressEnter"
           />
         </div>
         <div class="co-comfy-save-preset-field">
@@ -23091,7 +23395,7 @@ defineExpose({
             v-model:value="savePresetNote"
             :maxlength="200"
             :placeholder="t('outputProvenance.presetNotePlaceholder')"
-            @press-enter="handleConfirmSavePreset"
+            @press-enter="onSavePresetPressEnter"
           />
         </div>
       </div>
@@ -24652,6 +24956,9 @@ button.co-comfy-wf-cta:focus-visible {
 }
 
 .co-comfy-outputs-query-bar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -25473,12 +25780,12 @@ button.co-comfy-wf-cta:focus-visible {
   margin-top: 10px;
   padding: 9px 12px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--co-primary) 7%, var(--co-surface));
-  border: 1px solid color-mix(in srgb, var(--co-primary) 30%, var(--co-border-secondary));
+  background: color-mix(in srgb, var(--co-accent) 7%, var(--co-surface));
+  border: 1px solid color-mix(in srgb, var(--co-accent) 30%, var(--co-border-secondary));
 }
 
 .co-comfy-oneshot-strip.is-armed {
-  border-color: color-mix(in srgb, var(--co-primary) 42%, var(--co-border-secondary));
+  border-color: color-mix(in srgb, var(--co-accent) 42%, var(--co-border-secondary));
 }
 
 .co-comfy-oneshot-strip-left {
@@ -25497,7 +25804,7 @@ button.co-comfy-wf-cta:focus-visible {
 }
 
 .co-comfy-oneshot-msg {
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
 }
 
 .co-comfy-oneshot-strip-right {
@@ -25515,7 +25822,7 @@ button.co-comfy-wf-cta:focus-visible {
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 12px;
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   background: var(--co-subtle);
   border: 1px solid var(--co-border-secondary);
   white-space: nowrap;
@@ -25531,8 +25838,8 @@ button.co-comfy-wf-cta:focus-visible {
   padding: 7px 10px;
   border-radius: 7px;
   font-size: 12px;
-  background: color-mix(in srgb, var(--co-primary) 7%, var(--co-surface));
-  border: 1px solid color-mix(in srgb, var(--co-primary) 30%, var(--co-border-secondary));
+  background: color-mix(in srgb, var(--co-accent) 7%, var(--co-surface));
+  border: 1px solid color-mix(in srgb, var(--co-accent) 30%, var(--co-border-secondary));
 }
 
 .co-comfy-drawer-oneshot-banner-left {
@@ -25544,7 +25851,7 @@ button.co-comfy-wf-cta:focus-visible {
 }
 
 .co-comfy-drawer-oneshot-banner-text {
-  color: var(--co-text-secondary);
+  color: var(--co-secondary-text);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -26000,7 +26307,7 @@ button.co-comfy-wf-cta:focus-visible {
   border-radius: 12px;
   border: 1px solid var(--co-border-secondary);
   background: var(--co-surface);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .co-comfy-output-list-head,
@@ -26048,6 +26355,11 @@ button.co-comfy-wf-cta:focus-visible {
 }
 
 .co-comfy-output-list-head {
+  position: sticky;
+  top: 44px;
+  z-index: 4;
+  border-top-left-radius: 11px;
+  border-top-right-radius: 11px;
   padding-block: 8px;
   background: var(--co-subtle);
   border-bottom: 1px solid var(--co-border-secondary);
@@ -26592,7 +26904,7 @@ button.co-comfy-wf-cta:focus-visible {
   background: color-mix(in srgb, var(--co-accent) 7%, var(--co-surface));
   position: sticky;
   top: 0;
-  z-index: 6;
+  z-index: 7;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
 }

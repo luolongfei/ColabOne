@@ -209,4 +209,96 @@ describe("createColabOneSharePresenceTracker", () => {
 
     tracker.stop(false);
   });
+
+  it("single-flights async heartbeats, backs off on failures, and pauses while offline", async () => {
+    const pendingResolvers: Array<(ok: boolean) => void> = [];
+    const resolveLatest = (ok: boolean) => {
+      const fn = pendingResolvers.pop();
+      fn?.(ok);
+    };
+    const report = vi.fn(
+      (
+        _payload: ColabOneWorkflowSharePresenceReport,
+        opts?: { keepalive?: boolean },
+      ) => {
+        if (opts?.keepalive) return Promise.resolve(true);
+        return new Promise<boolean>((resolve) => {
+          pendingResolvers.push(resolve);
+        });
+      },
+    );
+
+    const tracker = createColabOneSharePresenceTracker({
+      tabId: "t_unit02",
+      activeHeartbeatMs: 2500,
+      backgroundHeartbeatMs: 10000,
+      idleTimeoutMs: 30000,
+      now: () => nowMs,
+      report,
+    });
+
+    tracker.start();
+    expect(report).toHaveBeenCalledTimes(1);
+
+    // While the first request is still pending, advancing time must NOT stack overlapping requests.
+    vi.advanceTimersByTime(10_000);
+    expect(report).toHaveBeenCalledTimes(1);
+
+    // Completing with failure triggers exponential backoff (2500 * 2^1 = 5000ms).
+    resolveLatest(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(2500);
+    expect(report).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(2500);
+    expect(report).toHaveBeenCalledTimes(2);
+
+    // Second consecutive failure backs off to 10000ms cap.
+    resolveLatest(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(5000);
+    expect(report).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(5000);
+    expect(report).toHaveBeenCalledTimes(3);
+
+    // Recovery resets delay back to activeHeartbeatMs (2500ms).
+    resolveLatest(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(2500);
+    expect(report).toHaveBeenCalledTimes(4);
+
+    // Going offline pauses polling until online event arrives.
+    const originalNavigator = globalThis.navigator;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: { onLine: false },
+    });
+    try {
+      emitWin("offline");
+      resolveLatest(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      vi.advanceTimersByTime(20_000);
+      expect(report).toHaveBeenCalledTimes(4);
+
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: { onLine: true },
+      });
+      emitWin("online");
+      expect(report).toHaveBeenCalledTimes(5);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        writable: true,
+        value: originalNavigator,
+      });
+    }
+
+    tracker.stop(false);
+  });
 });

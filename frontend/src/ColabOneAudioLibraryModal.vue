@@ -78,6 +78,7 @@ const loading = ref(false);
 const syncingDrive = ref(false);
 const savingUpload = ref(false);
 const pickingId = ref("");
+const deletingId = ref("");
 
 const activeCategory = ref<string>("all");
 const genderFilter = ref<string>("all");
@@ -90,6 +91,9 @@ let activeAudioEl: HTMLAudioElement | null = null;
 const cachedAssets = new Map<string, ColabOneAudioLibraryAssetPayload>();
 const cachedBlobUrls = new Map<string, string>();
 let fetchSeq = 0;
+let previewSeq = 0;
+let disposed = false;
+let skipNextFilterFetch = false;
 
 // Edit state
 const editingId = ref<string>("");
@@ -110,11 +114,23 @@ const uploadCategory = ref<ColabOneAudioAssetCategory>("voice_clone");
 
 const isPicker = computed(() => props.mode === "picker");
 
+const isMutating = computed(() =>
+  Boolean(
+    savingUpload.value ||
+      savingEdit.value ||
+      deletingId.value ||
+      syncingDrive.value ||
+      pickingId.value,
+  ),
+);
+
 const modalTitle = computed(() =>
   isPicker.value ? t("audioLib.pickerTitle") : t("audioLib.title"),
 );
 
 function stopPlayback() {
+  previewSeq += 1;
+  loadingAudioId.value = "";
   if (activeAudioEl) {
     try {
       activeAudioEl.pause();
@@ -177,19 +193,31 @@ watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
-      activeCategory.value = props.initialCategory || "all";
+      const targetCategory = props.initialCategory || "all";
+      if (activeCategory.value !== targetCategory) {
+        skipNextFilterFetch = true;
+        activeCategory.value = targetCategory;
+      }
       if (props.initialCategory && props.initialCategory !== "all") {
         uploadCategory.value = props.initialCategory;
       }
       editingId.value = "";
       void fetchList();
     } else {
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
       stopPlayback();
     }
   },
 );
 
 watch([activeCategory, genderFilter], () => {
+  if (skipNextFilterFetch) {
+    skipNextFilterFetch = false;
+    return;
+  }
   if (props.open) {
     void fetchList();
   }
@@ -200,13 +228,19 @@ watch(searchQuery, () => {
   if (!props.open) return;
   if (searchTimer) clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
+    searchTimer = null;
+    if (!props.open) return;
     void fetchList();
   }, 220);
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   stopPlayback();
-  if (searchTimer) clearTimeout(searchTimer);
+  if (searchTimer) {
+    clearTimeout(searchTimer);
+    searchTimer = null;
+  }
   clearAllCachedAssets();
 });
 
@@ -216,6 +250,7 @@ async function loadAssetPayload(
   const cached = cachedAssets.get(id);
   if (cached) return cached;
   const payload = await colabOneGetAudioLibraryAsset(id);
+  if (disposed) return payload;
   if (cachedAssets.size >= 16) {
     const firstKey = cachedAssets.keys().next().value;
     if (firstKey) evictCachedAsset(firstKey);
@@ -246,36 +281,58 @@ async function togglePreview(item: ColabOneAudioAssetRecord) {
     return;
   }
   stopPlayback();
+  const seq = ++previewSeq;
   loadingAudioId.value = item.id;
   try {
     const payload = await loadAssetPayload(item.id);
+    if (disposed || !props.open || seq !== previewSeq) return;
     const playbackUrl = getOrCreateBlobUrl(item.id, payload);
+    if (disposed || !props.open || seq !== previewSeq) return;
     const el = new Audio(playbackUrl);
     el.onended = () => {
-      if (playingId.value === item.id) playingId.value = "";
+      if (seq === previewSeq && playingId.value === item.id) {
+        playingId.value = "";
+      }
     };
     el.onerror = () => {
-      if (playingId.value === item.id) playingId.value = "";
+      if (seq === previewSeq && playingId.value === item.id) {
+        playingId.value = "";
+      }
     };
     activeAudioEl = el;
     playingId.value = item.id;
     await el.play();
+    if (disposed || !props.open || seq !== previewSeq) {
+      try {
+        el.pause();
+        el.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      if (activeAudioEl === el) activeAudioEl = null;
+      if (playingId.value === item.id) playingId.value = "";
+    }
   } catch (err) {
-    playingId.value = "";
+    if (disposed || !props.open || seq !== previewSeq) return;
+    if (playingId.value === item.id) playingId.value = "";
     emit(
       "notify",
       err instanceof Error ? err.message : t("audioLib.playFailed"),
       "error",
     );
   } finally {
-    loadingAudioId.value = "";
+    if (seq === previewSeq) {
+      loadingAudioId.value = "";
+    }
   }
 }
 
 async function pickAsset(item: ColabOneAudioAssetRecord) {
+  if (pickingId.value) return;
   pickingId.value = item.id;
   try {
     const payload = await loadAssetPayload(item.id);
+    if (disposed) return;
     emit("select", {
       item: payload.item || item,
       data_url: payload.data_url,
@@ -284,6 +341,7 @@ async function pickAsset(item: ColabOneAudioAssetRecord) {
     });
     emit("update:open", false);
   } catch (err) {
+    if (disposed) return;
     emit(
       "notify",
       err instanceof Error ? err.message : t("audioLib.loadFailed"),
@@ -307,7 +365,7 @@ function beginEdit(item: ColabOneAudioAssetRecord) {
 }
 
 async function saveEdit() {
-  if (!editingId.value) return;
+  if (savingEdit.value || !editingId.value || !editName.value.trim()) return;
   savingEdit.value = true;
   try {
     await colabOneUpdateAudioLibrary({
@@ -337,6 +395,8 @@ async function saveEdit() {
 }
 
 async function removeItem(item: ColabOneAudioAssetRecord) {
+  if (deletingId.value) return;
+  deletingId.value = item.id;
   try {
     if (playingId.value === item.id) stopPlayback();
     const shouldDeleteDrive = !props.shareMode && deleteDriveToo.value;
@@ -352,10 +412,13 @@ async function removeItem(item: ColabOneAudioAssetRecord) {
       err instanceof Error ? err.message : t("audioLib.deleteFailed"),
       "error",
     );
+  } finally {
+    deletingId.value = "";
   }
 }
 
 function triggerUploadFile() {
+  if (savingUpload.value) return;
   uploadInputRef.value?.click();
 }
 
@@ -363,10 +426,23 @@ function probeLocalAudioDuration(file: File): Promise<number> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const el = new Audio();
+    let settled = false;
     const done = (dur: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      el.onloadedmetadata = null;
+      el.onerror = null;
+      try {
+        el.removeAttribute("src");
+        el.load();
+      } catch {
+        // ignore
+      }
       URL.revokeObjectURL(url);
       resolve(Number.isFinite(dur) && dur > 0 ? Math.round(dur * 100) / 100 : 0);
     };
+    const timer = setTimeout(() => done(0), 5000);
     el.onloadedmetadata = () => done(el.duration);
     el.onerror = () => done(0);
     el.src = url;
@@ -386,7 +462,11 @@ async function onUploadFileChange(evt: Event) {
   const input = evt.target as HTMLInputElement;
   const file = input.files?.[0];
   input.value = "";
-  if (!file) return;
+  if (!file || savingUpload.value) return;
+  if (file.size <= 0) {
+    emit("notify", t("audioLib.uploadReadFailed"), "warning");
+    return;
+  }
   if (file.size > 64 * 1024 * 1024) {
     emit("notify", t("audioLib.fileTooLarge"), "warning");
     return;
@@ -420,7 +500,7 @@ async function onUploadFileChange(evt: Event) {
 }
 
 async function syncDrive() {
-  if (props.shareMode) return;
+  if (props.shareMode || syncingDrive.value) return;
   syncingDrive.value = true;
   try {
     const res = await colabOneSyncAudioLibraryDrive();
@@ -482,11 +562,14 @@ function genderLabel(g?: string): string {
     :width="'min(94vw, 920px)'"
     :centered="true"
     :footer="null"
+    :closable="!isMutating"
+    :mask-closable="!isMutating"
+    :keyboard="!isMutating"
     :z-index="zIndex ?? 1075"
     destroy-on-close
     class="co-audio-lib-modal"
     wrap-class-name="co-audio-lib-modal-wrap"
-    @update:open="(v: boolean) => emit('update:open', v)"
+    @update:open="(v: boolean) => { if (!v && isMutating) return; emit('update:open', v); }"
   >
     <div class="co-audio-lib-shell">
       <div class="co-audio-lib-toolbar">
@@ -673,6 +756,7 @@ function genderLabel(g?: string): string {
                   type="primary"
                   size="small"
                   :loading="pickingId === item.id"
+                  :disabled="Boolean(pickingId) && pickingId !== item.id"
                   @click="pickAsset(item)"
                 >
                   <template #icon><PhCheck :size="14" /></template>
@@ -682,6 +766,7 @@ function genderLabel(g?: string): string {
                   size="small"
                   type="text"
                   :title="t('audioLib.editBtn')"
+                  :aria-label="t('audioLib.editBtn')"
                   @click="beginEdit(item)"
                 >
                   <template #icon><PhPencilSimple :size="14" /></template>
@@ -700,7 +785,15 @@ function genderLabel(g?: string): string {
                       {{ t("audioLib.deleteDriveCopy") }}
                     </ACheckbox>
                   </template>
-                  <AButton size="small" type="text" danger>
+                  <AButton
+                    size="small"
+                    type="text"
+                    danger
+                    :loading="deletingId === item.id"
+                    :disabled="Boolean(deletingId)"
+                    :aria-label="t('common.delete')"
+                    :title="t('common.delete')"
+                  >
                     <template #icon><PhTrash :size="14" /></template>
                   </AButton>
                 </APopconfirm>
@@ -787,6 +880,7 @@ function genderLabel(g?: string): string {
                   size="small"
                   type="primary"
                   :loading="savingEdit"
+                  :disabled="!editName.trim() || savingEdit"
                   @click="saveEdit"
                 >
                   <template #icon><PhFloppyDisk :size="14" /></template>

@@ -17,6 +17,56 @@ import {
 const windowFocusGuard = installColabOneWindowFocusGuard();
 installColabOneMobileSafariGuard();
 
+// Dismiss open Ant Design Popconfirm on Escape before the event reaches any
+// parent modal/drawer Escape listener (preventing accidental modal closure).
+window.addEventListener(
+  "keydown",
+  (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) {
+      return;
+    }
+    const popconfirms = document.querySelectorAll<HTMLElement>(
+      ".ant-popconfirm:not(.ant-popover-hidden)",
+    );
+    let topmost: HTMLElement | null = null;
+    for (let i = popconfirms.length - 1; i >= 0; i -= 1) {
+      const el = popconfirms[i];
+      if (el.getAttribute("data-co-safari-inert-popup") === "1") continue;
+      const cs = window.getComputedStyle(el);
+      if (
+        cs.display === "none" ||
+        cs.visibility === "hidden" ||
+        cs.pointerEvents === "none" ||
+        Number.parseFloat(cs.opacity || "1") <= 0.01
+      ) {
+        continue;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        topmost = el;
+        break;
+      }
+    }
+    if (!topmost) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+
+    const cancelBtn = topmost.querySelector<HTMLButtonElement>(
+      ".ant-popconfirm-buttons .ant-btn:not(.ant-btn-primary):not(.ant-btn-dangerous):not(:disabled)",
+    );
+    if (cancelBtn) {
+      cancelBtn.click();
+    } else {
+      document.body?.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, cancelable: true }),
+      );
+    }
+  },
+  { capture: true },
+);
+
 // ColabOne auto-hiding 4px capsule scrollbar activator.
 // Skip on touch-only devices (iOS Safari / Telegram WKWebView / Android) which
 // use native overlay scrollbars; mutating data-scrolling mid-scroll triggers
@@ -77,12 +127,56 @@ function colabOneMountRecoveryNotice(err: unknown) {
   const host = document.getElementById("app");
   if (!host) return;
 
-  const lang = (
+  const rawLang = (
     document.documentElement.lang ||
     navigator.language ||
-    ""
-  ).toLowerCase();
-  const isZh = lang.startsWith("zh");
+    "en-US"
+  )
+    .trim()
+    .replace(/_/g, "-")
+    .toLowerCase();
+  const recoveryCopy = (() => {
+    if (rawLang.startsWith("zh-hk") || rawLang.startsWith("zh-mo") || rawLang.startsWith("yue")) {
+      return {
+        title: "介面載入失敗",
+        desc: "應用資源未能完成載入，請點擊下方按鈕重新載入。",
+        reload: "重新載入",
+      };
+    }
+    if (rawLang.startsWith("zh-tw") || rawLang.startsWith("zh-hant")) {
+      return {
+        title: "介面載入失敗",
+        desc: "應用程式資源未能完成載入，請點擊下方按鈕重新載入。",
+        reload: "重新載入",
+      };
+    }
+    if (rawLang.startsWith("zh")) {
+      return {
+        title: "界面加载失败",
+        desc: "应用资源未能完成加载，请点击下方按钮重新加载。",
+        reload: "重新加载",
+      };
+    }
+    if (rawLang.startsWith("ja")) {
+      return {
+        title: "画面の読み込みに失敗しました",
+        desc: "アプリのリソースを読み込めませんでした。下のボタンから再読み込みしてください。",
+        reload: "再読み込み",
+      };
+    }
+    if (rawLang.startsWith("ko")) {
+      return {
+        title: "인터페이스 로드 실패",
+        desc: "애플리케이션 리소스를 불러오지 못했습니다. 아래 버튼을 눌러 새로 고쳐 주세요.",
+        reload: "새로 고침",
+      };
+    }
+    return {
+      title: "Failed to load interface",
+      desc: "The application view could not be loaded. Click below to reload.",
+      reload: "Reload",
+    };
+  })();
 
   const wrap = document.createElement("div");
   wrap.setAttribute("role", "alert");
@@ -111,15 +205,13 @@ function colabOneMountRecoveryNotice(err: unknown) {
   card.style.textAlign = "center";
 
   const title = document.createElement("h1");
-  title.textContent = isZh ? "界面加载失败" : "Failed to load interface";
+  title.textContent = recoveryCopy.title;
   title.style.margin = "0 0 8px";
   title.style.fontSize = "16px";
   title.style.fontWeight = "600";
 
   const desc = document.createElement("p");
-  desc.textContent = isZh
-    ? "应用资源未能完成加载，请点击下方按钮重新加载。"
-    : "The application view could not be loaded. Click below to reload.";
+  desc.textContent = recoveryCopy.desc;
   desc.style.margin = "0 0 16px";
   desc.style.fontSize = "13px";
   desc.style.color = "var(--co-secondary-text, #4b5563)";
@@ -144,11 +236,11 @@ function colabOneMountRecoveryNotice(err: unknown) {
 
   const button = document.createElement("button");
   button.type = "button";
-  button.textContent = isZh ? "重新加载" : "Reload";
+  button.textContent = recoveryCopy.reload;
   button.style.padding = "8px 18px";
   button.style.border = "none";
   button.style.borderRadius = "var(--co-radius, 10px)";
-  button.style.background = "var(--co-accent, #3b82f6)";
+  button.style.background = "var(--co-accent-solid, #2563eb)";
   button.style.color = "var(--co-on-accent, #ffffff)";
   button.style.fontSize = "13px";
   button.style.fontWeight = "500";

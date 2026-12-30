@@ -374,7 +374,7 @@ func ManageShortcuts(root, target string, remove bool, sandboxDir, platformName,
 		return ColabOneShortcutStatus{}, ErrInvalidTarget
 	}
 	plat := normalizePlatform(platformName)
-	startPath, desktopPath := ShortcutPaths(sandboxDir, plat, sandboxDir == "" && !remove)
+	startPath, desktopPath := ShortcutPaths(sandboxDir, plat, sandboxDir == "")
 
 	var selected []string
 	if target == "start_menu" || target == "both" {

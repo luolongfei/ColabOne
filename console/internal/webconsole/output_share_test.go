@@ -2123,3 +2123,50 @@ func TestWebConsoleFinalHardeningCloseRacesMediaCORPStoppingAndUnlockForm(t *tes
 		}
 	})
 }
+
+func TestOutputShareGlobalMintRateLimitAndUnlockPageUX(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC))
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		Now:       clk.Now,
+	})
+	defer wc.Close()
+
+	// 1. Global sliding mint rate limit blocks attempt (outputShareMintRateLimitMaxGlobal + 1) across rotating IPs.
+	wc.mu.Lock()
+	for i := 0; i < outputShareMintRateLimitMaxGlobal; i++ {
+		ip := fmt.Sprintf("198.51.100.%d", i%250+1)
+		if retry := wc.checkAndRecordOutputShareMintLocked(ip, clk.Now()); retry != 0 {
+			wc.mu.Unlock()
+			t.Fatalf("mint %d unexpectedly throttled: retry=%d", i+1, retry)
+		}
+	}
+	if retry := wc.checkAndRecordOutputShareMintLocked("203.0.113.250", clk.Now()); retry <= 0 {
+		wc.mu.Unlock()
+		t.Fatalf("expected global output share mint rate limit on attempt %d across distinct IPs, got retry=%d", outputShareMintRateLimitMaxGlobal+1, retry)
+	}
+	clk.Advance(outputShareMintRateLimitWindow + time.Second)
+	if retry := wc.checkAndRecordOutputShareMintLocked("203.0.113.250", clk.Now()); retry != 0 {
+		wc.mu.Unlock()
+		t.Fatalf("expected global mint rate limit to reset after window, got retry=%d", retry)
+	}
+	wc.mu.Unlock()
+
+	// 2. Output share unlock page: state-reflecting eye icon, HTTP 410 reload CTA, and HTTP 429 countdown disable.
+	page := renderColabOneOutputShareUnlockPage("en-US", "chal-token", "", "testnonce")
+	wantShow := `<span class="co-icon-show">` + colabOneWebEyeOffSVG + `</span>`
+	wantHide := `<span class="co-icon-hide">` + colabOneWebEyeSVG + `</span>`
+	if !strings.Contains(page, wantShow) || !strings.Contains(page, wantHide) {
+		t.Fatalf("unlock page eye toggle must render slashed-eye when masked (.co-icon-show) and open-eye when visible (.co-icon-hide)")
+	}
+	if !strings.Contains(page, `data-label-refresh="Refresh Page"`) {
+		t.Fatalf("unlock page submit button missing localized data-label-refresh attribute")
+	}
+	if !strings.Contains(page, `status === 410`) || !strings.Contains(page, `window.location.reload()`) {
+		t.Fatalf("unlock page JS missing HTTP 410 reload CTA handling")
+	}
+	if !strings.Contains(page, `startCooldown(retrySecs)`) {
+		t.Fatalf("unlock page JS missing HTTP 429 retry_after countdown disable handling")
+	}
+}

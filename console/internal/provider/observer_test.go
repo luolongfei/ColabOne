@@ -1255,3 +1255,108 @@ func TestObserverProviderCloseAbortsActiveAndRejectsPostClose(t *testing.T) {
 	}
 	assertObserverNil(t, p)
 }
+
+func TestResetAccountStateClearsCachesAndRejectsInFlightProxyWrite(t *testing.T) {
+	exp := time.Now().Add(time.Hour)
+	listEntered := make(chan struct{})
+	releaseList := make(chan struct{})
+	var listCall atomic.Int32
+
+	client := &observerTestClient{
+		listFn: func(ctx context.Context) ([]ListedAssignment, error) {
+			n := listCall.Add(1)
+			if n == 2 {
+				close(listEntered)
+				<-releaseList
+				return []ListedAssignment{{
+					Endpoint:         "ep-acct-a-inflight",
+					RuntimeProxyInfo: &RuntimeProxyInfo{URL: "https://acct-a.invalid", Token: "tok-acct-a", ExpiresAt: exp},
+				}}, nil
+			}
+			return []ListedAssignment{
+				{Endpoint: "ep-1", RuntimeProxyInfo: &RuntimeProxyInfo{URL: "https://ep1.invalid", Token: "tok-1", ExpiresAt: exp}},
+				{Endpoint: "ep-2", RuntimeProxyInfo: &RuntimeProxyInfo{URL: "https://ep2.invalid", Token: "tok-2", ExpiresAt: exp}},
+			}, nil
+		},
+	}
+
+	vault := newObserverTestVault()
+	_ = vault.Set("colab", map[string]any{"token": "tok"})
+
+	var obsKernel *observerTestKernel
+	p := NewColabOneProvider(ColabOneProviderConfig{
+		Vault:         vault,
+		ClientFactory: func(string) (ColabClient, error) { return client, nil },
+		KernelFactory: func(opts KernelOptions) KernelClient {
+			obsKernel = newObserverTestKernel(opts)
+			return obsKernel
+		},
+	})
+	defer p.Close()
+
+	// Seed externalProxies, locProbed, and active observer via ObserveExternalTelemetry.
+	if _, err := p.ObserveExternalTelemetry(context.Background(), "ep-1"); err != nil {
+		t.Fatalf("ObserveExternalTelemetry failed: %v", err)
+	}
+	p.stateMu.Lock()
+	p.locProbed["ep-1"] = true
+	p.stateMu.Unlock()
+
+	// Targeted CloseObserver("ep-2", false) evicts only ep-2 while preserving ep-1.
+	p.CloseObserver("ep-2", false)
+	p.proxyMu.Lock()
+	_, hasEP1 := p.externalProxies["ep-1"]
+	_, hasEP2 := p.externalProxies["ep-2"]
+	p.proxyMu.Unlock()
+	if !hasEP1 || hasEP2 {
+		t.Fatalf("expected targeted CloseObserver(ep-2) to evict only ep-2, hasEP1=%v hasEP2=%v", hasEP1, hasEP2)
+	}
+
+	// Start in-flight Account() for Account A; pause it inside ListAssignments.
+	acctDone := make(chan error, 1)
+	go func() {
+		_, err := p.Account(context.Background())
+		acctDone <- err
+	}()
+	waitChan(t, listEntered, "listEntered")
+
+	// Switch/sign-out Google account via ResetAccountState().
+	p.ResetAccountState()
+
+	// Verify immediate cache invalidation and observer shutdown.
+	p.proxyMu.Lock()
+	proxyCountAfterReset := len(p.externalProxies)
+	p.proxyMu.Unlock()
+	if proxyCountAfterReset != 0 {
+		t.Fatalf("expected externalProxies empty after ResetAccountState, got %d entries", proxyCountAfterReset)
+	}
+	p.stateMu.Lock()
+	locCountAfterReset := len(p.locProbed)
+	p.stateMu.Unlock()
+	if locCountAfterReset != 0 {
+		t.Fatalf("expected locProbed empty after ResetAccountState, got %d entries", locCountAfterReset)
+	}
+	if obsKernel == nil || !obsKernel.hasStopTrue() {
+		t.Fatalf("expected ResetAccountState to stop active observer kernel")
+	}
+	assertObserverNil(t, p)
+
+	// Unblock Account A's in-flight ListAssignments and verify its stale proxy is NOT cached.
+	close(releaseList)
+	select {
+	case err := <-acctDone:
+		if err != nil {
+			t.Fatalf("in-flight Account returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight Account did not complete")
+	}
+
+	p.proxyMu.Lock()
+	_, leaked := p.externalProxies["ep-acct-a-inflight"]
+	total := len(p.externalProxies)
+	p.proxyMu.Unlock()
+	if leaked || total != 0 {
+		t.Fatalf("stale Account A proxy leaked into externalProxies after ResetAccountState: leaked=%v total=%d", leaked, total)
+	}
+}

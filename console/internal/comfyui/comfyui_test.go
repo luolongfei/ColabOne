@@ -3644,8 +3644,8 @@ func TestComfyParityLongCatKindOverrideLimitFieldRulesAndRealCatalog(t *testing.
 	if strings.TrimSpace(longcat.LicenseNotice) == "" {
 		t.Fatalf("digital-human-longcat license_notice must be non-empty")
 	}
-	if longcat.License != "MIT / Apache-2.0" {
-		t.Fatalf("digital-human-longcat license = %q, want %q", longcat.License, "MIT / Apache-2.0")
+	if longcat.License != "Multi-Model Non-Commercial / MIT / Apache-2.0" {
+		t.Fatalf("digital-human-longcat license = %q, want %q", longcat.License, "Multi-Model Non-Commercial / MIT / Apache-2.0")
 	}
 	if longcat.MinDiskMib != 79872 {
 		t.Fatalf("digital-human-longcat min_disk_mib = %d, want 79872", longcat.MinDiskMib)
@@ -4055,5 +4055,92 @@ func TestComfyModelExtensionsPathDotfilesIntNumberAndSkipAutoRelease(t *testing.
 	var nullRunReq ColabOneWorkflowRunRequest
 	if err := json.Unmarshal([]byte(`{"workflow_id":"digital-human-longcat","skip_auto_release":null}`), &nullRunReq); err == nil {
 		t.Fatalf("explicit skip_auto_release: null should be rejected")
+	}
+}
+
+func TestComfyModelRefLocalNameAndWorkflowOutputRecordDriveAuditConfigParity(t *testing.T) {
+	// 1) ColabOneComfyModelRef accepts optional local_name and validates it strictly like Python.
+	validRefJSON := `{"repo":"org/flux2","revision":"` + strings.Repeat("a", 40) + `","path":"vae/ae.safetensors","target_dir":"vae","size":1024,"sha256":"` + strings.Repeat("b", 64) + `","local_name":"  flux2-dev-vae.safetensors  "}`
+	var ref ColabOneComfyModelRef
+	if err := json.Unmarshal([]byte(validRefJSON), &ref); err != nil {
+		t.Fatalf("unmarshal ColabOneComfyModelRef with local_name failed: %v", err)
+	}
+	if err := ref.Validate(); err != nil {
+		t.Fatalf("validate ColabOneComfyModelRef with local_name failed: %v", err)
+	}
+	if ref.LocalName != "flux2-dev-vae.safetensors" {
+		t.Fatalf("expected trimmed local_name, got %q", ref.LocalName)
+	}
+	wireRef := marshalJSONMap(t, &ref)
+	if wireRef["local_name"] != "flux2-dev-vae.safetensors" {
+		t.Fatalf("expected local_name in JSON wire, got %#v", wireRef["local_name"])
+	}
+
+	// Empty local_name is omitted from JSON and valid; explicit null is rejected.
+	var noLocal ColabOneComfyModelRef
+	noLocalJSON := `{"repo":"org/flux2","revision":"` + strings.Repeat("a", 40) + `","path":"vae/ae.safetensors","target_dir":"vae","size":1024,"sha256":"` + strings.Repeat("b", 64) + `"}`
+	if err := json.Unmarshal([]byte(noLocalJSON), &noLocal); err != nil || noLocal.Validate() != nil {
+		t.Fatalf("legacy model ref without local_name failed: %v", err)
+	}
+	if _, has := marshalJSONMap(t, &noLocal)["local_name"]; has {
+		t.Fatal("empty local_name should be omitted from JSON")
+	}
+	var nullLocal ColabOneComfyModelRef
+	nullLocalJSON := `{"repo":"org/flux2","revision":"` + strings.Repeat("a", 40) + `","path":"vae/ae.safetensors","target_dir":"vae","size":1024,"sha256":"` + strings.Repeat("b", 64) + `","local_name":null}`
+	if err := json.Unmarshal([]byte(nullLocalJSON), &nullLocal); err == nil {
+		t.Fatal("explicit null local_name must be rejected")
+	}
+	for _, bad := range []string{"../evil.safetensors", "sub/vae.safetensors", ".hidden.safetensors", "bad.txt", ".safetensors", strings.Repeat("a", 190) + ".safetensors"} {
+		badRef := ref
+		badRef.LocalName = bad
+		if err := badRef.Validate(); err == nil {
+			t.Fatalf("invalid local_name %q must fail Validate", bad)
+		}
+	}
+
+	// 2) ColabOneWorkflowOutputRecord accepts all 8 optional Drive/audit/config fields & nullable hand_audit/run_config.
+	base := `{"id":"` + strings.Repeat("d", 32) + `","workflow_id":"fashion-tryon-h3","workflow_name":"Fashion","kind":"image","filename":"look.png","extension":"png","mime":"image/png","size":2048,"sha256":"` + strings.Repeat("e", 64) + `","created_at":1700000000,"elapsed":4.5,"prompt_id":"p1","task_id":"t1"`
+	fullJSON := base + `,"drive_exported":true,"drive_path":"ColabOne_Drive/outputs/look.png","drive_folder":"ColabOne_Drive/outputs","drive_file_id":"fid_123","drive_web_view_link":"https://drive.google.com/file/d/fid_123/view","drive_mode":"drive_api","hand_audit":{"width":1024,"hands":[]},"run_config":{"workflow_id":"fashion-tryon-h3","steps":28}}`
+	var rec ColabOneWorkflowOutputRecord
+	if err := json.Unmarshal([]byte(fullJSON), &rec); err != nil {
+		t.Fatalf("unmarshal full ColabOneWorkflowOutputRecord failed: %v", err)
+	}
+	if err := rec.Validate(); err != nil {
+		t.Fatalf("validate full ColabOneWorkflowOutputRecord failed: %v", err)
+	}
+	if !rec.DriveExported || rec.DriveFileID != "fid_123" || rec.DriveMode != "drive_api" || rec.HandAudit == nil || rec.RunConfig == nil {
+		t.Fatalf("unexpected decoded fields: %+v", rec)
+	}
+
+	// Explicit null hand_audit & run_config match Python's dict | None = None.
+	var nullMapsRec ColabOneWorkflowOutputRecord
+	if err := json.Unmarshal([]byte(base+`,"hand_audit":null,"run_config":null}`), &nullMapsRec); err != nil {
+		t.Fatalf("explicit null hand_audit/run_config must be accepted: %v", err)
+	}
+	if err := nullMapsRec.Validate(); err != nil {
+		t.Fatalf("validate null hand_audit/run_config failed: %v", err)
+	}
+
+	// Explicit null on string drive fields must still be rejected.
+	var nullDrivePath ColabOneWorkflowOutputRecord
+	if err := json.Unmarshal([]byte(base+`,"drive_path":null}`), &nullDrivePath); err == nil {
+		t.Fatal("explicit null drive_path must be rejected")
+	}
+
+	// Oversized hand_audit (> 16384 bytes) and run_config (> 65536 bytes) fail Validate.
+	bigAudit := rec
+	bigAudit.HandAudit = map[string]any{"blob": strings.Repeat("x", 17000)}
+	if err := bigAudit.Validate(); err == nil {
+		t.Fatal("hand_audit > 16384 bytes must fail Validate")
+	}
+	bigCfg := rec
+	bigCfg.RunConfig = map[string]any{"blob": strings.Repeat("y", 66000)}
+	if err := bigCfg.Validate(); err == nil {
+		t.Fatal("run_config > 65536 bytes must fail Validate")
+	}
+	badMode := rec
+	badMode.DriveMode = strings.Repeat("m", 41)
+	if err := badMode.Validate(); err == nil {
+		t.Fatal("drive_mode > 40 runes must fail Validate")
 	}
 }

@@ -815,7 +815,11 @@ func TestLoginPageRateLimitingCookiesTicketsAndLogout(t *testing.T) {
 	// 2. Per-IP login rate limiter (5 failures in 5 min -> 429) with localized errors
 	attempt := func(remoteAddr, cfIP, pw string) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(map[string]string{"passcode": pw})
-		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/_colabone_web/login", bytes.NewReader(b))
+		targetURL := "http://127.0.0.1/_colabone_web/login"
+		if cfIP != "" {
+			targetURL = "http://console.example.com/_colabone_web/login"
+		}
+		r := httptest.NewRequest(http.MethodPost, targetURL, bytes.NewReader(b))
 		r.RemoteAddr = remoteAddr
 		r.Header.Set(ClientHeaderName, ClientHeaderValue)
 		if cfIP != "" {
@@ -2387,7 +2391,8 @@ func TestProxyHeaderSpoofingGlobalRateLimitAndAtomicity(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			b, _ := json.Marshal(map[string]string{"passcode": "wrong-concurrent"})
-			r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:3232/_colabone_web/login", bytes.NewReader(b))
+			r := httptest.NewRequest(http.MethodPost, "http://console.example.com/_colabone_web/login", bytes.NewReader(b))
+			r.Host = "console.example.com"
 			r.RemoteAddr = "127.0.0.1:54321"
 			r.Header.Set(ClientHeaderName, ClientHeaderValue)
 			r.Header.Set("CF-Connecting-IP", "203.0.113.77")
@@ -2411,6 +2416,62 @@ func TestProxyHeaderSpoofingGlobalRateLimitAndAtomicity(t *testing.T) {
 	}
 	if unauthCount != loginRateLimitMaxFailures || limitCount != burst-loginRateLimitMaxFailures {
 		t.Fatalf("atomic rate limit broken: 401=%d 429=%d (want %d and %d)", unauthCount, limitCount, loginRateLimitMaxFailures, burst-loginRateLimitMaxFailures)
+	}
+
+	// 5. In BindModeLAN WITH PublicOrigin configured, untrusted LAN peers (e.g. 192.168.50.99)
+	// MUST NOT spoof CF-Connecting-IP, X-Forwarded-Proto, or CF-Visitor even with matching Host.
+	clk.Advance(loginRateLimitWindow + time.Second)
+	for i := 0; i < loginRateLimitMaxFailures; i++ {
+		b, _ := json.Marshal(map[string]string{"passcode": "wrong-lan"})
+		r := httptest.NewRequest(http.MethodPost, "http://console.example.com/_colabone_web/login", bytes.NewReader(b))
+		r.Host = "console.example.com"
+		r.RemoteAddr = "192.168.50.99:4444"
+		r.Header.Set(ClientHeaderName, ClientHeaderValue)
+		r.Header.Set("CF-Connecting-IP", fmt.Sprintf("203.0.113.%d", i+50))
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("CF-Visitor", `{"scheme":"https"}`)
+		w := httptest.NewRecorder()
+		wc.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("LAN spoof attempt %d expected 401, got %d", i+1, w.Code)
+		}
+	}
+	{
+		b, _ := json.Marshal(map[string]string{"passcode": passcode})
+		r := httptest.NewRequest(http.MethodPost, "http://console.example.com/_colabone_web/login", bytes.NewReader(b))
+		r.Host = "console.example.com"
+		r.RemoteAddr = "192.168.50.99:4444"
+		r.Header.Set(ClientHeaderName, ClientHeaderValue)
+		r.Header.Set("CF-Connecting-IP", "203.0.113.249")
+		w := httptest.NewRecorder()
+		wc.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected untrusted LAN peer in BindModeLAN to be rate-limited despite rotating CF-Connecting-IP, got %d", w.Code)
+		}
+	}
+	{
+		r := httptest.NewRequest(http.MethodGet, "http://console.example.com/", nil)
+		r.Host = "console.example.com"
+		r.RemoteAddr = "192.168.50.99:4444"
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.Header.Set("CF-Visitor", `{"scheme":"https"}`)
+		if wc.isHTTPSRequest(r) {
+			t.Fatal("untrusted LAN peer in BindModeLAN must not forge HTTPS via X-Forwarded-Proto or CF-Visitor")
+		}
+	}
+	// Mismatched Host on loopback ignores CF-Connecting-IP and CF-Visitor even when PublicOrigin is set.
+	{
+		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/", nil)
+		r.Host = "127.0.0.1:3232"
+		r.RemoteAddr = "127.0.0.1:54321"
+		r.Header.Set("CF-Connecting-IP", "203.0.113.9")
+		r.Header.Set("CF-Visitor", `{"scheme":"https"}`)
+		if info := wc.resolveClientIPInfo(r); info.IP != "127.0.0.1" || info.Source != "remote-addr" {
+			t.Fatalf("mismatched Host must ignore CF-Connecting-IP, got %+v", info)
+		}
+		if wc.isHTTPSRequest(r) {
+			t.Fatal("mismatched Host must ignore CF-Visitor")
+		}
 	}
 }
 
@@ -3145,4 +3206,115 @@ func TestListenTCPWithBindModesAndFallbacks(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestLiveWSSSRFPrefixesOriginPinningAndUpdateTeardown(t *testing.T) {
+	// 1. isPublicLiveWSAddr blocks all IANA non-global prefixes and accepts public IPs.
+	for _, blocked := range []string{
+		"0.0.0.1",
+		"127.0.0.1",
+		"10.0.0.1",
+		"100.64.0.1",
+		"169.254.169.254",
+		"192.0.0.1",
+		"192.0.2.1",
+		"192.168.1.1",
+		"198.18.0.1",
+		"198.51.100.1",
+		"203.0.113.1",
+		"240.0.0.1",
+		"::1",
+		"64:ff9b::127.0.0.1",
+		"64:ff9b:1::1",
+		"2002:7f00:1::1",
+		"2001::1",
+		"2001:10::1",
+		"2001:20::1",
+		"2001:db8::1",
+		"fec0::1",
+		"::ffff:0:127.0.0.1",
+		"fe80::1%eth0",
+	} {
+		addr := netip.MustParseAddr(blocked)
+		if isPublicLiveWSAddr(addr) {
+			t.Fatalf("expected %s to be rejected by isPublicLiveWSAddr", blocked)
+		}
+	}
+	for _, allowed := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
+		addr := netip.MustParseAddr(allowed)
+		if !isPublicLiveWSAddr(addr) {
+			t.Fatalf("expected public IP %s to be accepted by isPublicLiveWSAddr", allowed)
+		}
+	}
+
+	// 2. resolveLiveStudioCanvasOrigin fails closed when comfy_canvas_settings.domain is empty or mismatched.
+	var snapJSON string
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		CallBridge: func(_ context.Context, method string, _ map[string]any) (string, error) {
+			if method == "snapshot" {
+				return snapJSON, nil
+			}
+			return `{}`, nil
+		},
+	})
+	defer wc.Close()
+
+	snapJSON = `{"runtime":{"comfyui":{"canvas":{"url":"https://canvas.example.com"}}}}`
+	if _, err := wc.resolveLiveStudioCanvasOrigin(context.Background()); err == nil {
+		t.Fatal("expected fail-closed error when comfy_canvas_settings.domain is missing")
+	}
+	snapJSON = `{"runtime":{"comfyui":{"canvas":{"url":"https://canvas.example.com"}}},"comfy_canvas_settings":{"domain":""}}`
+	if _, err := wc.resolveLiveStudioCanvasOrigin(context.Background()); err == nil {
+		t.Fatal("expected fail-closed error when comfy_canvas_settings.domain is empty")
+	}
+	snapJSON = `{"runtime":{"comfyui":{"canvas":{"url":"https://evil.example.com"}}},"comfy_canvas_settings":{"domain":"https://canvas.example.com"}}`
+	if _, err := wc.resolveLiveStudioCanvasOrigin(context.Background()); err == nil {
+		t.Fatal("expected error when canvas URL does not match pinned domain")
+	}
+	snapJSON = `{"runtime":{"comfyui":{"canvas":{"url":"https://canvas.example.com"}}},"comfy_canvas_settings":{"domain":"https://canvas.example.com"}}`
+	gotOrigin, err := wc.resolveLiveStudioCanvasOrigin(context.Background())
+	if err != nil || gotOrigin != "https://canvas.example.com" {
+		t.Fatalf("expected pinned canvas origin, got %q err=%v", gotOrigin, err)
+	}
+
+	// 3. Port change (Case 4) and BindMode change (Case 5) cancel active Live WS connections with StatusGoingAway (1001).
+	wc.listenFn = func(network, address string) (net.Listener, error) {
+		return newStubNetListener(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 3232}), nil
+	}
+	p1 := reserveFreePort(t)
+	p2 := reserveFreePort(t)
+	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{Enabled: boolPtr(true), Port: intPtr(p1)}); err != nil {
+		t.Fatalf("start webconsole: %v", err)
+	}
+	var gotReasonCase4, gotReasonCase5 websocket.StatusCode
+	wc.mu.Lock()
+	wc.liveWSConns[1] = colabOneLiveWSConn{cancel: func(code websocket.StatusCode) { gotReasonCase4 = code }}
+	wc.mu.Unlock()
+	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{Port: intPtr(p2)}); err != nil {
+		t.Fatalf("port change failed: %v", err)
+	}
+	if gotReasonCase4 != websocket.StatusGoingAway {
+		t.Fatalf("port change expected cancelAllLiveWSConns(1001), got %v", gotReasonCase4)
+	}
+
+	wc.mu.Lock()
+	wc.liveWSConns[2] = colabOneLiveWSConn{cancel: func(code websocket.StatusCode) { gotReasonCase5 = code }}
+	wc.mu.Unlock()
+	if _, err := wc.Update(ColabOneWebConsoleUpdateRequest{BindMode: strPtr(BindModeLAN)}); err != nil {
+		t.Fatalf("bind mode change failed: %v", err)
+	}
+	if gotReasonCase5 != websocket.StatusGoingAway {
+		t.Fatalf("bind mode change expected cancelAllLiveWSConns(1001), got %v", gotReasonCase5)
+	}
+}
+
+func TestLoginPagePasswordToggleIconStateReflecting(t *testing.T) {
+	page := renderColabOneWebLoginPage("en-US", "", "testnonce")
+	wantShow := `<span class="co-icon-show">` + colabOneWebEyeOffSVG + `</span>`
+	wantHide := `<span class="co-icon-hide">` + colabOneWebEyeSVG + `</span>`
+	if !strings.Contains(page, wantShow) || !strings.Contains(page, wantHide) {
+		t.Fatalf("login page eye toggle must render slashed-eye when masked (.co-icon-show) and open-eye when revealed (.co-icon-hide)")
+	}
 }

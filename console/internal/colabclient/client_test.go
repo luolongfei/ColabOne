@@ -2294,3 +2294,60 @@ func TestDoAuthorized401RefreshPreservesCancelTransportAndVaultErrors(t *testing
 		})
 	}
 }
+
+func TestAssignmentAndListedAssignmentUnmarshalRuntimeNameAndMachineShape(t *testing.T) {
+	var listedCamel ColabOneListedAssignment
+	if err := json.Unmarshal([]byte(`{
+		"endpoint":"m-s-listed-1",
+		"runtimeName":"runtimes/r-listed-1",
+		"variant":1,
+		"accelerator":"L4",
+		"machineShape":1
+	}`), &listedCamel); err != nil {
+		t.Fatalf("unmarshal listed camelCase failed: %v", err)
+	}
+	if listedCamel.RuntimeName != "runtimes/r-listed-1" || listedCamel.MachineShape != "HIGH_RAM" {
+		t.Fatalf("unexpected listed camelCase decode: %+v", listedCamel)
+	}
+
+	var listedSnake ColabOneListedAssignment
+	if err := json.Unmarshal([]byte(`{
+		"endpoint":"m-s-listed-2",
+		"runtime_name":"runtimes/r-listed-2",
+		"variant":"GPU",
+		"machine_shape":"STANDARD"
+	}`), &listedSnake); err != nil {
+		t.Fatalf("unmarshal listed snake_case failed: %v", err)
+	}
+	if listedSnake.RuntimeName != "runtimes/r-listed-2" {
+		t.Fatalf("unexpected listed snake_case RuntimeName: %+v", listedSnake)
+	}
+
+	var assignCamel ColabOneAssignment
+	if err := json.Unmarshal([]byte(`{
+		"endpoint":"m-s-assign-1",
+		"runtimeName":"runtimes/r-assign-1",
+		"variant":1,
+		"accelerator":"A100",
+		"machineShape":1,
+		"runtimeProxyInfo":{"url":"https://rt.invalid","token":"tok","tokenExpiresInSeconds":3600}
+	}`), &assignCamel); err != nil {
+		t.Fatalf("unmarshal assignment camelCase failed: %v", err)
+	}
+	if assignCamel.RuntimeName != "runtimes/r-assign-1" || assignCamel.MachineShape != "HIGH_RAM" {
+		t.Fatalf("unexpected assignment camelCase decode: %+v", assignCamel)
+	}
+
+	var assignSnake ColabOneAssignment
+	if err := json.Unmarshal([]byte(`{
+		"endpoint":"m-s-assign-2",
+		"runtime_name":"runtimes/r-assign-2",
+		"variant":"GPU",
+		"machine_shape":"STANDARD"
+	}`), &assignSnake); err != nil {
+		t.Fatalf("unmarshal assignment snake_case failed: %v", err)
+	}
+	if assignSnake.RuntimeName != "runtimes/r-assign-2" || assignSnake.MachineShape != "STANDARD" {
+		t.Fatalf("unexpected assignment snake_case decode: %+v", assignSnake)
+	}
+}

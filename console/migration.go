@@ -632,7 +632,10 @@ func (d *ColabOneDesktop) ApplyMigrationPreview(
 			targetAppearance = strings.TrimSpace(st.UIPrefs.Appearance)
 		}
 		if normApp, ok := normalizeColabOneAppearance(targetAppearance); ok {
-			if err := d.SetAppearance(normApp); err == nil {
+			if err := d.SetAppearance(normApp); err != nil {
+				ctrl.LogActivity("迁移外观偏好应用失败："+activity.SafeMessage(err.Error()), "迁移", "warning")
+				warnings = append(warnings, "appearance_apply_failed")
+			} else {
 				targetAppearance = normApp
 			}
 		}
@@ -643,8 +646,12 @@ func (d *ColabOneDesktop) ApplyMigrationPreview(
 			targetLocale = strings.TrimSpace(st.UIPrefs.Locale)
 		}
 		if normLoc, ok := colabOneNormalizeLocale(targetLocale); ok {
-			_ = d.SetLocale(normLoc)
-			targetLocale = normLoc
+			if err := d.SetLocale(normLoc); err != nil {
+				ctrl.LogActivity("迁移语言设置应用失败："+activity.SafeMessage(err.Error()), "迁移", "warning")
+				warnings = append(warnings, "locale_apply_failed")
+			} else {
+				targetLocale = normLoc
+			}
 		}
 
 		// 3. Main-window Close Behavior (graceful fallback when target lacks system tray)
@@ -653,7 +660,10 @@ func (d *ColabOneDesktop) ApplyMigrationPreview(
 				normClose = colabOneCloseBehaviorQuit
 				warnings = append(warnings, "close_behavior_fallback_quit")
 			}
-			if state, err := d.SetCloseBehavior(normClose); err == nil {
+			if state, err := d.SetCloseBehavior(normClose); err != nil {
+				ctrl.LogActivity("迁移关闭行为设置应用失败："+activity.SafeMessage(err.Error()), "迁移", "warning")
+				warnings = append(warnings, "close_behavior_apply_failed")
+			} else {
 				appliedCloseBehavior = state.Behavior
 			}
 		}
@@ -665,7 +675,10 @@ func (d *ColabOneDesktop) ApplyMigrationPreview(
 				st.Updater.IncludePrerelease,
 				st.Updater.SkippedVersion,
 			)
-			if err == nil && channelChanged &&
+			if err != nil {
+				ctrl.LogActivity("迁移更新偏好应用失败："+activity.SafeMessage(err.Error()), "迁移", "warning")
+				warnings = append(warnings, "updater_preferences_apply_failed")
+			} else if channelChanged &&
 				upState.Status != "disabled" &&
 				upState.Status != "downloading" &&
 				upState.Status != "installing" &&

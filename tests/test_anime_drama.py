@@ -685,3 +685,195 @@ def test_anime_flux2_keyframe_graph_and_portrait_aspect_ratios():
     kf_field = next(f for f in anime_wf["fields"] if f["key"] == "pipeline.keyframe_engine")
     assert "colab_flux2" in kf_field["options"]
     assert "colab_flux2" in kf_field["option_labels"]
+
+
+def test_anime_dialogue_concat_2line_and_3line_input_indices_and_aformat(tmp_path: Path):
+    from server.anime_drama import build_colabone_anime_dialogue_concat_cmd
+
+    w0, w1, w2 = tmp_path / "l0.wav", tmp_path / "l1.wav", tmp_path / "l2.wav"
+    out = tmp_path / "dialogue.wav"
+
+    # 2-line shot: inputs must be 0=w0, 1=anullsrc, 2=w1 and filtergraph must normalize both speech inputs.
+    cmd2 = build_colabone_anime_dialogue_concat_cmd(
+        ffmpeg_bin="ffmpeg", wav_paths=[w0, w1], out_wav=out, pause_seconds=0.25
+    )
+    inputs2 = [cmd2[i + 1] for i, tok in enumerate(cmd2) if tok == "-i"]
+    assert inputs2 == [str(w0), "anullsrc=r=48000:cl=stereo:d=0.250", str(w1)]
+    fc2 = cmd2[cmd2.index("-filter_complex") + 1]
+    assert "[0:a]aformat=sample_rates=48000:channel_layouts=stereo[l0]" in fc2
+    assert "[1:a]aformat=sample_rates=48000:channel_layouts=stereo[p0]" in fc2
+    assert "[2:a]aformat=sample_rates=48000:channel_layouts=stereo[l1]" in fc2
+    assert "[l0][p0][l1]concat=n=3:v=0:a=1[out]" in fc2
+
+    # 3-line shot: inputs 0=w0, 1=p0, 2=w1, 3=p1, 4=w2 in strict sequential order.
+    cmd3 = build_colabone_anime_dialogue_concat_cmd(
+        ffmpeg_bin="ffmpeg", wav_paths=[w0, w1, w2], out_wav=out, pause_seconds=0.25
+    )
+    inputs3 = [cmd3[i + 1] for i, tok in enumerate(cmd3) if tok == "-i"]
+    assert inputs3 == [
+        str(w0),
+        "anullsrc=r=48000:cl=stereo:d=0.250",
+        str(w1),
+        "anullsrc=r=48000:cl=stereo:d=0.250",
+        str(w2),
+    ]
+    fc3 = cmd3[cmd3.index("-filter_complex") + 1]
+    assert "[0:a]aformat=sample_rates=48000:channel_layouts=stereo[l0]" in fc3
+    assert "[2:a]aformat=sample_rates=48000:channel_layouts=stereo[l1]" in fc3
+    assert "[4:a]aformat=sample_rates=48000:channel_layouts=stereo[l2]" in fc3
+    assert "[l0][p0][l1][p1][l2]concat=n=5:v=0:a=1[out]" in fc3
+
+
+def test_anime_parallax_no_input_loop_preserves_alpha_and_video_concat_sync(tmp_path: Path, monkeypatch):
+    from server.anime_drama import build_colabone_anime_video_concat_cmd
+
+    bg = tmp_path / "bg.png"
+    fg = tmp_path / "fg.png"
+    bg.write_bytes(b"bg")
+    fg.write_bytes(b"fg")
+    out_mp4 = tmp_path / "parallax.mp4"
+
+    # 2-layer RGBA branch: no -loop 1 before -i, explicit output -t, and alphaextract + alphamerge.
+    cmd_2l = build_colabone_25d_parallax_ffmpeg_cmd(
+        ffmpeg_bin="ffmpeg",
+        bg_image=bg,
+        fg_rgba_image=fg,
+        out_mp4=out_mp4,
+        duration_seconds=4.0,
+        aspect_ratio="16:9",
+        fps=24,
+    )
+    assert "-loop" not in cmd_2l
+    assert "-t" in cmd_2l and cmd_2l[cmd_2l.index("-t") + 1] == "4.000"
+    fc_2l = cmd_2l[cmd_2l.index("-filter_complex") + 1]
+    assert "alphaextract" in fc_2l and "alphamerge" in fc_2l and "overlay=0:0" in fc_2l
+
+    # 1-layer branch: also feeds single still frame without -loop 1 and sets output -t.
+    cmd_1l = build_colabone_25d_parallax_ffmpeg_cmd(
+        ffmpeg_bin="ffmpeg",
+        bg_image=bg,
+        fg_rgba_image=None,
+        out_mp4=out_mp4,
+        duration_seconds=3.5,
+        aspect_ratio="16:9",
+        fps=24,
+    )
+    assert "-loop" not in cmd_1l
+    assert "-t" in cmd_1l and cmd_1l[cmd_1l.index("-t") + 1] == "3.500"
+
+    # Per-shot video concat normalizes each shot to exact timeline duration via tpad + trim.
+    c1, c2 = tmp_path / "s1.mp4", tmp_path / "s2.mp4"
+    v_cmd = build_colabone_anime_video_concat_cmd(
+        ffmpeg_bin="ffmpeg",
+        shot_clips=[(c1, 3.25), (c2, 4.75)],
+        out_mp4=tmp_path / "concat.mp4",
+        width=1920,
+        height=1080,
+        target_fps=24,
+        deflicker_enabled=True,
+    )
+    v_fc = v_cmd[v_cmd.index("-filter_complex") + 1]
+    assert "tpad=stop_mode=clone:stop_duration=3.250,trim=duration=3.250" in v_fc
+    assert "tpad=stop_mode=clone:stop_duration=4.750,trim=duration=4.750" in v_fc
+    assert "[v0][v1]concat=n=2:v=1:a=0,deflicker=mode=pm:size=5,format=yuv420p[vout]" in v_fc
+
+    # SFX assembly skips stale foley.wav when sfx_engine='off' and inserts alimiter on multi-layer amix.
+    proj_dir = tmp_path / "proj"
+    s_dir = proj_dir / "shots" / "shot_01"
+    s_dir.mkdir(parents=True)
+    (s_dir / "foley.wav").write_bytes(b"RIFF-STALE")
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **_kw):
+        captured_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"RIFF")
+
+    monkeypatch.setattr("server.anime_drama.subprocess.run", fake_run)
+    runner = ColabOneAnimeDramaRunner(
+        SimpleNamespace(runtime=SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 24576}), models_dir=tmp_path),
+        MagicMock(),
+    )
+
+    ep_off = ColabOneAnimeEpisodeSpec.model_validate({
+        "project_id": "ep_sfx_off",
+        "sfx_engine": "off",
+        "shots": [{"shot_id": "shot_01", "visual_prompt": "quiet room", "anime_sfx_tags": []}],
+    })
+    res_off = runner._assemble_sfx_stem("ffmpeg", {}, ep_off, {"shot_01": 3.0}, proj_dir, tmp_path / "sfx_off.wav")
+    assert res_off is None
+    assert captured_cmds == []
+
+    captured_cmds.clear()
+    ep_multi = ColabOneAnimeEpisodeSpec.model_validate({
+        "project_id": "ep_sfx_multi",
+        "sfx_engine": "mmaudio_v2",
+        "shots": [{"shot_id": "shot_01", "visual_prompt": "blade clash", "anime_sfx_tags": ["whoosh"]}],
+    })
+    runner._assemble_sfx_stem("ffmpeg", {}, ep_multi, {"shot_01": 3.0}, proj_dir, tmp_path / "sfx_multi.wav")
+    merge_cmd = captured_cmds[0]
+    merge_fc = merge_cmd[merge_cmd.index("-filter_complex") + 1]
+    assert "amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:attack=3:release=40[m]" in merge_fc
+
+
+def test_anime_ass_speaker_sanitization_hf_token_validation_and_sfx_cancel(tmp_path: Path, monkeypatch):
+    import sys
+    import threading
+    import time
+    from server.anime_sfx_engines import ColabOneAnimeSfxRunner
+
+    # 1. ASS speaker sanitization strips commas/newlines/braces so ASS event fields never shift.
+    ass = build_colabone_bilingual_ass(
+        [{
+            "start": 0.0,
+            "end": 2.0,
+            "speaker": "林渊,0,0,0,,INJECT\nDialogue: 0,0:00:00.00,0:00:05.00,AnimePrimary,evil,0,0,0,,hack{tag}",
+            "text_primary": "正片台词",
+            "text_secondary": "",
+        }],
+        aspect_ratio="16:9",
+        subtitle_mode="zh",
+    )
+    dialogue_lines = [ln for ln in ass.splitlines() if ln.startswith("Dialogue:")]
+    assert len(dialogue_lines) == 1
+    fields = dialogue_lines[0].split(",", 9)
+    assert len(fields) == 10
+    assert "," not in fields[4] and "\n" not in fields[4] and "{" not in fields[4]
+    assert fields[9].endswith("正片台词")
+
+    # 2. Anime GPU action endpoints validate hf_token via validate_colabone_hf_token.
+    runner = ColabOneAnimeDramaRunner(
+        SimpleNamespace(runtime=SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 24576}), models_dir=tmp_path),
+        MagicMock(),
+    )
+    task_stub = SimpleNamespace(check=lambda: None, note=lambda *_a, **_kw: None)
+    bad_token = "hf_bad\ntoken with spaces"
+    with pytest.raises(ValueError):
+        runner.generate_cast_views(task_stub, {"hf_token": bad_token, "prompt": "hero"})
+    with pytest.raises(ValueError):
+        runner.generate_shot_keyframe(task_stub, {"hf_token": bad_token, "prompt": "hero"})
+    with pytest.raises(ValueError):
+        runner.edit_shot_keyframe(task_stub, {"hf_token": bad_token, "source_image": "data:image/png;base64,AAAA"})
+
+    # 3. SFX worker cancellation preempts a silent GPU subprocess promptly via selector polling.
+    sfx_runner = ColabOneAnimeSfxRunner(tmp_path / "sfx_root")
+    monkeypatch.setattr(sfx_runner, "ensure_engine_ready", lambda *_a, **_kw: (Path(sys.executable), tmp_path, tmp_path))
+    monkeypatch.setattr(
+        "server.anime_sfx_engines.MMAUDIO_V2_WORKER_BODY",
+        "import time\ntime.sleep(30)\n",
+    )
+    cancel_ev = threading.Event()
+    task_cancel = SimpleNamespace(
+        cancel=cancel_ev,
+        check=lambda: (_ for _ in ()).throw(RuntimeError("cancelled_by_test")) if cancel_ev.is_set() else None,
+        note=lambda *_a, **_kw: None,
+    )
+    timer = threading.Timer(0.2, cancel_ev.set)
+    timer.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="cancelled_by_test"):
+            sfx_runner.run_foley_jobs(task_cancel, "mmaudio_v2", [{"shot_id": "s1"}])
+    finally:
+        timer.cancel()
+    assert time.monotonic() - started < 3.0

@@ -631,3 +631,103 @@ func TestAnimeReviewRegressionsSizingEngineNormalizationAndEditAspectRatio(t *te
 		t.Fatalf("expected 16:9 size 2560x1440 derived from 128x64 source image, got %q", capturedSize)
 	}
 }
+
+func TestAnimeAudioMagicOrphanPruningAndDirectorLoopbackHostKey(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	ctrl := &ColabOneController{directory: dir}
+
+	// 1) Spoofed data:audio/wav carrying non-audio bytes must be rejected (no declaredMIME fallback).
+	spoofedAudio := "data:audio/wav;base64," + base64.StdEncoding.EncodeToString([]byte("<html>not real audio</html>"))
+	if _, _, _, err := decodeBase64AudioInput(spoofedAudio); err == nil {
+		t.Fatal("expected spoofed audio data URL without valid audio magic header to be rejected")
+	}
+
+	// 2) Project save enforces <= 64 assets per save and prunes unreferenced orphan files.
+	tooManyAssets := make([]any, 65)
+	for i := range tooManyAssets {
+		tooManyAssets[i] = map[string]any{"filename": "shot.png", "data_url": makeTinyTestPNGDataURL()}
+	}
+	if _, err := ctrl.handleAnimeProjectsSave(ctx, map[string]any{
+		"project": map[string]any{"id": "ep_cap_test", "title": "上限测试"},
+		"assets":  tooManyAssets,
+	}); err == nil {
+		t.Fatal("expected >64 project assets to be rejected")
+	}
+
+	if _, err := ctrl.handleAnimeProjectsSave(ctx, map[string]any{
+		"project": map[string]any{
+			"id":    "ep_prune_test",
+			"title": "清理测试",
+			"shots": []any{map[string]any{"shot_id": "s1", "start_keyframe": "project_asset:keep_kf.png"}},
+		},
+		"assets": []any{
+			map[string]any{"filename": "keep_kf.png", "data_url": makeTinyTestPNGDataURL()},
+			map[string]any{"filename": "drop_kf.png", "data_url": makeTinyTestPNGDataURL()},
+		},
+	}); err != nil {
+		t.Fatalf("initial project save failed: %v", err)
+	}
+	// Second save references only keep_kf.png; drop_kf.png should be pruned after persist.
+	if _, err := ctrl.handleAnimeProjectsSave(ctx, map[string]any{
+		"project": map[string]any{
+			"id":    "ep_prune_test",
+			"title": "清理测试 v2",
+			"shots": []any{map[string]any{"shot_id": "s1", "start_keyframe": "project_asset:keep_kf.png"}},
+		},
+	}); err != nil {
+		t.Fatalf("second project save failed: %v", err)
+	}
+	if _, err := ctrl.handleAnimeProjectsAsset(ctx, map[string]any{"id": "ep_prune_test", "filename": "keep_kf.png"}); err != nil {
+		t.Fatalf("referenced keep_kf.png must remain: %v", err)
+	}
+	if _, err := ctrl.handleAnimeProjectsAsset(ctx, map[string]any{"id": "ep_prune_test", "filename": "drop_kf.png"}); err == nil {
+		t.Fatal("expected unreferenced drop_kf.png to be pruned on save")
+	}
+
+	// 3) AI Director accepts host loopback provider without API key (PromptReady) AND allows
+	//    authorized share to use host loopback provider when _forbid_loopback=true.
+	directorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"content": `{"title":"回环导演测试","scenes":[{"scene_id":"sc1"}],"shots":[{"shot_id":"sh1","shot_type":"action_i2v","duration_seconds":3.0}]}`,
+				},
+			}},
+		})
+	}))
+	defer directorSrv.Close()
+
+	vault := NewColabOneMemoryVault()
+	if err := vault.Set(aiProvidersVaultKeyForScope(""), map[string]any{
+		aiprovider.ColabOneProviderOpenAI: map[string]any{
+			"api_key":    "",
+			"base_url":   directorSrv.URL + "/v1",
+			"text_model": "gpt-4o-mini",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.vault = vault
+	ctrl.settings = map[string]any{"allow_share_host_ai_keys": true}
+
+	hostRes, err := ctrl.handleAnimeDirectorBreakdown(ctx, map[string]any{
+		"story_text": "主角在屋顶拔剑迎击。",
+		"provider":   "openai",
+	})
+	if err != nil || hostRes.(*colabOneAnimeDirectorResult).Provider != aiprovider.ColabOneProviderOpenAI {
+		t.Fatalf("expected host loopback provider without API key to succeed, err=%v res=%#v", err, hostRes)
+	}
+
+	shareRes, err := ctrl.handleAnimeDirectorBreakdown(ctx, map[string]any{
+		"_share_id":            "abcdef012345",
+		"_allow_host_api_keys": true,
+		"_forbid_loopback":     true,
+		"story_text":           "主角在屋顶拔剑迎击。",
+		"provider":             "openai",
+	})
+	if err != nil || shareRes.(*colabOneAnimeDirectorResult).Provider != aiprovider.ColabOneProviderOpenAI {
+		t.Fatalf("expected authorized share using host loopback key to succeed, err=%v res=%#v", err, shareRes)
+	}
+}

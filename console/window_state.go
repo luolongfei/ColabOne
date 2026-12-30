@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -63,17 +64,37 @@ func (s *colabOneWindowStateStore) sanitize(key string, st mygo.WindowState) myg
 	if key == "main" {
 		st.Maximized, st.FullScreen = false, false
 	}
+	if (st.PixelWidth > 0) != (st.PixelHeight > 0) || st.PixelWidth < 0 || st.PixelHeight < 0 {
+		st.PixelX, st.PixelY, st.PixelWidth, st.PixelHeight = 0, 0, 0, 0
+	}
 	if minSz, ok := s.minSizes[key]; ok {
-		if minSz.Width > 0 && st.Width < minSz.Width {
+		origW, origH := st.Width, st.Height
+		clampedW := minSz.Width > 0 && st.Width < minSz.Width
+		clampedH := minSz.Height > 0 && st.Height < minSz.Height
+		if clampedW {
 			st.Width = minSz.Width
-			if st.PixelWidth > 0 && st.PixelWidth < st.Width {
-				st.PixelWidth = st.Width
-			}
 		}
-		if minSz.Height > 0 && st.Height < minSz.Height {
+		if clampedH {
 			st.Height = minSz.Height
-			if st.PixelHeight > 0 && st.PixelHeight < st.Height {
-				st.PixelHeight = st.Height
+		}
+		if (clampedW || clampedH) && st.PixelWidth > 0 && st.PixelHeight > 0 {
+			if origW <= 0 || origH <= 0 {
+				st.PixelX, st.PixelY, st.PixelWidth, st.PixelHeight = 0, 0, 0, 0
+			} else {
+				if clampedW {
+					scaled := int(math.Round(float64(st.PixelWidth) * float64(st.Width) / float64(origW)))
+					if scaled < st.Width {
+						scaled = st.Width
+					}
+					st.PixelWidth = scaled
+				}
+				if clampedH {
+					scaled := int(math.Round(float64(st.PixelHeight) * float64(st.Height) / float64(origH)))
+					if scaled < st.Height {
+						scaled = st.Height
+					}
+					st.PixelHeight = scaled
+				}
 			}
 		}
 	}
@@ -150,6 +171,9 @@ func (s *colabOneWindowStateStore) RecordLive(key string, st mygo.WindowState) e
 		_, _ = s.loadLocked()
 	}
 	prev, hadPrev := s.states[key]
+	if (st.Maximized || st.FullScreen) && !hadPrev && key == "main" {
+		return nil
+	}
 	merged := st
 	if (st.Maximized || st.FullScreen) && hadPrev {
 		merged = prev

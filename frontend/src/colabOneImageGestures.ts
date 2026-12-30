@@ -358,6 +358,7 @@ export function resolveColabOneDoubleTapZoom(
 
 export interface ColabOneStageGestureControllerOptions {
   getStageRect: () => DOMRect | null;
+  getContentRect?: () => DOMRect | null;
   getImageSize: () => { width: number; height: number };
   canZoom: () => boolean;
   canSwipe: () => boolean;
@@ -495,12 +496,17 @@ export function createColabOneStageGestureController(
   }
 
   function getViewportMetrics() {
-    const rect = options.getStageRect();
+    const stageRect = options.getStageRect();
+    const contentRect = options.getContentRect?.() ?? stageRect;
     const imgSize = options.getImageSize();
-    const viewportWidth = rect?.width || 640;
-    const viewportHeight = rect?.height || 480;
-    const centerX = rect ? rect.left + rect.width / 2 : viewportWidth / 2;
-    const centerY = rect ? rect.top + rect.height / 2 : viewportHeight / 2;
+    const viewportWidth = contentRect?.width || stageRect?.width || 640;
+    const viewportHeight = contentRect?.height || stageRect?.height || 480;
+    const centerX = contentRect
+      ? contentRect.left + contentRect.width / 2
+      : viewportWidth / 2;
+    const centerY = contentRect
+      ? contentRect.top + contentRect.height / 2
+      : viewportHeight / 2;
     return {
       viewportWidth,
       viewportHeight,
@@ -558,11 +564,7 @@ export function createColabOneStageGestureController(
     focalClientPoint?: { x: number; y: number },
   ) {
     clearSlideEnterTimers();
-    const clampedZoom = clamp(
-      minZoom,
-      Math.round(next * 100) / 100,
-      maxZoom,
-    );
+    const clampedZoom = clamp(minZoom, roundZoom(next), maxZoom);
     if (clampedZoom <= 1) {
       zoom.value = clampedZoom;
       panX.value = 0;
@@ -691,16 +693,17 @@ export function createColabOneStageGestureController(
   function onWheel(event: WheelEvent) {
     if (!options.canZoom()) return;
     if (event.deltaY === 0) return;
-    let delta: number;
+    let nextZoom: number;
     if (event.deltaMode === 0) {
-      const factor = event.ctrlKey ? 0.008 : 0.0025;
-      const scaled = -event.deltaY * factor;
-      const mag = Math.max(0.04, Math.min(zoomStep * 1.6, Math.abs(scaled)));
-      delta = scaled >= 0 ? mag : -mag;
+      const sensitivity = event.ctrlKey ? 0.008 : 0.0025;
+      const exponent = clamp(-0.35, -event.deltaY * sensitivity, 0.35);
+      nextZoom = zoom.value * Math.exp(exponent);
     } else {
-      delta = event.deltaY < 0 ? zoomStep : -zoomStep;
+      const stepFactor = 1 + zoomStep;
+      nextZoom =
+        event.deltaY < 0 ? zoom.value * stepFactor : zoom.value / stepFactor;
     }
-    setZoomLevel(zoom.value + delta, { x: event.clientX, y: event.clientY });
+    setZoomLevel(nextZoom, { x: event.clientX, y: event.clientY });
   }
 
   function onDblClick(event: MouseEvent) {

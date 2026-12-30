@@ -907,7 +907,12 @@ export function buildColabOneCuChartLayout(options: {
   // Re-snap if floor+ceil expanded tick count above 6 so ticks stay on clean yStep multiples.
   if (Math.round((yMax - yMin) / yStep) > 6) {
     yStep = niceColabOneAxisStep(yMax - yMin, 4);
-    yMin = metric === "balance" ? Math.max(0, Math.floor(yMin / yStep) * yStep) : 0;
+    yMin =
+      metric === "balance"
+        ? yMin >= 0
+          ? Math.max(0, Math.floor(yMin / yStep) * yStep)
+          : Math.floor(yMin / yStep) * yStep
+        : 0;
     yMax = Math.ceil(yMax / yStep) * yStep;
   }
 

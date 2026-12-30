@@ -1634,11 +1634,49 @@ func (w *ColabOneWebConsole) revokeWorkflowShareForRequest(shareID string, r *ht
 		return w.workflowSharesStateForRequest(r), errors.New("未找到对应的工作流分享链接")
 	}
 	now := w.now()
+	w.ensureShareGPULifecycleLocked()
 	changed := false
 	if rec.RevokedAt == 0 {
 		rec.RevokedAt = now.Unix()
-		w.workflowShares[shareID] = rec
 		changed = true
+	}
+	hasActiveResources := w.shareHasGPULocked(shareID)
+	if !hasActiveResources {
+		_, hasActiveResources = w.shareGPUStartLocked(shareID)
+	}
+	if !hasActiveResources && (w.shareActiveTaskCounts[shareID] > 0 || w.shareCommandInflight[shareID] > 0 || w.shareRecoveredCommands[shareID]) {
+		hasActiveResources = true
+	}
+	if !hasActiveResources {
+		for _, task := range w.shareTasks {
+			if task.ShareID == shareID && task.FinishedAt == 0 {
+				hasActiveResources = true
+				break
+			}
+		}
+	}
+	if !hasActiveResources {
+		for _, reqEntry := range w.shareFashionModelRequests {
+			if reqEntry.ShareID == shareID {
+				hasActiveResources = true
+				break
+			}
+		}
+	}
+	if !hasActiveResources {
+		for _, cmdEntry := range w.shareCommandContexts {
+			if cmdEntry.shareID == shareID {
+				hasActiveResources = true
+				break
+			}
+		}
+	}
+	if hasActiveResources && !rec.StopGPURequested {
+		rec.StopGPURequested = true
+		changed = true
+	}
+	if changed {
+		w.workflowShares[shareID] = rec
 	}
 	purgedSessions := w.purgeShareSessionsForShareLocked(shareID)
 	w.mu.Unlock()
@@ -1658,6 +1696,14 @@ func (w *ColabOneWebConsole) revokeWorkflowShareForRequest(shareID string, r *ht
 		return desktopState, err
 	}
 	w.workflowShareOpMu.Unlock()
+
+	w.cancelShareCommandRequests(shareID, true)
+	w.cancelShareFashionModelRequests(shareID, true)
+	if hasActiveResources && w.opts.CallBridge != nil {
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), 30*time.Second)
+		_, _, _ = w.stopShareActiveResources(stopCtx, shareID, true, false, true, "分享已撤销，正在停止关联任务与释放 GPU 实例")
+		cancelStop()
+	}
 
 	w.logActivity(fmt.Sprintf("已撤销工作流分享链接 %s 并注销关联访客会话", shareID), "info")
 	w.appendWorkflowShareAuditLog(shareID, ColabOneWorkflowShareAuditEntry{
@@ -3458,18 +3504,19 @@ func (w *ColabOneWebConsole) handleWorkflowShareSwitch(rw http.ResponseWriter, r
 	http.Redirect(rw, r, WorkflowShareRoutePath, http.StatusSeeOther)
 }
 
-// LookupShareExternalAPIPolicy reports whether an active (non-revoked, non-paused, non-expired)
+// LookupShareExternalAPIPolicy reports whether an active (non-revoked, non-paused)
 // share permits external API usage and host-configured API key fallback for background relay workers.
+// Link expiry only blocks new guest activations (matching handleShareSnapshot and handleShareCommand),
+// while revocation and pausing terminate access immediately.
 func (w *ColabOneWebConsole) LookupShareExternalAPIPolicy(shareID string) (allowExternalAPI bool, allowHostAPIKeys bool, exists bool) {
 	sid := strings.TrimSpace(shareID)
 	if sid == "" {
 		return false, false, false
 	}
-	nowUnix := w.now().Unix()
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	rec, ok := w.workflowShares[sid]
-	if !ok || rec.RevokedAt > 0 || rec.Paused || (rec.ExpiresAt > 0 && nowUnix >= rec.ExpiresAt) {
+	if !ok || rec.RevokedAt > 0 || rec.DeleteRequested || rec.Paused {
 		return false, false, false
 	}
 	return rec.AllowExternalAPI, rec.AllowExternalAPI && rec.AllowHostAPIKeys, true
@@ -4021,10 +4068,10 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	}
 	prefix := prefixBuf[:prefixN]
 
-	bodyLimit := normalLimit
+	peekAction := peekCommandAction(prefix)
+	bodyLimit, requiresUploadSlot := shareCommandBodyLimit(peekAction, normalLimit, mediaLimit)
 	var releaseUploadSlot func()
-	if isShareMediaUploadCommand(peekCommandAction(prefix)) {
-		bodyLimit = mediaLimit
+	if requiresUploadSlot || (peekAction == "short_drama.create" && r.ContentLength > normalLimit) {
 		var acquired bool
 		releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
 		if !acquired {
@@ -4059,9 +4106,20 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	}
 
 	action := strings.TrimSpace(req.Action)
-	if cr.n > normalLimit && !isShareMediaUploadCommand(action) {
+	allowedLimit, _ := shareCommandBodyLimit(action, normalLimit, mediaLimit)
+	if cr.n > allowedLimit {
 		writeJSONError(rw, http.StatusRequestEntityTooLarge, "请求体超出限制")
 		return
+	}
+	if action == "short_drama.create" && cr.n > normalLimit && releaseUploadSlot == nil {
+		var acquired bool
+		releaseUploadSlot, acquired = w.acquireShareUploadSlot(r.Context())
+		if !acquired {
+			rw.Header().Set("Retry-After", "2")
+			writeJSONError(rw, http.StatusTooManyRequests, "当前上传任务较多，请稍后再试")
+			return
+		}
+		defer releaseUploadSlot()
 	}
 	if action == "" {
 		writeJSONError(rw, http.StatusBadRequest, "缺少命令名称")
@@ -4245,6 +4303,10 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		return
 
 	case "comfyui.input.upload":
+		if status, msg := checkShareGPUAllowed(rec, false, false); status != 0 {
+			writeJSONError(rw, status, msg)
+			return
+		}
 		uploadEP := ""
 		if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
 			uploadEP = w.shareDedicatedOwnedEndpoint(shareID)
@@ -4338,9 +4400,28 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		if rawOverrides, hasOv := cleanPayload["overrides"]; hasOv && rawOverrides != nil {
 			if ovMap, ok := rawOverrides.(map[string]any); ok {
+				rawEpisodeVal, hasEpisodeKey := ovMap["pipeline.episode_json"]
+				rawEpisodeJSON := shareAsString(rawEpisodeVal)
+				hasNonStringEpisode := hasEpisodeKey && rawEpisodeVal != nil && rawEpisodeJSON == ""
+				if _, isStr := rawEpisodeVal.(string); isStr {
+					hasNonStringEpisode = false
+				}
 				if wfID == "short-drama-h3" {
-					if !w.ownsDramaReferences(shareID, shareAsString(ovMap["pipeline.episode_json"])) {
+					if hasNonStringEpisode || !w.ownsDramaReferences(shareID, rawEpisodeJSON) {
 						writeJSONError(rw, http.StatusForbidden, "短剧引用的素材已失效或未获授权")
+						return
+					}
+				} else if wfID == "anime-drama-2d" &&
+					(hasNonStringEpisode ||
+						strings.TrimSpace(rawEpisodeJSON) != "" ||
+						strings.EqualFold(strings.TrimSpace(shareAsString(ovMap["pipeline.work_mode"])), "storyboard")) {
+					if hasNonStringEpisode || !w.ownsAnimeEpisodeReferences(shareID, rawEpisodeJSON) {
+						writeJSONError(rw, http.StatusForbidden, "动漫分镜引用的素材已失效或未获授权")
+						return
+					}
+				} else if hasNonStringEpisode || strings.TrimSpace(rawEpisodeJSON) != "" {
+					if hasNonStringEpisode || !w.ownsEpisodeJSONInputIDTokens(shareID, rawEpisodeJSON) {
+						writeJSONError(rw, http.StatusForbidden, "分镜引用的素材已失效或未获授权")
 						return
 					}
 				}
@@ -5020,7 +5101,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, status, msg)
 			return
 		}
-		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "", isAPI)
+		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "anime-drama-2d", "", isAPI)
 		if err != nil {
 			writeBridgeErr(err)
 			return
@@ -5096,16 +5177,26 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 	case "audio.library.list", "audio.library.save", "audio.library.update",
 		"audio.library.delete", "audio.library.asset", "audio.library.import_output",
 		"audio.library.apply_to_anime_cast":
+		if !allowsAudioExtract && !allowsAnime && !allowsDH {
+			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权音频素材库")
+			return
+		}
 		if action == "audio.library.apply_to_anime_cast" && !allowsAnime {
 			writeJSONError(rw, http.StatusForbidden, "当前分享链接未授权 2D 动漫 / 漫剧工坊")
 			return
 		}
+		importEP := ""
 		if action == "audio.library.import_output" {
 			outID := strings.TrimSpace(shareAsString(payload["output_id"]))
 			rawInline := strings.TrimSpace(shareAsString(payload["data"]))
-			if rawInline == "" && (outID == "" || !w.ownsOutputForShare(shareID, outID)) {
-				writeJSONError(rw, http.StatusForbidden, "无权导入该音频输出")
-				return
+			if rawInline == "" {
+				if status, msg := w.requireShareLiveOutput(r.Context(), shareID, outID); status != 0 {
+					writeJSONError(rw, status, msg)
+					return
+				}
+				if effectiveWorkflowShareGPUMode(rec) == WorkflowShareGPUModeDedicated {
+					importEP = w.shareDedicatedOwnedEndpoint(shareID)
+				}
 			}
 		}
 		if (action == "audio.library.save" || action == "audio.library.import_output") && releaseUploadSlot == nil {
@@ -5122,6 +5213,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		delete(scoped, "delete_drive")
 		scoped["_share_id"] = shareID
 		scoped["_forbid_loopback"] = forbidLoopback
+		attachShareEndpoint(scoped, importEP)
 		res, err := w.opts.CallBridge(r.Context(), action, scoped)
 		if err != nil {
 			writeBridgeErr(err)
@@ -5227,7 +5319,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, status, msg)
 			return
 		}
-		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "", false)
+		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "audio-extract-studio", "", false)
 		if err != nil {
 			writeBridgeErr(err)
 			return
@@ -5327,7 +5419,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, status, msg)
 			return
 		}
-		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "", isAPI)
+		requestCtx, taskID, err := w.beginShareFashionModelTask(r.Context(), shareID, "fashion-tryon-h3", "", isAPI)
 		if err != nil {
 			writeBridgeErr(err)
 			return
@@ -5685,6 +5777,12 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			writeJSONError(rw, http.StatusConflict, "已有云端算力启动请求正在确认，请稍候")
 			return
 		}
+		if w.shareHasGPULocked(shareID) {
+			w.mu.Unlock()
+			w.workflowShareOpMu.Unlock()
+			writeJSONError(rw, http.StatusConflict, "当前分享已绑定运行中的云端算力实例")
+			return
+		}
 		if !stringSliceContains(effectiveWorkflowShareAllowedGPUs(cur.AllowedGPUs), chosenGPU) || (releaseMode == "never" && cur.CULimit <= 0) {
 			w.mu.Unlock()
 			w.workflowShareOpMu.Unlock()
@@ -5733,6 +5831,7 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 		}
 		policyCtx, cancelPolicy := context.WithTimeout(context.Background(), 15*time.Second)
 		policyErr := w.syncSharePendingPolicy(policyCtx, shareID)
+		cancelPolicy()
 		if policyErr != nil {
 			w.mu.Lock()
 			if current, exists := w.workflowShares[shareID]; exists {
@@ -5741,10 +5840,9 @@ func (w *ColabOneWebConsole) handleShareCommand(rw http.ResponseWriter, r *http.
 			}
 			w.mu.Unlock()
 			_ = w.persistWorkflowShares()
-			_, _, _ = w.stopShareActiveResources(policyCtx, shareID, true, true, true, "启动后的分享配额保护未确认，正在停止算力")
-		}
-		cancelPolicy()
-		if policyErr != nil {
+			stopCtx, cancelStop := context.WithTimeout(context.Background(), 15*time.Second)
+			_, _, _ = w.stopShareActiveResources(stopCtx, shareID, true, true, true, "启动后的分享配额保护未确认，正在停止算力")
+			cancelStop()
 			writeBridgeErr(policyErr)
 			return
 		}
@@ -6525,29 +6623,139 @@ func (w *ColabOneWebConsole) handleHostWorkflowShareDelete(rw http.ResponseWrite
 	writeJSON(rw, http.StatusOK, state)
 }
 
+func (w *ColabOneWebConsole) ownsEpisodeMediaRef(shareID, ref string) bool {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || strings.HasPrefix(ref, "input:") {
+		return true
+	}
+	if !strings.HasPrefix(ref, "input_id:") {
+		return false
+	}
+	id := strings.TrimSpace(strings.TrimPrefix(ref, "input_id:"))
+	return id != "" && w.ownsInputForShare(shareID, id)
+}
+
+func (w *ColabOneWebConsole) ownsEpisodeJSONInputIDTokens(shareID, raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	var tree any
+	if json.Unmarshal([]byte(raw), &tree) != nil {
+		return false
+	}
+	var walk func(node any) bool
+	walk = func(node any) bool {
+		switch v := node.(type) {
+		case string:
+			trimmed := strings.TrimSpace(v)
+			if len(trimmed) >= len("input_id:") && strings.EqualFold(trimmed[:len("input_id:")], "input_id:") {
+				id := strings.TrimSpace(trimmed[len("input_id:"):])
+				return id != "" && w.ownsInputForShare(shareID, id)
+			}
+			return true
+		case []any:
+			for _, item := range v {
+				if !walk(item) {
+					return false
+				}
+			}
+			return true
+		case map[string]any:
+			for _, val := range v {
+				if !walk(val) {
+					return false
+				}
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	return walk(tree)
+}
+
 // Check direct media IDs beyond the ordinary 32 request slots as well.
 func (w *ColabOneWebConsole) ownsDramaReferences(shareID, raw string) bool {
 	var episode struct {
 		Shots []struct {
-			Frame string   `json:"start_keyframe"`
-			End   string   `json:"end_keyframe"`
-			Scene string   `json:"scene_image"`
-			Cast  []string `json:"cast_images"`
+			Frame        string   `json:"start_keyframe"`
+			End          string   `json:"end_keyframe"`
+			Scene        string   `json:"scene_image"`
+			Cast         []string `json:"cast_images"`
+			MotionSheets []string `json:"motion_sheets"`
 		} `json:"shots"`
+		Subtitles *struct {
+			Style struct {
+				CustomFont string `json:"custom_font"`
+			} `json:"style"`
+		} `json:"subtitles"`
 	}
 	if json.Unmarshal([]byte(raw), &episode) != nil || len(episode.Shots) == 0 {
 		return false
 	}
 	for _, shot := range episode.Shots {
-		for _, ref := range append(shot.Cast, shot.Frame, shot.End, shot.Scene) {
-			ref = strings.TrimSpace(ref)
-			if ref == "" || strings.HasPrefix(ref, "input:") {
-				continue
-			}
-			if !strings.HasPrefix(ref, "input_id:") || !w.ownsInputForShare(shareID, strings.TrimPrefix(ref, "input_id:")) {
+		refs := make([]string, 0, len(shot.Cast)+len(shot.MotionSheets)+3)
+		refs = append(refs, shot.Cast...)
+		refs = append(refs, shot.MotionSheets...)
+		refs = append(refs, shot.Frame, shot.End, shot.Scene)
+		for _, ref := range refs {
+			if !w.ownsEpisodeMediaRef(shareID, ref) {
 				return false
 			}
 		}
 	}
-	return true
+	if episode.Subtitles != nil && !w.ownsEpisodeMediaRef(shareID, episode.Subtitles.Style.CustomFont) {
+		return false
+	}
+	return w.ownsEpisodeJSONInputIDTokens(shareID, raw)
+}
+
+// Validate all storyboard media references in an anime-drama-2d episode JSON payload.
+func (w *ColabOneWebConsole) ownsAnimeEpisodeReferences(shareID, raw string) bool {
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	var episode struct {
+		Scenes []struct {
+			LocationImage string `json:"location_image"`
+			BGMAudio      string `json:"bgm_audio"`
+		} `json:"scenes"`
+		Shots []struct {
+			StartKeyframe  string   `json:"start_keyframe"`
+			EndKeyframe    string   `json:"end_keyframe"`
+			SceneImage     string   `json:"scene_image"`
+			CustomSFXAudio string   `json:"custom_sfx_audio"`
+			CastImages     []string `json:"cast_images"`
+			Dialogues      []struct {
+				VoiceRefAudio   string `json:"voice_ref_audio"`
+				EmotionRefAudio string `json:"emotion_ref_audio"`
+			} `json:"dialogues"`
+		} `json:"shots"`
+	}
+	if json.Unmarshal([]byte(raw), &episode) != nil {
+		return false
+	}
+	for _, scene := range episode.Scenes {
+		if !w.ownsEpisodeMediaRef(shareID, scene.LocationImage) ||
+			!w.ownsEpisodeMediaRef(shareID, scene.BGMAudio) {
+			return false
+		}
+	}
+	for _, shot := range episode.Shots {
+		refs := make([]string, 0, len(shot.CastImages)+4)
+		refs = append(refs, shot.CastImages...)
+		refs = append(refs, shot.StartKeyframe, shot.EndKeyframe, shot.SceneImage, shot.CustomSFXAudio)
+		for _, ref := range refs {
+			if !w.ownsEpisodeMediaRef(shareID, ref) {
+				return false
+			}
+		}
+		for _, dlg := range shot.Dialogues {
+			if !w.ownsEpisodeMediaRef(shareID, dlg.VoiceRefAudio) ||
+				!w.ownsEpisodeMediaRef(shareID, dlg.EmotionRefAudio) {
+				return false
+			}
+		}
+	}
+	return w.ownsEpisodeJSONInputIDTokens(shareID, raw)
 }

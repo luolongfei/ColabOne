@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -550,5 +551,88 @@ func TestLocalAPIOutputVideoLimitAndDramaMetadataRoundTrip(t *testing.T) {
 	}
 	if ep, ok := asInt(m["drama_episode"]); !ok || ep != 4 {
 		t.Fatalf("expected drama_episode=4, got %#v", m["drama_episode"])
+	}
+}
+
+func TestLocalAPIOutputLargeVideoExportsViaResumableUpload(t *testing.T) {
+	// 8 MiB + 128 KiB MP4 video (> 8 MiB resumable threshold) must stream in chunks via
+	// uploadType=resumable without failing the 64 MiB image cap or buffering via multipart.
+	const videoSize = 8*1024*1024 + 128*1024
+	videoPayload := make([]byte, videoSize)
+	copy(videoPayload[:8], []byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p'})
+	for i := 8; i < videoSize; i++ {
+		videoPayload[i] = byte((i*17 + 3) & 0xff)
+	}
+
+	var mu sync.Mutex
+	var initCalled bool
+	var putChunks int
+	var assembled bytes.Buffer
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/files") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"files":[{"id":"folder-outputs"}]}`))
+			return
+		}
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/upload/") && r.URL.Query().Get("uploadType") == "resumable" {
+			initCalled = true
+			w.Header().Set("Location", "/upload/drive/v3/files?uploadType=resumable&upload_id=sess-123")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Method == http.MethodPut && r.URL.Query().Get("upload_id") == "sess-123" {
+			putChunks++
+			body, _ := io.ReadAll(r.Body)
+			assembled.Write(body)
+			if assembled.Len() < videoSize {
+				w.WriteHeader(http.StatusPermanentRedirect) // 308 Resume Incomplete
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"drive-resumable-fid-1","webViewLink":"https://drive.google.com/file/d/drive-resumable-fid-1/view"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	c, _, vault := newLiveStudioTestController(t, nil)
+	c.driveAPIBaseURL = srv.URL + "/drive/v3"
+	c.driveHTTPClient = srv.Client()
+	c.auth.(*mockAuth).driveScope = true
+	_ = vault.Set("colab", map[string]any{"token": "tok-resumable"})
+	_ = vault.Set("google_profile", map[string]any{"sub": "sub-resumable"})
+
+	rec, err := c.saveLocalAPIOutput(ColabOneLocalAPIOutputRecord{
+		WorkflowID: "short-drama-h3",
+		Kind:       "video",
+		Filename:   "episode_01.mp4",
+		Extension:  "mp4",
+		Mime:       "video/mp4",
+	}, videoPayload)
+	if err != nil {
+		t.Fatalf("saveLocalAPIOutput mp4 failed: %v", err)
+	}
+
+	res, err := c.exportLocalAPIOutputToDrive(context.Background(), rec.ID)
+	if err != nil {
+		t.Fatalf("resumable exportLocalAPIOutputToDrive failed: %v", err)
+	}
+	if asString(res["drive_file_id"]) != "drive-resumable-fid-1" {
+		t.Fatalf("unexpected drive_file_id: %#v", res)
+	}
+	mu.Lock()
+	gotInit := initCalled
+	gotChunks := putChunks
+	gotBytes := assembled.Bytes()
+	mu.Unlock()
+	if !gotInit || gotChunks != 2 {
+		t.Fatalf("expected resumable init + 2 PUT chunks, got init=%v chunks=%d", gotInit, gotChunks)
+	}
+	if !bytes.Equal(gotBytes, videoPayload) {
+		t.Fatalf("resumable uploaded payload mismatch: len=%d want=%d", len(gotBytes), len(videoPayload))
 	}
 }

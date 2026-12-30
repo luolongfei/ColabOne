@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"math"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,8 +24,9 @@ import (
 )
 
 const (
-	colabOneGoHandRefineCropSide = 1024
-	colabOneGoHandRefineMaxHands = 2
+	colabOneGoHandRefineCropSide     = 1024
+	colabOneGoHandRefineMaxHands     = 2
+	colabOneHandRefineRelayMaxQueued = 2048
 )
 
 type colabOneHandAuditHand struct {
@@ -949,11 +951,12 @@ func scaleColabOneHandAuditMeta(meta *colabOneHandAuditMeta, imgW, imgH int) *co
 	return &scaled
 }
 
-func (c *ColabOneController) findOutputRecordAndAuditMeta(outputID string) (map[string]any, *colabOneHandAuditMeta) {
+func (c *ColabOneController) findOutputRecordAndAuditMeta(outputID string) (map[string]any, *colabOneHandAuditMeta, string) {
 	cleanID := strings.ToLower(strings.TrimSpace(outputID))
 	c.mu.Lock()
 	outputs := asAnySlice(c.data["comfy_outputs"])
 	var found map[string]any
+	ownerEP := ""
 	for _, raw := range outputs {
 		item := asMap(raw)
 		if item == nil {
@@ -961,7 +964,35 @@ func (c *ColabOneController) findOutputRecordAndAuditMeta(outputID string) (map[
 		}
 		if strings.EqualFold(strings.TrimSpace(asString(item["id"])), cleanID) {
 			found = deepCopyMap(item)
+			ownerEP = asTrimmedString(asMap(c.data["runtime"])["id"])
 			break
+		}
+	}
+	if found == nil && len(c.instanceStates) > 0 {
+		eps := make([]string, 0, len(c.instanceStates))
+		for ep := range c.instanceStates {
+			eps = append(eps, ep)
+		}
+		sort.Strings(eps)
+		for _, ep := range eps {
+			st := c.instanceStates[ep]
+			if st == nil {
+				continue
+			}
+			for _, raw := range st.ComfyOutputs {
+				item := asMap(raw)
+				if item == nil {
+					continue
+				}
+				if strings.EqualFold(strings.TrimSpace(asString(item["id"])), cleanID) {
+					found = deepCopyMap(item)
+					ownerEP = ep
+					break
+				}
+			}
+			if found != nil {
+				break
+			}
 		}
 	}
 	if found == nil && c.driveOutputs != nil {
@@ -989,19 +1020,30 @@ func (c *ColabOneController) findOutputRecordAndAuditMeta(outputID string) (map[
 		c.localOutputsMu.Unlock()
 	}
 	if found == nil {
-		return nil, nil
+		return nil, nil, ""
 	}
-	return found, parseColabOneHandAuditMeta(found["hand_audit"])
+	return found, parseColabOneHandAuditMeta(found["hand_audit"]), ownerEP
 }
 
-func (c *ColabOneController) tryRemoteCPUInspectHands(ctx context.Context, imgBytes []byte, audience string) *colabOneHandAuditMeta {
+func (c *ColabOneController) tryRemoteCPUInspectHands(ctx context.Context, imgBytes []byte, audience, endpoint string) *colabOneHandAuditMeta {
 	if len(imgBytes) == 0 || len(imgBytes) > 20*1024*1024 {
 		return nil
 	}
+	targetEP := strings.TrimSpace(endpoint)
 	c.mu.Lock()
-	rt := asMap(c.data["runtime"])
-	rtState := asString(rt["state"])
-	ep := asString(rt["id"])
+	rtState := ""
+	ep := ""
+	if targetEP != "" {
+		if st := c.instanceStates[targetEP]; st != nil && asString(asMap(st.Runtime)["state"]) == "ready" {
+			rtState = "ready"
+			ep = targetEP
+		}
+	}
+	if rtState != "ready" {
+		rt := asMap(c.data["runtime"])
+		rtState = asString(rt["state"])
+		ep = asString(rt["id"])
+	}
 	c.mu.Unlock()
 	if rtState != "ready" || strings.TrimSpace(ep) == "" {
 		return nil
@@ -1055,16 +1097,36 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 	if progressCb != nil {
 		progressCb(0.08, "正在读取原成片图像...")
 	}
-	var imgBuf bytes.Buffer
-	mediaMeta, err := c.StreamOutputMediaToWriter(ctx, cleanID, &imgBuf, ColabOneOutputMediaOptions{
+	outRec, auditMeta, ownerEP := c.findOutputRecordAndAuditMeta(cleanID)
+	mediaOpts := ColabOneOutputMediaOptions{
+		RuntimeOnly:   shareID != "",
 		AllowLocalAPI: true,
-	})
+		Endpoint:      ownerEP,
+	}
+	preMeta, metaErr := c.ResolveOutputMediaMetaWithOptions(ctx, cleanID, mediaOpts)
+	if metaErr != nil {
+		return nil, 0, fmt.Errorf("读取待精修成片失败：%w", metaErr)
+	}
+	if preMeta == nil || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(preMeta.Mime)), "image/") {
+		return nil, 0, errors.New("仅支持对图像成片执行手部精修")
+	}
+	if preMeta.Size <= 0 || preMeta.Size > colabOneFashionModelMaxImageBytes {
+		return nil, 0, errors.New("待精修图像为空或超过 24 MB 上限")
+	}
+	imgBuf := &colabOneBoundedBufferWriter{
+		maxBytes: colabOneFashionModelMaxImageBytes,
+		errLimit: errors.New("待精修图像超过 24 MB 上限"),
+	}
+	mediaMeta, err := c.StreamOutputMediaToWriter(ctx, cleanID, imgBuf, mediaOpts)
 	if err != nil {
 		return nil, 0, fmt.Errorf("读取待精修成片失败：%w", err)
 	}
-	origBytes := imgBuf.Bytes()
+	origBytes := imgBuf.buf.Bytes()
 	if len(origBytes) == 0 {
 		return nil, 0, errors.New("待精修图像数据为空")
+	}
+	if _, valErr := validateFashionImageBytes(origBytes); valErr != nil {
+		return nil, 0, fmt.Errorf("待精修图像校验失败：%w", valErr)
 	}
 	srcImg, _, decErr := image.Decode(bytes.NewReader(origBytes))
 	if decErr != nil {
@@ -1076,7 +1138,6 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 		return nil, 0, errors.New("图像分辨率过低，无法进行手部精修")
 	}
 
-	outRec, auditMeta := c.findOutputRecordAndAuditMeta(cleanID)
 	effectiveAudience := strings.ToLower(strings.TrimSpace(audienceHint))
 	if (effectiveAudience == "" || effectiveAudience == "auto") && auditMeta != nil && auditMeta.Audience != "" {
 		effectiveAudience = auditMeta.Audience
@@ -1091,7 +1152,7 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 		if progressCb != nil {
 			progressCb(0.15, "正在通过 MediaPipe 定位人脸与手部坐标...")
 		}
-		if remoteAudit := c.tryRemoteCPUInspectHands(ctx, origBytes, effectiveAudience); remoteAudit != nil && len(remoteAudit.Hands) > 0 {
+		if remoteAudit := c.tryRemoteCPUInspectHands(ctx, origBytes, effectiveAudience, ownerEP); remoteAudit != nil && len(remoteAudit.Hands) > 0 {
 			auditMeta = remoteAudit
 			if (effectiveAudience == "" || effectiveAudience == "auto") && remoteAudit.Audience != "" {
 				effectiveAudience = remoteAudit.Audience
@@ -1355,7 +1416,7 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 	c.linkOutputToProvenanceGroup(saved.ID, recTaskID, cleanID)
 	c.updateTaskHandRefinerProvenance(recTaskID, cleanID, "api_"+pid)
 	if replaceSource {
-		c.cleanupSupersededHandRefineSource(ctx, cleanID)
+		c.cleanupSupersededHandRefineSource(ctx, cleanID, ownerEP)
 	}
 	return saved, refinedHandsCount, nil
 }
@@ -1363,7 +1424,7 @@ func (c *ColabOneController) refineOutputHandsWithAPI(
 // cleanupSupersededHandRefineSource removes the pre-refinement unrefined source output after
 // a third-party API relay hand refinement has durably saved its replacement, so only the
 // refined artifact remains on disk, in snapshots, and (best-effort) on the remote runtime.
-func (c *ColabOneController) cleanupSupersededHandRefineSource(ctx context.Context, sourceOutputID string) {
+func (c *ColabOneController) cleanupSupersededHandRefineSource(ctx context.Context, sourceOutputID, endpoint string) {
 	cleanID := strings.ToLower(strings.TrimSpace(sourceOutputID))
 	if !reHex32ID.MatchString(cleanID) {
 		return
@@ -1375,13 +1436,37 @@ func (c *ColabOneController) cleanupSupersededHandRefineSource(ctx context.Conte
 	c.pruneOutputFromSnapshot(cleanID)
 	c.removeDriveOutputRecord(cleanID)
 
+	targetEP := strings.TrimSpace(endpoint)
+	delEP := ""
+	gpuReady := false
 	c.mu.Lock()
-	gpuReady := asString(asMap(c.data["runtime"])["state"]) == "ready"
+	activeRT := asMap(c.data["runtime"])
+	activeEP := asTrimmedString(activeRT["id"])
+	if targetEP != "" && targetEP != activeEP {
+		if st := c.instanceStates[targetEP]; st != nil {
+			if len(st.ComfyOutputs) > 0 {
+				kept := make([]any, 0, len(st.ComfyOutputs))
+				for _, raw := range st.ComfyOutputs {
+					if strings.EqualFold(strings.TrimSpace(asString(asMap(raw)["id"])), cleanID) {
+						continue
+					}
+					kept = append(kept, raw)
+				}
+				st.ComfyOutputs = kept
+			}
+			if asString(asMap(st.Runtime)["state"]) == "ready" {
+				gpuReady = true
+				delEP = targetEP
+			}
+		}
+	} else {
+		gpuReady = asString(activeRT["state"]) == "ready"
+	}
 	c.mu.Unlock()
 	if gpuReady && c.provider != nil {
 		delCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		_, _ = c.remote(delCtx, "DELETE", "comfyui/outputs/"+cleanID, nil, "", 15*time.Second)
+		_, _ = c.remote(delCtx, "DELETE", "comfyui/outputs/"+cleanID, nil, delEP, 15*time.Second)
 	}
 }
 
@@ -1546,6 +1631,8 @@ func (c *ColabOneController) triggerBackgroundAPIHandRefineRelay(items []colabOn
 	}
 
 	startWorker := false
+	addedKeys := make([]string, 0, len(filtered))
+	addedItems := make([]colabOneHandRefineRelayItem, 0, len(filtered))
 	c.handRefineRelayMu.Lock()
 	if c.accountGen.Load() != accountGen {
 		c.handRefineRelayMu.Unlock()
@@ -1554,6 +1641,25 @@ func (c *ColabOneController) triggerBackgroundAPIHandRefineRelay(items []colabOn
 	if c.handRefineRelayQueued == nil {
 		c.handRefineRelayQueued = make(map[string]bool)
 	}
+	if len(c.handRefineRelayQueued)+len(filtered) > colabOneHandRefineRelayMaxQueued {
+		inQueue := make(map[string]bool, len(c.handRefineRelayQueue))
+		for _, qi := range c.handRefineRelayQueue {
+			inQueue[fmt.Sprintf("%d|%s|%s|%s", qi.AccountGen, qi.AccountKey, qi.ProviderID, qi.OutputID)] = true
+		}
+		evictTarget := len(c.handRefineRelayQueued) + len(filtered) - colabOneHandRefineRelayMaxQueued
+		if evictTarget > 0 {
+			evictable := make([]string, 0, len(c.handRefineRelayQueued))
+			for k := range c.handRefineRelayQueued {
+				if !inQueue[k] {
+					evictable = append(evictable, k)
+				}
+			}
+			sort.Strings(evictable)
+			for i := 0; i < len(evictable) && i < evictTarget; i++ {
+				delete(c.handRefineRelayQueued, evictable[i])
+			}
+		}
+	}
 	for _, item := range filtered {
 		qKey := fmt.Sprintf("%d|%s|%s|%s", accountGen, accountKey, item.ProviderID, item.OutputID)
 		if c.handRefineRelayQueued[qKey] {
@@ -1561,6 +1667,8 @@ func (c *ColabOneController) triggerBackgroundAPIHandRefineRelay(items []colabOn
 		}
 		c.handRefineRelayQueued[qKey] = true
 		c.handRefineRelayQueue = append(c.handRefineRelayQueue, item)
+		addedKeys = append(addedKeys, qKey)
+		addedItems = append(addedItems, item)
 	}
 	if len(c.handRefineRelayQueue) > 0 && !c.handRefineRelayActive {
 		c.handRefineRelayActive = true
@@ -1574,6 +1682,17 @@ func (c *ColabOneController) triggerBackgroundAPIHandRefineRelay(items []colabOn
 		}) {
 			c.handRefineRelayMu.Lock()
 			c.handRefineRelayActive = false
+			for _, qKey := range addedKeys {
+				delete(c.handRefineRelayQueued, qKey)
+			}
+			for _, added := range addedItems {
+				for i, qItem := range c.handRefineRelayQueue {
+					if qItem == added {
+						c.handRefineRelayQueue = append(c.handRefineRelayQueue[:i], c.handRefineRelayQueue[i+1:]...)
+						break
+					}
+				}
+			}
 			c.handRefineRelayMu.Unlock()
 		}
 	}
@@ -1591,10 +1710,16 @@ func (c *ColabOneController) runAPIHandRefineRelayWorker() {
 	}()
 
 	for {
+		c.handRefineRelayMu.Lock()
 		if (c.stop != nil && c.stop.IsSet()) || (c.rootCtx != nil && c.rootCtx.Err() != nil) {
+			c.handRefineRelayQueue = nil
+			c.handRefineRelayQueued = nil
+			c.handRefineRelayCancel = nil
+			c.handRefineRelayActive = false
+			released = true
+			c.handRefineRelayMu.Unlock()
 			return
 		}
-		c.handRefineRelayMu.Lock()
 		if len(c.handRefineRelayQueue) == 0 {
 			c.handRefineRelayCancel = nil
 			c.handRefineRelayActive = false
@@ -1626,7 +1751,7 @@ func (c *ColabOneController) runAPIHandRefineRelayWorker() {
 		relayAllowHostKeys := false
 		relayAllowLoopback := true
 		srcTID := ""
-		if srcRec, _ := c.findOutputRecordAndAuditMeta(item.OutputID); srcRec != nil {
+		if srcRec, _, _ := c.findOutputRecordAndAuditMeta(item.OutputID); srcRec != nil {
 			srcTID = asTrimmedString(srcRec["task_id"])
 		}
 		if sid, sLabel, isExt := c.lookupShareOriginForNotification(srcTID, []string{item.OutputID}); isExt {

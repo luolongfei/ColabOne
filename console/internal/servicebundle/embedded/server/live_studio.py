@@ -3097,6 +3097,8 @@ class ColabOneLiveStudioManager:
         required_disk_mib: int,
         *,
         tts_engine: str = "",
+        visual_engine: str = "",
+        personalive_enabled: bool = False,
         task: Any = None,
     ) -> int:
         """On low disk, reclaim idle ComfyUI/workflow model caches via runtime LRU reclaimer."""
@@ -3111,6 +3113,16 @@ class ColabOneLiveStudioManager:
                 clean_tts = str(tts_engine or "").strip()
                 if clean_tts:
                     keep_live.add(clean_tts)
+                active_cfg = getattr(self, "_active_session_cfg", None)
+                clean_vis = str(
+                    visual_engine or getattr(active_cfg, "visual_engine", "") or ""
+                ).strip()
+                if clean_vis:
+                    keep_live.add(clean_vis)
+                if bool(personalive_enabled) or bool(
+                    getattr(active_cfg, "personalive_enabled", False)
+                ):
+                    keep_live.add("personalive_dance")
                 reclaim_fn(
                     int(required_disk_mib) * 1024 * 1024,
                     active_keep=ColabOneDiskKeepSet(
@@ -3273,9 +3285,10 @@ class ColabOneLiveStudioManager:
                 face_dir = model / "face-parse-bisent"
                 _ensure_safe_dir(face_dir, "人脸分割模型目录")
                 script = (
-                    "import pathlib,sys,urllib.request,gdown\n"
+                    "import hashlib,pathlib,sys,urllib.request,gdown\n"
                     "root=pathlib.Path(sys.argv[1])\n"
                     "face=root/'79999_iter.pth'; resnet=root/'resnet18-5c106cde.pth'\n"
+                    "resnet_expected='5c106cde386e87d4033832f2996f5493238eda96ccf559d1d62760c4de0613f8'\n"
                     "def valid(p): return p.is_file() and p.stat().st_size>=1000000\n"
                     "if not valid(face):\n"
                     " temp=face.with_suffix('.partial')\n"
@@ -3283,15 +3296,17 @@ class ColabOneLiveStudioManager:
                     " if not result: raise RuntimeError('face parsing weight download failed')\n"
                     " if not valid(temp): raise RuntimeError('invalid face parsing weights')\n"
                     " temp.replace(face)\n"
-                    "for target,url in [(resnet,'https://download.pytorch.org/models/resnet18-5c106cde.pth'),(root/'s3fd.pth','https://www.adrianbulat.com/downloads/python-fan/s3fd-619a316812.pth')]:\n"
+                    "for target,url,expected_sha in [(resnet,'https://download.pytorch.org/models/resnet18-5c106cde.pth',resnet_expected),(root/'s3fd.pth','https://www.adrianbulat.com/downloads/python-fan/s3fd-619a316812.pth','')]:\n"
                     " if not valid(target):\n"
                     "  temp=target.with_suffix('.partial'); urllib.request.urlretrieve(url,temp)\n"
-                    "  if not valid(temp): raise RuntimeError('invalid face detector weights')\n"
+                    "  if not valid(temp):\n"
+                    "   temp.unlink(missing_ok=True); raise RuntimeError('invalid face detector weights')\n"
+                    "  if expected_sha and hashlib.sha256(temp.read_bytes()).hexdigest()!=expected_sha:\n"
+                    "   temp.unlink(missing_ok=True); raise RuntimeError('unexpected ResNet checksum')\n"
                     "  temp.replace(target)\n"
-                    "import tarfile,hashlib,torch\n"
+                    "import tarfile,torch\n"
                     "if tarfile.is_tarfile(resnet):\n"
-                    " expected='5c106cde386e87d4033832f2996f5493238eda96ccf559d1d62760c4de0613f8'\n"
-                    " if hashlib.sha256(resnet.read_bytes()).hexdigest()!=expected: raise RuntimeError('unexpected legacy ResNet checksum')\n"
+                    " if hashlib.sha256(resnet.read_bytes()).hexdigest()!=resnet_expected: raise RuntimeError('unexpected legacy ResNet checksum')\n"
                     " state=torch.load(resnet,map_location='cpu',weights_only=False)\n"
                     " temp=resnet.with_suffix('.converted'); torch.save(state,temp); temp.replace(resnet)\n"
                 )
@@ -3354,7 +3369,11 @@ class ColabOneLiveStudioManager:
         free_disk_mib = self._free_disk_mib()
         if free_disk_mib < required_disk_mib:
             free_disk_mib = self._reclaim_idle_workflow_disk(
-                required_disk_mib, tts_engine=req.tts_engine, task=task
+                required_disk_mib,
+                tts_engine=req.tts_engine,
+                visual_engine=req.visual_engine,
+                personalive_enabled=bool(req.personalive_enabled),
+                task=task,
             )
         if free_disk_mib < required_disk_mib:
             raise ValueError(
@@ -3763,14 +3782,28 @@ class ColabOneLiveStudioManager:
                         portrait_path=portrait_path,
                         avatar_dir=avatar_dir,
                     )
-                    switch_task.cancel_hook = new_visual.unload
-                    switch_task.check()
-                    new_visual.load()
-                    new_visual.render_frame(b"", state="IDLE")
                     switch_task.check()
                 finally:
                     with self.lock:
                         self._active_switch_tasks.discard(switch_task)
+
+                def _load_new_visual(
+                    vis_obj: Any = new_visual,
+                    expected_gen: int = gen,
+                ) -> None:
+                    load_task = _ColabOneSwitchTaskAdapter(self, expected_gen)
+                    load_task.cancel_hook = vis_obj.unload
+                    with self.lock:
+                        load_task.check()
+                        self._active_switch_tasks.add(load_task)
+                    try:
+                        vis_obj.load()
+                        vis_obj.render_frame(b"", state="IDLE")
+                        load_task.check()
+                    finally:
+                        with self.lock:
+                            self._active_switch_tasks.discard(load_task)
+
                 cur_encoder = getattr(app.state, "encoder", None)
                 enc_mode = getattr(cur_encoder, "mode", "jpeg") or "jpeg"
                 new_encoder = ColabOneLiveVideoEncoder(
@@ -3786,6 +3819,7 @@ class ColabOneLiveStudioManager:
                 result["visual_engine"] = new_visual
                 result["encoder"] = new_encoder
                 result["old_visual"] = old_visual
+                result["load_visual"] = _load_new_visual
 
             old_tts = getattr(app.state, "tts_engine", None)
             if candidate_cfg.tts_engine != cur_cfg.tts_engine:
@@ -3833,6 +3867,10 @@ class ColabOneLiveStudioManager:
                             free_disk_mib = self._reclaim_idle_workflow_disk(
                                 required_disk_mib,
                                 tts_engine=candidate_cfg.tts_engine,
+                                visual_engine=candidate_cfg.visual_engine,
+                                personalive_enabled=bool(
+                                    candidate_cfg.personalive_enabled
+                                ),
                             )
                         if free_disk_mib < required_disk_mib:
                             raise ValueError(
@@ -3867,6 +3905,10 @@ class ColabOneLiveStudioManager:
             with self.lock:
                 if self._stopping or not self._running or self._generation != gen:
                     raise RuntimeError("实时直播会话正在停止，切换引擎已取消")
+                prev_vram_budget = self._vram_budget
+                prev_gpu_info = dict(self._last_gpu_info) if isinstance(self._last_gpu_info, dict) else None
+                prev_loaded_vram_mib = self._last_loaded_vram_mib
+                prev_active_config = dict(self._active_config) if isinstance(self._active_config, dict) else None
                 self._active_session_cfg = candidate_cfg
                 self._vram_budget = budget
                 if isinstance(live_gpu_info, dict):
@@ -3879,6 +3921,29 @@ class ColabOneLiveStudioManager:
                     )
                     self._active_config["tts_engine"] = candidate_cfg.tts_engine
                     self._active_config["avatar_id"] = candidate_cfg.avatar_id
+
+            def _rollback_switch() -> dict[str, Any]:
+                with self.lock:
+                    if self._generation == gen:
+                        self._active_session_cfg = cur_cfg
+                        self._vram_budget = prev_vram_budget
+                        self._last_gpu_info = prev_gpu_info
+                        self._last_loaded_vram_mib = prev_loaded_vram_mib
+                        if prev_active_config is not None:
+                            self._active_config = dict(prev_active_config)
+                restored: dict[str, Any] = {}
+                if new_tts is not None:
+                    try:
+                        restored["tts_engine"] = self._build_tts_engine(
+                            cur_cfg.tts_engine,
+                            synthetic=synthetic,
+                            hf_token=hf_token,
+                        )
+                    except Exception:
+                        pass
+                return restored
+
+            result["rollback"] = _rollback_switch
             return result
         except Exception:
             for eng in (new_visual, new_tts):
@@ -4079,6 +4144,8 @@ class ColabOneLiveStudioManager:
                 free_disk_mib = self._reclaim_idle_workflow_disk(
                     required_disk_mib,
                     tts_engine=req.tts_engine,
+                    visual_engine=req.visual_engine,
+                    personalive_enabled=bool(req.personalive_enabled),
                     task=task,
                 )
             if free_disk_mib < required_disk_mib:

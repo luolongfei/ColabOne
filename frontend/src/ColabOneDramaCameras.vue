@@ -51,12 +51,18 @@ const example = computed(
     items.value.find((c) => c === recommended.value) ||
     items.value[0],
 );
+function onBankKeydown(event: KeyboardEvent) {
+  if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+  event.preventDefault();
+  event.stopPropagation();
+  emit("close");
+}
 </script>
 <template>
   <section
     class="co-camera-bank"
     aria-label="摄影技法库"
-    @keydown.esc.prevent.stop="emit('close')"
+    @keydown="onBankKeydown"
   >
     <div class="co-row co-between">
       <div class="co-row co-gap">

@@ -1187,6 +1187,13 @@ def _download_single_stream(
     if partial.is_symlink():
         raise ValueError(f"下载临时文件不能是符号链接：{partial.name}")
     partial.parent.mkdir(parents=True, exist_ok=True)
+    meta = metadata_path(partial)
+    if meta.is_symlink():
+        raise ValueError(f"下载元数据文件不能是符号链接：{meta.name}")
+    if meta.exists():
+        if partial.exists() and not partial.is_dir():
+            partial.unlink(missing_ok=True)
+        meta.unlink(missing_ok=True)
     offset = partial.stat().st_size if partial.exists() else 0
     if offset > size:
         partial.unlink()
@@ -1747,8 +1754,17 @@ class _HttpActiveFile:
             ).start()
             self.pending_chunks = deque(i for i in self.lengths if i not in finished)
         else:
+            if item.partial.is_symlink():
+                raise ValueError(f"下载临时文件不能是符号链接：{item.partial.name}")
             item.partial.parent.mkdir(parents=True, exist_ok=True)
-            if item.partial.exists() and not item.partial.is_symlink():
+            meta = metadata_path(item.partial)
+            if meta.is_symlink():
+                raise ValueError(f"下载元数据文件不能是符号链接：{meta.name}")
+            if meta.exists():
+                if item.partial.exists() and not item.partial.is_dir():
+                    item.partial.unlink(missing_ok=True)
+                meta.unlink(missing_ok=True)
+            elif item.partial.exists():
                 cur_len = item.partial.stat().st_size
                 if cur_len <= item.size:
                     self.initial_resumed = cur_len

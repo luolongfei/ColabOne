@@ -348,6 +348,8 @@ type ColabRequestHook func(msg map[string]any, reply func(payload map[string]any
 type ExecuteOptions struct {
 	Timeout          time.Duration
 	AllowStdin       bool
+	DiscardOutputs   bool
+	MaxOutputBytes   int
 	StdinHook        func(prompt string) string
 	OutputHook       func(output KernelOutput)
 	ColabRequestHook ColabRequestHook

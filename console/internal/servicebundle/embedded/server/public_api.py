@@ -316,8 +316,11 @@ def _matches_colabone_api_key(
     has_xkey = bool(x_api_key)
     if not has_auth and not has_xkey:
         return False
-    auth_ok = hmac.compare_digest(
-        authorization.encode("utf-8"), ("Bearer " + api_key).encode("utf-8")
+    scheme, sep, token = authorization.partition(" ")
+    auth_ok = (
+        sep == " "
+        and scheme.lower() == "bearer"
+        and hmac.compare_digest(token.encode("utf-8"), api_key.encode("utf-8"))
     )
     xkey_ok = hmac.compare_digest(
         x_api_key.encode("utf-8"), api_key.encode("utf-8")
@@ -391,7 +394,9 @@ def _anthropic_error_type(status_code: int, fallback: str = "api_error") -> str:
         return "invalid_request_error"
     if status_code == 404:
         return "not_found_error"
-    if status_code in (409, 429, 503):
+    if status_code == 429:
+        return "rate_limit_error"
+    if status_code in (409, 503, 529):
         return "overloaded_error"
     if fallback in (
         "invalid_request_error",
@@ -886,6 +891,9 @@ def _serialize_payload_for_tokenize(
         content = msg.get("content")
         if isinstance(content, str) and content:
             parts.append(content)
+        reasoning = msg.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning:
+            parts.append(reasoning)
         name = msg.get("name")
         if isinstance(name, str) and name:
             parts.append(name)
@@ -1852,14 +1860,19 @@ class ColabOnePublicGateway:
 
         # Bind before starting the thread: a port collision must not be mistaken for readiness.
         sock = socket.socket()
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", port))
-        self.port = sock.getsockname()[1]
-        sock.listen(128)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", port))
+            bound_port = sock.getsockname()[1]
+            sock.listen(128)
+        except BaseException:
+            sock.close()
+            raise
+        self.port = bound_port
         config = uvicorn.Config(
             create_colabone_public_app(self),
             host="127.0.0.1",
-            port=7861,
+            port=bound_port,
             access_log=False,
             log_level="warning",
             limit_concurrency=128,
@@ -7034,9 +7047,21 @@ class ColabOnePublicGateway:
                                 raw_in, allow_downward = _authoritative_prompt_tokens(
                                     usage_in, acc.get("timings")
                                 )
+                                if raw_out is None:
+                                    raw_out = acc.get("timings", {}).get("predicted_n")
                                 self._observe_real_prompt_tokens(
                                     cal_key, est_in, raw_in, allow_downward=allow_downward
                                 )
+                                if _is_context_exhausted_length_stop(
+                                    translator.finish_reason,
+                                    raw_in,
+                                    raw_out,
+                                    effective_ctx,
+                                    explicit_max_tokens,
+                                ):
+                                    self._record_context_exhaustion_pressure(
+                                        cal_key, effective_ctx
+                                    )
                                 terminal_events = list(translator.finish())
                                 seppia_timings = (
                                     await self._fetch_seppia_last_request_timings(
@@ -8009,13 +8034,17 @@ def create_colabone_public_app(g):
                     if await request.is_disconnected():
                         raise asyncio.CancelledError()
                     await asyncio.sleep(0.05)
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError:
             task.request_cancel()
             g.notify_scheduler()
             raise HTTPException(
                 504,
                 "等待超时或调用已断开；若为生成接口，可减小输出长度上限或开启流式调用（stream=true）",
             ) from None
+        except asyncio.CancelledError:
+            task.request_cancel()
+            g.notify_scheduler()
+            raise
         state, err_text = _task_state_and_error(task)
         if state != "completed":
             err_info = slot.get("error_info")

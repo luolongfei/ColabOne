@@ -154,9 +154,10 @@ type ColabOneController struct {
 	lastConfig               float64
 	lastHeartbeat            float64
 	lastLegacyKeepalive      float64
-	lastCUReleasePoll        float64
-	lastCUAutoReleaseAttempt float64
-	pendingTouch             bool
+	lastCUReleasePoll         float64
+	lastCUAutoReleaseAttempt  float64
+	hostCURunBaselineConsumed float64
+	pendingTouch              bool
 	lastTouch                float64
 	lastTouchAttempt         float64
 	monitorHealth            map[string]*colabOneEndpointHealth
@@ -311,6 +312,7 @@ type ColabOneController struct {
 	autoStartAPIInFlight            map[string]bool
 	autoStartAPISuppressGen         map[string]uint64
 	pendingAutoStartAPI             []colabOneAutoStartAPITarget
+	deferredAutoStartAPI            map[string]colabOneAutoStartAPITarget
 	lastAuthNotifyAt                map[string]time.Time
 	shareNotifyTestMu               sync.Mutex
 	shareNotifyTestTimes            map[string][]time.Time
@@ -478,6 +480,7 @@ func NewColabOneController(cfg ColabOneControllerConfig) *ColabOneController {
 		autoStartAPIHandled:                     make(map[string]bool),
 		autoStartAPIInFlight:                    make(map[string]bool),
 		autoStartAPISuppressGen:                 make(map[string]uint64),
+		deferredAutoStartAPI:                    make(map[string]colabOneAutoStartAPITarget),
 		lastAuthNotifyAt:                        make(map[string]time.Time),
 		rootCtx:                                 rootCtx,
 		cancelRoot:                              cancelRoot,
@@ -594,12 +597,17 @@ func (c *ColabOneController) Close() {
 		}
 		streamClient := c.driveStreamHTTPClient
 		c.driveStreamHTTPClient = nil
+		aiClient := c.aiProviderHTTPClient
+		c.aiProviderHTTPClient = nil
 		c.mu.Unlock()
 		if ownedDriveClient != nil {
 			ownedDriveClient.CloseIdleConnections()
 		}
 		if streamClient != nil {
 			streamClient.CloseIdleConnections()
+		}
+		if aiClient != nil {
+			aiClient.CloseIdleConnections()
 		}
 		if c.cuUsage != nil {
 			_ = c.cuUsage.Flush()
@@ -1033,6 +1041,7 @@ func (c *ColabOneController) activateCachedWithSessionsLocked(endpoint string, s
 	c.lastLegacyKeepalive = 0
 	c.lastCUReleasePoll = 0
 	c.lastCUAutoReleaseAttempt = 0
+	c.hostCURunBaselineConsumed = 0
 }
 
 func (c *ColabOneController) enrichInstances(account map[string]any) []map[string]any {
@@ -1743,6 +1752,9 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 			resetter.ResetAccountState()
 		}
 	}
+	if resetter, ok := c.provider.(interface{ ResetAccountState() }); ok {
+		resetter.ResetAccountState()
+	}
 	if c.cuUsage != nil {
 		c.cuUsage.ResetActiveAccount()
 	}
@@ -1792,6 +1804,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	c.lastLegacyKeepalive = 0
 	c.lastCUReleasePoll = 0
 	c.lastCUAutoReleaseAttempt = 0
+	c.hostCURunBaselineConsumed = 0
 	c.pendingTouch = false
 	c.lastTouch = 0
 	c.lastTouchAttempt = 0
@@ -1806,6 +1819,7 @@ func (c *ColabOneController) resetAccountStateForSwitch(accountPatch map[string]
 	clear(c.lastAuthNotifyAt)
 	c.pendingNotifications = nil
 	c.pendingHandRefineRelay = nil
+	clear(c.deferredAutoStartAPI)
 	c.remoteWorkflowVersions = make(map[string]float64)
 	c.resetDriveOutputsSyncStateLocked()
 
@@ -2232,6 +2246,10 @@ func (c *ColabOneController) asyncOperationWithDone(title string, fn func() erro
 			c.Update(map[string]any{"operation": nil})
 			c.opGen.Add(1)
 			c.opBusy.Store(false)
+			if c.monitorWake != nil {
+				c.monitorWake.Set()
+			}
+			c.resumeDeferredAutoStartPublicAPI()
 			if onDone != nil {
 				onDone(opErr)
 			}
@@ -2357,11 +2375,28 @@ func (c *ColabOneController) currentRunCUConsumption(now float64) (consumed floa
 	return c.cuUsage.CurrentRunEffectiveConsumed(email, now, liveRate, liveBal, hasLiveBal)
 }
 
+func (c *ColabOneController) hostRunCUConsumption(now float64) (consumed float64, rate float64, balance float64, hasBalance bool, active bool) {
+	consumed, rate, balance, hasBalance, active = c.currentRunCUConsumption(now)
+	if !active {
+		return 0, rate, balance, hasBalance, false
+	}
+	c.mu.Lock()
+	baseline := c.hostCURunBaselineConsumed
+	c.mu.Unlock()
+	if baseline > 0 {
+		consumed -= baseline
+		if consumed < 0 {
+			consumed = 0
+		}
+	}
+	return consumed, rate, balance, hasBalance, true
+}
+
 func (c *ColabOneController) computeCUReleaseDeadline(now, cuLimit float64) float64 {
 	if cuLimit <= 0 {
 		return 0
 	}
-	consumed, rate, _, _, active := c.currentRunCUConsumption(now)
+	consumed, rate, _, _, active := c.hostRunCUConsumption(now)
 	if !active {
 		return 0
 	}
@@ -2876,13 +2911,13 @@ func (c *ColabOneController) runtimeForEndpoint(endpoint string) map[string]any 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if endpoint == "" || endpoint == activeEP {
-		return asMap(c.data["runtime"])
+		return deepCopyMap(asMap(c.data["runtime"]))
 	}
 	if st := c.instanceStates[endpoint]; st != nil {
-		return st.Runtime
+		return deepCopyMap(st.Runtime)
 	}
 	if curRT := asMap(c.data["runtime"]); asString(curRT["id"]) == endpoint {
-		return curRT
+		return deepCopyMap(curRT)
 	}
 	return nil
 }
@@ -3529,6 +3564,7 @@ type colabOneAutoStartAPITarget struct {
 	endpoint    string
 	modelID     string
 	suppressGen uint64
+	handledKey  string
 }
 
 func isPublicAPIActive(pub map[string]any) bool {
@@ -3567,6 +3603,7 @@ func (c *ColabOneController) suppressAutoStartPublicAPIForCurrentRuntime() {
 		return
 	}
 	c.autoStartAPISuppressGen[ep]++
+	delete(c.deferredAutoStartAPI, ep)
 	if loaded := asTrimmedString(rt["loaded_model"]); loaded != "" {
 		c.autoStartAPIHandled[ep+":loaded:"+loaded] = true
 	}
@@ -3613,6 +3650,7 @@ func (c *ColabOneController) maybeQueueAutoStartPublicAPILocked(
 	}
 	if newState != "ready" {
 		if newState == "stopped" {
+			delete(c.deferredAutoStartAPI, ep)
 			loadedPrefix := ep + ":loaded:"
 			for key := range c.autoStartAPIHandled {
 				if strings.HasPrefix(key, loadedPrefix) {
@@ -3624,6 +3662,7 @@ func (c *ColabOneController) maybeQueueAutoStartPublicAPILocked(
 	}
 	newLoaded := asTrimmedString(rt["loaded_model"])
 	if newLoaded == "" {
+		delete(c.deferredAutoStartAPI, ep)
 		loadedPrefix := ep + ":loaded:"
 		for key := range c.autoStartAPIHandled {
 			if strings.HasPrefix(key, loadedPrefix) {
@@ -3664,12 +3703,48 @@ func (c *ColabOneController) maybeQueueAutoStartPublicAPILocked(
 
 	c.autoStartAPIHandled[handledKey] = true
 	c.autoStartAPIHandled[ep+":loaded:"+newLoaded] = true
+	delete(c.deferredAutoStartAPI, ep)
 	c.autoStartAPIInFlight[ep] = true
 	c.pendingAutoStartAPI = append(c.pendingAutoStartAPI, colabOneAutoStartAPITarget{
 		endpoint:    ep,
 		modelID:     newLoaded,
 		suppressGen: c.autoStartAPISuppressGen[ep],
+		handledKey:  handledKey,
 	})
+}
+
+func (c *ColabOneController) resumeDeferredAutoStartPublicAPI() {
+	if c.stop.IsSet() || c.rootCtx.Err() != nil || c.opBusy.Load() {
+		return
+	}
+	var retry []colabOneAutoStartAPITarget
+	c.mu.Lock()
+	if len(c.deferredAutoStartAPI) > 0 {
+		for ep, tgt := range c.deferredAutoStartAPI {
+			delete(c.deferredAutoStartAPI, ep)
+			if c.autoStartAPISuppressGen[ep] != tgt.suppressGen {
+				continue
+			}
+			if !asBoolDefault(c.settings, "auto_start_public_api", true) {
+				continue
+			}
+			if c.autoStartAPIInFlight[ep] {
+				continue
+			}
+			if tgt.handledKey != "" {
+				c.autoStartAPIHandled[tgt.handledKey] = true
+			}
+			if tgt.modelID != "" {
+				c.autoStartAPIHandled[ep+":loaded:"+tgt.modelID] = true
+			}
+			c.autoStartAPIInFlight[ep] = true
+			retry = append(retry, tgt)
+		}
+	}
+	c.mu.Unlock()
+	if len(retry) > 0 {
+		c.triggerAutoStartPublicAPIAfterModelLoad(retry)
+	}
 }
 
 func (c *ColabOneController) triggerAutoStartPublicAPIAfterModelLoad(targets []colabOneAutoStartAPITarget) {
@@ -3686,13 +3761,40 @@ func (c *ColabOneController) triggerAutoStartPublicAPIAfterModelLoad(targets []c
 }
 
 func (c *ColabOneController) autoStartPublicAPIAfterModelLoad(target colabOneAutoStartAPITarget) {
+	deferredForBusy := false
 	defer func() {
 		c.mu.Lock()
 		delete(c.autoStartAPIInFlight, target.endpoint)
 		c.mu.Unlock()
+		if deferredForBusy && !c.opBusy.Load() && !c.stop.IsSet() && c.rootCtx.Err() == nil {
+			c.resumeDeferredAutoStartPublicAPI()
+		}
 	}()
 
-	if c.stop.IsSet() || c.rootCtx.Err() != nil || c.opBusy.Load() {
+	deferForOpBusy := func() {
+		deferredForBusy = true
+		c.mu.Lock()
+		if c.autoStartAPISuppressGen[target.endpoint] == target.suppressGen &&
+			asBoolDefault(c.settings, "auto_start_public_api", true) {
+			if target.handledKey != "" {
+				delete(c.autoStartAPIHandled, target.handledKey)
+			}
+			if target.modelID != "" {
+				delete(c.autoStartAPIHandled, target.endpoint+":loaded:"+target.modelID)
+			}
+			if c.deferredAutoStartAPI == nil {
+				c.deferredAutoStartAPI = make(map[string]colabOneAutoStartAPITarget)
+			}
+			c.deferredAutoStartAPI[target.endpoint] = target
+		}
+		c.mu.Unlock()
+	}
+
+	if c.stop.IsSet() || c.rootCtx.Err() != nil {
+		return
+	}
+	if c.opBusy.Load() {
+		deferForOpBusy()
 		return
 	}
 	if _, owned := c.vaultSessions()[target.endpoint]; !owned {
@@ -3754,7 +3856,11 @@ func (c *ColabOneController) autoStartPublicAPIAfterModelLoad(target colabOneAut
 	c.mu.Lock()
 	suppressedNow := c.autoStartAPISuppressGen[target.endpoint] != target.suppressGen || !asBoolDefault(c.settings, "auto_start_public_api", true)
 	c.mu.Unlock()
-	if suppressedNow || c.stop.IsSet() || c.opBusy.Load() {
+	if suppressedNow || c.stop.IsSet() {
+		return
+	}
+	if c.opBusy.Load() {
+		deferForOpBusy()
 		return
 	}
 	if _, owned := c.vaultSessions()[target.endpoint]; !owned {
@@ -4179,6 +4285,7 @@ func (c *ColabOneController) refreshRemote(ctx context.Context, endpoint string,
 		entry.LastFullSnapshot = nowUnixFloat()
 		if !isActiveUpdate {
 			c.processSecondaryRuntimeNotificationsLocked(target, prevRT, rt, prevOutputs, comfyOutputs)
+			c.collectPendingAPIHandRefinementsLocked(comfyOutputs)
 		}
 	}
 	if isActiveUpdate {
@@ -4214,6 +4321,7 @@ func (c *ColabOneController) pruneNotifiedTasksForEndpointLocked(ep string, acti
 	}
 	if activeTaskIDs == nil {
 		delete(c.autoReleaseTasks, ep)
+		delete(c.deferredAutoStartAPI, ep)
 	}
 	prefix := ep + ":"
 	if len(c.notifiedTasks) > 0 {
@@ -5195,6 +5303,7 @@ func (c *ColabOneController) startWithOptions(ctx context.Context, createNew boo
 			if !restoredPrevious {
 				if remainingActive == "" {
 					c.mu.Lock()
+					c.hostCURunBaselineConsumed = 0
 					c.remoteWorkflowVersions = make(map[string]float64)
 					pendingLogs := c.updateLocked(map[string]any{
 						"runtime":              map[string]any{"state": "stopped"},
@@ -5432,6 +5541,16 @@ func (c *ColabOneController) startWithOptions(ctx context.Context, createNew boo
 		liveIdleMin = idleMin
 	}
 	c.mu.Unlock()
+
+	if !isShareStart && previousActive == "" {
+		baseline := 0.0
+		if preConsumed, _, _, _, preActive := c.currentRunCUConsumption(nowUnixFloat()); preActive && preConsumed > colabOneCUEpsilon {
+			baseline = preConsumed
+		}
+		c.mu.Lock()
+		c.hostCURunBaselineConsumed = baseline
+		c.mu.Unlock()
+	}
 
 	if liveReleaseMode == COLABONE_RELEASE_MODE_IDLE {
 		c.log(fmt.Sprintf("正在同步空闲自动释放策略（%d 分钟）", liveIdleMin), "GPU", "info")
@@ -5817,18 +5936,22 @@ func (c *ColabOneController) releaseEndpointWithOptions(ctx context.Context, for
 			c.log(fmt.Sprintf("已释放 %s，当前保持 %s", target, nextActive), "GPU", "info")
 		}
 	} else if !useExplicit {
+		remainingCount := len(c.vaultSessions())
 		c.mu.Lock()
 		c.lastHeartbeat = 0
 		c.lastConfig = 0
 		c.lastLegacyKeepalive = 0
 		c.lastCUReleasePoll = 0
 		c.lastCUAutoReleaseAttempt = 0
+		c.hostCURunBaselineConsumed = 0
 		c.remoteWorkflowVersions = make(map[string]float64)
 		c.taskActivity = make(map[string]taskActivitySig)
 		c.taskLogCursor = make(map[string]int64)
-		clear(c.monitorHealth)
-		clear(c.autoReleaseTasks)
-		clear(c.notifiedTasks)
+		if remainingCount == 0 {
+			clear(c.monitorHealth)
+			clear(c.autoReleaseTasks)
+			clear(c.notifiedTasks)
+		}
 		pendingLogs := c.updateLocked(map[string]any{
 			"runtime":              map[string]any{"state": "stopped"},
 			"models":               c.Presets(),
@@ -6050,6 +6173,7 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 			for _, ep := range targets {
 				if _, still := remainingSessions[ep]; !still {
 					delete(c.instanceStates, ep)
+					delete(c.monitorHealth, ep)
 					delete(c.upgradeAttempted, ep)
 					c.pruneNotifiedTasksForEndpointLocked(ep, nil)
 				}
@@ -6085,6 +6209,7 @@ func (c *ColabOneController) ReleaseAll(ctx context.Context, planID string, forc
 			if len(remainingSessions) == 0 || nextActive == "" {
 				var pendingLogs []pendingActivityLog
 				c.mu.Lock()
+				c.hostCURunBaselineConsumed = 0
 				hostWasActive := asString(asMap(c.data["runtime"])["state"]) != "stopped"
 				if hostWasActive {
 					c.lastHeartbeat = 0
@@ -6536,6 +6661,9 @@ func (c *ColabOneController) SetModelAPIID(ctx context.Context, modelID, apiID s
 	if err != nil {
 		return nil, err
 	}
+	c.modelImportMu.Lock()
+	defer c.modelImportMu.Unlock()
+
 	presetsList := c.Presets()
 	presetMap := make(map[string]map[string]any, len(presetsList))
 	for _, m := range presetsList {
@@ -6621,7 +6749,13 @@ func (c *ColabOneController) SetModelAPIID(ctx context.Context, modelID, apiID s
 	}
 
 	c.mu.Lock()
-	_, isCustom := c.customModels[mid]
+	prevOverride, hadOverride := c.apiIDOverrides[mid]
+	customSpec, isCustom := c.customModels[mid]
+	var prevCustomAPIID any
+	var hadCustomAPIID bool
+	if isCustom && customSpec != nil {
+		prevCustomAPIID, hadCustomAPIID = customSpec["api_id"]
+	}
 	if effectiveAPIID != "" {
 		if cleanAPIID != "" || !isCustom {
 			c.apiIDOverrides[mid] = effectiveAPIID
@@ -6631,12 +6765,26 @@ func (c *ColabOneController) SetModelAPIID(ctx context.Context, modelID, apiID s
 	} else {
 		delete(c.apiIDOverrides, mid)
 	}
-	if isCustom {
-		c.customModels[mid]["api_id"] = effectiveAPIID
+	if isCustom && customSpec != nil {
+		customSpec["api_id"] = effectiveAPIID
 	}
 	c.mu.Unlock()
 
 	if err := c.saveLibrary(); err != nil {
+		c.mu.Lock()
+		if hadOverride {
+			c.apiIDOverrides[mid] = prevOverride
+		} else {
+			delete(c.apiIDOverrides, mid)
+		}
+		if curCustom := c.customModels[mid]; isCustom && curCustom != nil {
+			if hadCustomAPIID {
+				curCustom["api_id"] = prevCustomAPIID
+			} else {
+				delete(curCustom, "api_id")
+			}
+		}
+		c.mu.Unlock()
 		return nil, err
 	}
 	if remoteReady {
@@ -6681,11 +6829,13 @@ func (c *ColabOneController) SetCommonModel(modelID string, common *bool) (map[s
 		existing = presetByID[modelID]
 	}
 	files := asMapSlice(existing["files"])
-	currentlyCommon := c.commonIDs[modelID]
-	target := !currentlyCommon
+	prevCommon, hadCommon := c.commonIDs[modelID]
+	target := !prevCommon
 	if common != nil {
 		target = *common
 	}
+	addedCustom := false
+	var specValidateErr error
 	if target {
 		c.commonIDs[modelID] = true
 		if existing != nil && len(files) > 0 && c.customModels[modelID] == nil && !presetIDs[modelID] {
@@ -6695,8 +6845,12 @@ func (c *ColabOneController) SetCommonModel(modelID string, common *bool) (map[s
 					clean[field] = val
 				}
 			}
-			if validated, err := c.validateModelSpec(clean); err == nil && validated != nil {
+			validated, valErr := c.validateModelSpec(clean)
+			if valErr == nil && validated != nil {
 				c.customModels[modelID] = validated
+				addedCustom = true
+			} else if valErr != nil {
+				specValidateErr = valErr
 			}
 		}
 	} else {
@@ -6704,7 +6858,21 @@ func (c *ColabOneController) SetCommonModel(modelID string, common *bool) (map[s
 	}
 	c.mu.Unlock()
 
+	if specValidateErr != nil && c.activity != nil {
+		c.log(fmt.Sprintf("收藏模型 %s 时保留自定义规格失败：%s", modelID, SafeMessage(specValidateErr.Error())), "模型", "warning")
+	}
+
 	if err := c.saveLibrary(); err != nil {
+		c.mu.Lock()
+		if hadCommon {
+			c.commonIDs[modelID] = prevCommon
+		} else {
+			delete(c.commonIDs, modelID)
+		}
+		if addedCustom {
+			delete(c.customModels, modelID)
+		}
+		c.mu.Unlock()
 		return nil, err
 	}
 	return map[string]any{"ok": true, "common": target}, nil
@@ -6738,6 +6906,13 @@ func (c *ColabOneController) SaveCommonRepo(payload map[string]any) (map[string]
 	}
 
 	c.mu.Lock()
+	prevRepos := deepCopyMapSlice(c.commonRepos)
+	repoKey := strings.ToLower(repo)
+	prevMeta, hadPrevMeta := c.hubRepoMeta[repoKey]
+	if hadPrevMeta {
+		prevMeta = deepCopyMap(prevMeta)
+	}
+	metaUpdated := false
 	existingIdx := -1
 	for i, b := range c.commonRepos {
 		if strings.EqualFold(asString(b["repo"]), repo) {
@@ -6783,12 +6958,22 @@ func (c *ColabOneController) SaveCommonRepo(payload map[string]any) (map[string]
 			if _, hasGated := payload["gated"]; hasGated {
 				metaInput["gated"] = asBool(payload["gated"])
 			}
-			c.cacheHubRepoMetaLocked(metaInput, repo, true, false)
+			metaUpdated = c.cacheHubRepoMetaLocked(metaInput, repo, true, false)
 		}
 	}
 	c.mu.Unlock()
 
 	if err := c.saveLibrary(); err != nil {
+		c.mu.Lock()
+		c.commonRepos = prevRepos
+		if metaUpdated {
+			if hadPrevMeta {
+				c.hubRepoMeta[repoKey] = prevMeta
+			} else {
+				delete(c.hubRepoMeta, repoKey)
+			}
+		}
+		c.mu.Unlock()
 		return nil, err
 	}
 	if saved {
@@ -6804,6 +6989,7 @@ func (c *ColabOneController) RemoveCommonRepo(repo string) (map[string]any, erro
 	trimmed := strings.TrimSpace(repo)
 	target := strings.ToLower(trimmed)
 	c.mu.Lock()
+	prevRepos := deepCopyMapSlice(c.commonRepos)
 	filtered := make([]map[string]any, 0, len(c.commonRepos))
 	for _, b := range c.commonRepos {
 		if strings.ToLower(asString(b["repo"])) != target {
@@ -6814,6 +7000,9 @@ func (c *ColabOneController) RemoveCommonRepo(repo string) (map[string]any, erro
 	c.mu.Unlock()
 
 	if err := c.saveLibrary(); err != nil {
+		c.mu.Lock()
+		c.commonRepos = prevRepos
+		c.mu.Unlock()
 		return nil, err
 	}
 	if target != "" {
@@ -6841,6 +7030,20 @@ func (c *ColabOneController) RemoveLocalModel(modelID string) (map[string]any, e
 			break
 		}
 	}
+	prevCustom, hadCustom := c.customModels[mid]
+	if hadCustom {
+		prevCustom = deepCopyMap(prevCustom)
+	}
+	prevOverride, hadOverride := c.apiIDOverrides[mid]
+	prevCommon, hadCommon := c.commonIDs[mid]
+	prevDeployOpts, hadDeployOpts := c.modelDeployOptions[mid]
+	if hadDeployOpts {
+		prevDeployOpts = deepCopyMap(prevDeployOpts)
+	}
+	prevLastDeploy := deepCopyMap(c.lastModelDeploy)
+	prevDataModels := deepCopyMapSlice(models)
+	prevInstModels := make(map[string][]map[string]any, len(c.instanceStates))
+
 	delete(c.customModels, mid)
 	delete(c.apiIDOverrides, mid)
 	delete(c.commonIDs, mid)
@@ -6855,10 +7058,11 @@ func (c *ColabOneController) RemoveLocalModel(modelID string) (map[string]any, e
 		}
 	}
 	c.data["models"] = filtered
-	for _, st := range c.instanceStates {
+	for ep, st := range c.instanceStates {
 		if st == nil || len(st.Models) == 0 {
 			continue
 		}
+		prevInstModels[ep] = deepCopyMapSlice(st.Models)
 		kept := make([]map[string]any, 0, len(st.Models))
 		for _, m := range st.Models {
 			if asString(m["id"]) != mid {
@@ -6871,6 +7075,28 @@ func (c *ColabOneController) RemoveLocalModel(modelID string) (map[string]any, e
 	c.mu.Unlock()
 
 	if err := c.saveLibrary(); err != nil {
+		c.mu.Lock()
+		if hadCustom {
+			c.customModels[mid] = prevCustom
+		}
+		if hadOverride {
+			c.apiIDOverrides[mid] = prevOverride
+		}
+		if hadCommon {
+			c.commonIDs[mid] = prevCommon
+		}
+		if hadDeployOpts {
+			c.modelDeployOptions[mid] = prevDeployOpts
+		}
+		c.lastModelDeploy = prevLastDeploy
+		c.data["models"] = prevDataModels
+		for ep, prevModels := range prevInstModels {
+			if st := c.instanceStates[ep]; st != nil {
+				st.Models = prevModels
+			}
+		}
+		c.saveActiveToCacheWithSessionsLocked(sessions, activeEP)
+		c.mu.Unlock()
 		return nil, err
 	}
 	c.log("已从本地列表移除模型："+mid, "模型", "info")

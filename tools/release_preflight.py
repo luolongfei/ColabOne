@@ -35,6 +35,13 @@ from typing import Any, Iterator
 COLABONE_REPO_ROOT = Path(__file__).resolve().parents[1]
 COLABONE_PREFLIGHT_SCHEMA_VERSION = 1
 COLABONE_PREFLIGHT_RECEIPT_FILENAME = "colabone-release-preflight.json"
+COLABONE_RELEASE_SECRET_ENV_KEYS = frozenset(
+    {
+        "MYGO_UPDATER_PRIVATE_KEY",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    }
+)
 
 _SEMVER_TAG_RE = re.compile(
     r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -309,7 +316,11 @@ def colabone_build_preflight_plan(
 
 
 def colabone_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() not in COLABONE_RELEASE_SECRET_ENV_KEYS
+    }
     if sys.platform == "linux":
         home = Path.home()
         local_bin = str(home / ".local/bin")
@@ -366,6 +377,52 @@ def colabone_detached_worktree(
             colabone_run_git(repo_root, "worktree", "prune", check=False)
 
 
+def _node_modules_matches_lockfile(node_modules_dir: Path, lock_path: Path) -> bool:
+    """Verify node_modules/.package-lock.json matches the committed lockfile."""
+    installed_lock_path = node_modules_dir / ".package-lock.json"
+    if installed_lock_path.is_symlink() or not installed_lock_path.is_file():
+        return False
+    try:
+        expected_data = json.loads(lock_path.read_text(encoding="utf-8"))
+        installed_data = json.loads(installed_lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    if not isinstance(expected_data, dict) or not isinstance(installed_data, dict):
+        return False
+    if (
+        expected_data.get("lockfileVersion") is not None
+        and installed_data.get("lockfileVersion") != expected_data.get("lockfileVersion")
+    ):
+        return False
+    expected_pkgs = expected_data.get("packages")
+    installed_pkgs = installed_data.get("packages")
+    if not isinstance(expected_pkgs, dict) or not isinstance(installed_pkgs, dict):
+        return False
+
+    frontend_root = node_modules_dir.parent
+    for pkg_path, inst_meta in installed_pkgs.items():
+        if not pkg_path:
+            continue
+        exp_meta = expected_pkgs.get(pkg_path)
+        if not isinstance(exp_meta, dict) or not isinstance(inst_meta, dict):
+            return False
+        for field in ("version", "integrity", "resolved"):
+            if exp_meta.get(field) is not None and inst_meta.get(field) != exp_meta.get(field):
+                return False
+        if not (frontend_root / pkg_path).exists():
+            return False
+
+    for pkg_path, exp_meta in expected_pkgs.items():
+        if not pkg_path or not isinstance(exp_meta, dict):
+            continue
+        if exp_meta.get("optional") or exp_meta.get("devOptional") or exp_meta.get("peer"):
+            continue
+        if pkg_path not in installed_pkgs:
+            return False
+
+    return True
+
+
 def _prepare_worktree_node_modules(
     repo_root: Path, worktree_dir: Path, env: dict[str, str]
 ) -> None:
@@ -378,6 +435,7 @@ def _prepare_worktree_node_modules(
         and main_lock.is_file()
         and wt_lock.is_file()
         and main_lock.read_bytes() == wt_lock.read_bytes()
+        and _node_modules_matches_lockfile(main_nm, wt_lock)
     ):
         try:
             os.symlink(main_nm, wt_nm, target_is_directory=True)
@@ -457,17 +515,16 @@ def _resolve_wsl_windows_temp_dir(interop_sock: str) -> Path:
     cmd_exe = "/mnt/c/Windows/System32/cmd.exe"
     env = {**os.environ, "WSL_INTEROP": interop_sock}
     try:
-        out = subprocess.run(
-            [cmd_exe, "/c", "echo %TEMP%"],
+        raw_out = subprocess.run(
+            [cmd_exe, "/u", "/c", "echo %TEMP%"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
             env=env,
             timeout=5,
             check=True,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError) as error:
+        ).stdout
+        out = raw_out.decode("utf-16-le").lstrip("\ufeff").strip("\r\n\x00 ")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as error:
         raise ColabOnePreflightError(
             f"failed to query Windows %TEMP% via WSL interop: {error}"
         ) from error

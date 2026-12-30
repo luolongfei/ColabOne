@@ -156,6 +156,21 @@ func (c *ColabOneController) ReleaseManagedForClose(ctx context.Context) error {
 		}
 	}
 
+	// Acquire opBusy and bump opGen across shutdown releases so background
+	// monitor ticks cannot race or re-activate sessions mid-teardown.
+	for !c.opBusy.CompareAndSwap(false, true) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	c.opGen.Add(1)
+	defer func() {
+		c.opGen.Add(1)
+		c.opBusy.Store(false)
+	}()
+
 	sessions := c.vaultSessions()
 	if len(sessions) == 0 {
 		return nil
@@ -175,16 +190,20 @@ func (c *ColabOneController) ReleaseManagedForClose(ctx context.Context) error {
 		}
 	}
 
+	var errs []error
 	for _, ep := range order {
 		targetArg := ep
 		if ep == activeEP && len(c.vaultSessions()) <= 1 {
 			targetArg = ""
 		}
 		if err := c.Release(ctx, false, targetArg); err != nil {
-			return err
+			errs = append(errs, err)
+			if ctx.Err() != nil {
+				break
+			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (c *ColabOneController) savedAccountToMap(item auth.ColabOneSavedAccount) map[string]any {
@@ -442,21 +461,27 @@ func (c *ColabOneController) saveGoogleAccountNote(payload map[string]any) (map[
 
 	c.vaultConfigMu.Lock()
 	updated, err := mgr.SaveAccountNote(accountID, note)
-	c.vaultConfigMu.Unlock()
 	if err != nil {
+		c.vaultConfigMu.Unlock()
 		return nil, err
 	}
 	if updated.Active {
 		c.mu.Lock()
-		if acct := asMap(c.data["account"]); acct != nil {
-			if updated.Note != "" {
-				acct["note"] = updated.Note
-			} else {
-				delete(acct, "note")
+		if acct := asMap(c.data["account"]); acct != nil && asBool(acct["logged_in"]) {
+			curID := asTrimmedString(acct["account_id"])
+			curEmail := asTrimmedString(acct["email"])
+			matchesActive := curID == updated.ID || (curID == "" && (curEmail == "" || strings.EqualFold(curEmail, updated.Email)))
+			if matchesActive {
+				if updated.Note != "" {
+					acct["note"] = updated.Note
+				} else {
+					delete(acct, "note")
+				}
 			}
 		}
 		c.mu.Unlock()
 	}
+	c.vaultConfigMu.Unlock()
 	return map[string]any{
 		"ok":      true,
 		"account": c.savedAccountToMap(*updated),

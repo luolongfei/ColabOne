@@ -245,14 +245,29 @@ func (b *mygoUpdateBackend) RelaunchRollback() (bool, error) {
 	return b.rollback.RelaunchRollback()
 }
 
+func (b *mygoUpdateBackend) ClearPendingMacOSRelaunch() {
+	if b != nil && b.rollback != nil {
+		b.rollback.ClearPendingMacOSRelaunch()
+	}
+}
+
 func (b *mygoUpdateBackend) Relaunch() error {
 	mygo.App.Relaunch()
 	return nil
 }
 
+type colabOneRollbackRelaunchClearer interface {
+	ClearPendingMacOSRelaunch()
+}
+
 func (d *ColabOneDesktop) initUpdater(cfgDir string, backend updater.ColabOneUpdateBackend) {
 	if backend == nil {
 		backend = newMyGoUpdateBackendWithOutboundLog(d.outboundLog)
+	}
+	if clearer, ok := backend.(colabOneRollbackRelaunchClearer); ok {
+		d.clearRollbackRelaunchFn = clearer.ClearPendingMacOSRelaunch
+	} else {
+		d.clearRollbackRelaunchFn = nil
 	}
 	var traySigMu sync.Mutex
 	var lastTraySig string
@@ -296,6 +311,37 @@ func (d *ColabOneDesktop) closeUpdater() {
 	}
 }
 
+func (d *ColabOneDesktop) clearPendingMacOSRollbackRelaunch() {
+	if d.clearRollbackRelaunchFn != nil {
+		d.clearRollbackRelaunchFn()
+	}
+}
+
+func (d *ColabOneDesktop) emitUpdateOpenEvent() {
+	if d.emitUpdateOpenFn != nil {
+		_ = d.emitUpdateOpenFn()
+		return
+	}
+	if !d.appQuitting.Load() && d.isAppReady() {
+		ColabOneUpdateOpenEvent.Broadcast(true)
+	}
+}
+
+func (d *ColabOneDesktop) requestUpdateModalOpen() {
+	if d.appQuitting.Load() || !d.isAppReady() {
+		return
+	}
+	d.pendingNavMu.Lock()
+	if !d.mainPageReady.Load() {
+		d.pendingUpdateOpen = true
+		d.pendingNavMu.Unlock()
+		return
+	}
+	d.pendingUpdateOpen = false
+	d.pendingNavMu.Unlock()
+	d.emitUpdateOpenEvent()
+}
+
 func (d *ColabOneDesktop) trayUpdateLabel() string {
 	if d.updater == nil {
 		return colabOneT("tray.checkUpdates")
@@ -327,14 +373,10 @@ func (d *ColabOneDesktop) handleTrayUpdateClick() {
 	st := d.updater.State()
 	if st.Status == updater.StatusReadyToRestart || st.Status == updater.StatusAvailable ||
 		st.Status == updater.StatusDownloading || st.Status == updater.StatusInstalling {
-		if !d.appQuitting.Load() && d.isAppReady() {
-			ColabOneUpdateOpenEvent.Broadcast(true)
-		}
+		d.requestUpdateModalOpen()
 		return
 	}
-	if !d.appQuitting.Load() && d.isAppReady() {
-		ColabOneUpdateOpenEvent.Broadcast(true)
-	}
+	d.requestUpdateModalOpen()
 	d.updater.TriggerAsyncCheck(true)
 }
 

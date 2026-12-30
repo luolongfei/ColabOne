@@ -194,7 +194,7 @@
     top: 100%;
     left: 0;
     right: 0;
-    height: calc(100dvh - 54px);
+    height: calc(100dvh - 54px - var(--co-safe-top, 0px));
     z-index: 26;
     display: flex;
     justify-content: flex-end;

@@ -2122,3 +2122,326 @@ def test_comfyui_native_pack_reset_save_output_7arg_log_fd_skip_auto_release_and
     assert ref_chunk["has_emotion_ref"] is True
 
 
+def test_comfyui_queue_counts_grace_window_and_execute_prompt_refresh(runtime, monkeypatch):
+    import requests
+
+    fake_proc = Mock()
+    fake_proc.poll.return_value = None
+    runtime.comfy.proc = fake_proc
+    runtime.comfy.state = "ready"
+
+    seen_timeouts: list[float] = []
+
+    def _ok_get(url, timeout=0):
+        seen_timeouts.append(timeout)
+        return make_http_resp(
+            {"queue_running": [[0, "p1"]], "queue_pending": [[1, "p2"], [2, "p3"]]}
+        )
+
+    runtime.http = Mock()
+    runtime.http.get.side_effect = _ok_get
+    assert runtime.comfy.queue_counts() == (1, 2)
+    assert seen_timeouts[-1] == 3.0
+    assert runtime.comfy.queue_counts_cached() == (1, 2)
+
+    # Transient timeout within grace window preserves last known non-zero queue counts
+    # and status(fast=False) must NOT clobber _queue_cache to (0, 0).
+    runtime.http.get.side_effect = requests.Timeout("comfy stalled")
+    runtime.comfy._queue_probe_at = -10.0
+    st = runtime.comfy.status(fast=False)
+    assert st["queue_running"] == 1
+    assert st["queue_pending"] == 2
+    assert runtime.comfy.queue_counts_cached() == (1, 2)
+
+    # Genuine HTTP 200 empty queue clears _queue_cache immediately to (0, 0).
+    runtime.http.get.side_effect = lambda url, timeout=0: make_http_resp(
+        {"queue_running": [], "queue_pending": []}
+    )
+    assert runtime.comfy.queue_counts() == (0, 0)
+    assert runtime.comfy.queue_counts_cached() == (0, 0)
+
+    # Once grace window expires, sustained /queue failures decay to (0, 0).
+    runtime.http.get.side_effect = _ok_get
+    assert runtime.comfy.queue_counts() == (1, 2)
+    runtime.comfy._queue_checked_at = time.monotonic() - 30.0
+    runtime.http.get.side_effect = requests.Timeout("still stalled")
+    assert runtime.comfy.queue_counts() == (0, 0)
+    assert runtime.comfy.queue_counts_cached() == (0, 0)
+
+    # _execute_single_prompt refreshes _queue_cache during its /queue poll.
+    from server.runtime import ColabOneTask
+
+    runtime.comfy._history_poll_interval = 0.01
+    poll_state = {"calls": 0}
+
+    def _exec_get(url, timeout=0, **kw):
+        if url.endswith("/history/prompt-qrefresh"):
+            poll_state["calls"] += 1
+            if poll_state["calls"] >= 2:
+                return make_http_resp(
+                    {
+                        "prompt-qrefresh": {
+                            "status": {"completed": True, "status_str": "success"},
+                            "outputs": {
+                                "9": {
+                                    "images": [
+                                        {"filename": "out.png", "subfolder": "", "type": "output"}
+                                    ]
+                                }
+                            },
+                        }
+                    }
+                )
+            return make_http_resp({})
+        if url.endswith("/queue"):
+            return make_http_resp(
+                {"queue_running": [[0, "prompt-qrefresh"]], "queue_pending": [[1, "other-p"]]}
+            )
+        if "/view" in url:
+            resp = Mock()
+            resp.status_code = 200
+            resp.headers = {"content-type": "image/png"}
+            resp.content = make_png_bytes("blue")
+            resp.close = lambda: None
+            return resp
+        return make_http_resp({})
+
+    runtime.http.post.return_value = make_http_resp({"prompt_id": "prompt-qrefresh"})
+    runtime.http.get.side_effect = _exec_get
+    monkeypatch.setattr("server.comfyui.ColabOneComfyWsMonitor", lambda *a, **kw: (_ for _ in ()).throw(OSError("disabled")))
+    task = ColabOneTask("comfyui_run", "wf-qrefresh")
+    outs = runtime.comfy._execute_single_prompt(
+        task,
+        {"id": "wf-qrefresh", "name": "QRefresh"},
+        sample_api_workflow(),
+    )
+    assert len(outs) == 1
+    assert runtime.comfy.queue_counts_cached() == (1, 1)
+
+    runtime.comfy.proc = None
+    runtime.comfy.state = "stopped"
+
+
+def test_tts_preview_prefetch_ensure_vram_aborts_when_llm_loaded_or_queue_busy(
+    runtime, monkeypatch
+):
+    from server.runtime import ColabOneCancelledError
+
+    captured_ensure: dict[str, Any] = {}
+    cancel_calls: list[bool] = []
+
+    def _capture_start(*, engine_id, items, hf_token="", ensure_vram_fn=None):
+        captured_ensure["fn"] = ensure_vram_fn
+        return {"active": True, "engine_id": engine_id}
+
+    monkeypatch.setattr(runtime.comfy.tts, "start_preview_prefetch", _capture_start)
+    monkeypatch.setattr(
+        runtime.comfy.tts,
+        "cancel_preview_prefetch",
+        lambda wait=False: cancel_calls.append(True) or {"active": False},
+    )
+
+    stop_engine_called = {"called": False}
+    monkeypatch.setattr(
+        runtime,
+        "_stop_engine",
+        lambda: stop_engine_called.__setitem__("called", True),
+    )
+
+    runtime.comfy.tts.engines_by_id["voxcpm2"] = {
+        "id": "voxcpm2",
+        "min_vram_mib": 8192,
+    }
+    runtime.comfy.prefetch_tts_previews(
+        {"engine_id": "voxcpm2", "items": [{"voice_preset": "shen_zhiyi"}]}
+    )
+    ensure_fn = captured_ensure["fn"]
+    assert callable(ensure_fn)
+
+    # 1. Live LLM loaded -> prefetch aborts cleanly and NEVER kills the LLM engine.
+    runtime.loaded = {"id": "live-llm"}
+    with pytest.raises(ColabOneCancelledError):
+        ensure_fn()
+    assert stop_engine_called["called"] is False
+    assert len(cancel_calls) == 1
+    runtime.loaded = None
+
+    # 2. Active ComfyUI canvas queue -> prefetch aborts cleanly and NEVER unloads ComfyUI models.
+    fake_proc = Mock()
+    fake_proc.poll.return_value = None
+    runtime.comfy.proc = fake_proc
+    runtime.comfy.state = "ready"
+    runtime.http = Mock()
+    runtime.http.get.return_value = make_http_resp(
+        {"queue_running": [[0, "canvas-job"]], "queue_pending": []}
+    )
+    free_called = {"called": False}
+    monkeypatch.setattr(
+        runtime.comfy,
+        "free_memory",
+        lambda **kw: free_called.__setitem__("called", True),
+    )
+    with pytest.raises(ColabOneCancelledError):
+        ensure_fn()
+    assert free_called["called"] is False
+    assert len(cancel_calls) == 2
+    runtime.comfy.proc = None
+    runtime.comfy.state = "stopped"
+
+
+def test_comfy_proxy_bearer_case_insensitive_tunnel_cancel_and_safe_killpg(
+    tmp_path, monkeypatch
+):
+    import os
+    from server import comfy_proxy
+    from server.comfy_proxy import ColabOneCanvasProxyServer, ColabOneComfyCanvasGateway
+
+    from types import SimpleNamespace
+
+    # 1. Case-insensitive Bearer scheme auth check in proxy.
+    srv = ColabOneCanvasProxyServer(
+        canvas_token="canvas-tok-123",
+        session_cookie="cookie-tok-123",
+    )
+    assert srv._check_auth([("Authorization", "Bearer canvas-tok-123")]) == (True, True)
+    assert srv._check_auth([("Authorization", "bearer canvas-tok-123")]) == (True, True)
+    assert srv._check_auth([("Authorization", "BEARER canvas-tok-123")]) == (True, True)
+    assert srv._check_auth([("Authorization", "Bearer  canvas-tok-123")]) == (False, False)
+    assert srv._check_auth([("Authorization", "Basic canvas-tok-123")]) == (False, False)
+
+    # 2. _run_tunnel checks cancel/enabled under self.lock and never flips phase to ready
+    #    after stop() clears enabled.
+    gw_root = tmp_path / "gw_cancel"
+    gw_root.mkdir()
+    gw = ColabOneComfyCanvasGateway(
+        SimpleNamespace(root=gw_root, catalog=None, touch=lambda *a: None)
+    )
+    gw.enabled = True
+    gw.phase = "starting"
+
+    monkeypatch.setattr(comfy_proxy, "_call_ensure_binary", lambda *a: Path("/bin/true"))
+
+    def _fake_popen(*a, **kw):
+        p = Mock()
+        p.pid = 0
+        p.stdout = None
+        p.stderr = None
+        p.poll.return_value = None
+        return p
+
+    def _probe_cancels_midflight(_origin):
+        with gw.lock:
+            gw.enabled = False
+            gw.phase = "stopping"
+        return True
+
+    monkeypatch.setattr(comfy_proxy.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(gw, "probe", _probe_cancels_midflight)
+    gw._run_tunnel(
+        SimpleNamespace(domain="https://comfy.example.com", tunnel_token="tok-cancel"),
+        proxy_port=8189,
+    )
+    assert gw.phase == "stopping"
+    assert gw.enabled is False
+
+    # 3. _terminate_tunnel skips os.killpg when a dead leader's PID has been recycled.
+    if os.name == "posix":
+        killpg_calls: list[tuple[int, int]] = []
+        dead_proc = Mock()
+        dead_proc.pid = 888888
+        dead_proc.stdout = None
+        dead_proc.stderr = None
+        dead_proc.poll.return_value = 0  # leader already exited
+        gw._tunnel_proc = dead_proc
+
+        monkeypatch.setattr(comfy_proxy.os, "getpgrp", lambda: 1, raising=False)
+        # os.kill(pid, 0) succeeding on an already-reaped leader indicates PID reuse.
+        monkeypatch.setattr(comfy_proxy.os, "kill", lambda pid, sig: None, raising=False)
+        monkeypatch.setattr(
+            comfy_proxy.os,
+            "killpg",
+            lambda pgid, sig: killpg_calls.append((pgid, sig)),
+            raising=False,
+        )
+        gw._terminate_tunnel()
+        assert killpg_calls == []
+
+
+def test_comfy_packs_eviction_holds_lock_and_catalog_metadata_hygiene(tmp_path):
+    import threading
+    from types import SimpleNamespace
+    from server.comfy_packs import ColabOneComfyPackManager
+    from server.comfyui import _load_catalog
+    from common.live_studio import ColabOneLiveCatalog
+
+    # 1. Pack eviction holds self.lock across unlink + verified.json update.
+    install_dir = tmp_path / "comfyui"
+    models_dir = tmp_path / "models"
+    ckpts = models_dir / "checkpoints"
+    ckpts.mkdir(parents=True)
+    model_file = ckpts / "stale_model.safetensors"
+    model_file.write_bytes(b"x" * 2048)
+    (ckpts / "verified.json").write_text(
+        json.dumps({"stale_model.safetensors": "a" * 64}),
+        encoding="utf-8",
+    )
+    pm = ColabOneComfyPackManager(SimpleNamespace(root=tmp_path), install_dir, models_dir)
+
+    lock_held_on_unlink: list[bool] = []
+    orig_unlink = Path.unlink
+
+    def _spy_unlink(self_path, *args, **kwargs):
+        if self_path == model_file:
+            # Verify non-blocking acquire from another thread fails because pm.lock is held.
+            acquired_other = []
+
+            def _try_acquire():
+                got = pm.lock.acquire(blocking=False)
+                if got:
+                    pm.lock.release()
+                acquired_other.append(got)
+
+            t = threading.Thread(target=_try_acquire)
+            t.start()
+            t.join(timeout=2.0)
+            lock_held_on_unlink.append(acquired_other == [False])
+        return orig_unlink(self_path, *args, **kwargs)
+
+    import unittest.mock as _um
+
+    with _um.patch.object(Path, "unlink", _spy_unlink):
+        pm.reclaim_unused_models(required_free_bytes=10**18)
+
+    assert lock_held_on_unlink == [True]
+    assert not model_file.exists()
+    assert json.loads((ckpts / "verified.json").read_text(encoding="utf-8")) == {}
+
+    # 2. Fallback ComfyCatalog matches catalog/comfyui.json tag/commit & catalog hygiene fixes.
+    repo_root = Path(__file__).resolve().parents[1]
+    comfy_cat = ComfyCatalog.model_validate_json(
+        (repo_root / "catalog" / "comfyui.json").read_text(encoding="utf-8")
+    )
+    fallback_cat = _load_catalog(None)
+    assert fallback_cat.tag == comfy_cat.tag == "v0.50.0"
+    assert fallback_cat.commit == comfy_cat.commit == "908b255d84823bcd8449ce149bdd1ef3706a6490"
+
+    tpls = {t.id: t for t in comfy_cat.templates}
+    assert tpls["digital-human-longcat"].commercial_ok is False
+    assert "Non-Commercial" in tpls["digital-human-longcat"].license
+    assert tpls["audio-extract-studio"].pipeline is not None
+    assert tpls["audio-extract-studio"].pipeline.default_tts_engine == ""
+
+    # 3. catalog/live_studio.json hygiene: pinned sensevoice_small SHA, empty silero_vad rev,
+    #    and synced voxcpm2 pip_packages.
+    live_cat = ColabOneLiveCatalog.model_validate_json(
+        (repo_root / "catalog" / "live_studio.json").read_text(encoding="utf-8")
+    )
+    asr_map = {a.id: a for a in live_cat.asr_vad}
+    assert asr_map["silero_vad"].revision == ""
+    assert asr_map["sensevoice_small"].revision == "3847d57b6bdf2dd8875cb1508d2af43d80a16bf7"
+    tts_map = {t.id: t for t in live_cat.streaming_tts}
+    assert "transformers>=4.36.2,<5" in tts_map["voxcpm2"].pip_packages
+    assert "pyloudnorm" in tts_map["voxcpm2"].pip_packages
+
+
+

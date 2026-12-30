@@ -722,4 +722,36 @@ describe("colabOneWebConsole URL validators and Cloudflared helpers", () => {
     expect(colabOneWebSessionExpired.value).toBe(false);
     expect(colabOneWebBackendReady.value).toBe(true);
   });
+
+  it("rejects a stale HTTP 200 snapshot if a 401 invalidated the auth epoch while in flight", async () => {
+    let resolveStale!: (res: Response) => void;
+    const stalePromise = new Promise<Response>((resolve) => {
+      resolveStale = resolve;
+    });
+
+    let callIdx = 0;
+    globalThis.fetch = vi.fn(async (url: string | URL | Request) => {
+      callIdx += 1;
+      if (url === "/api/snapshot" && callIdx === 1) {
+        return stalePromise;
+      }
+      return makeResponse(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+      });
+    }) as unknown as typeof fetch;
+
+    const inflightSnapshot = colabOneWebSnapshotRaw();
+    await expect(colabOneWebCommandRaw("ping", {})).rejects.toThrow("Unauthorized");
+    expect(colabOneWebSessionExpired.value).toBe(true);
+
+    resolveStale(
+      makeResponse('{"stale":true}', {
+        status: 200,
+        headers: { ETag: '"etag-stale"' },
+      }),
+    );
+    await expect(inflightSnapshot).rejects.toThrow("Unauthorized");
+    expect(colabOneWebSessionExpired.value).toBe(true);
+    expect(colabOneWebBackendReady.value).toBe(false);
+  });
 });

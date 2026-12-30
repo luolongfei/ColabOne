@@ -898,6 +898,100 @@ class PrepareReleaseTests(unittest.TestCase):
             self.assertIn(str(failed_backup[0]), str(raised.exception))
             self.assertIsInstance(raised.exception.__cause__, PermissionError)
 
+    def test_preflight_gate_blocks_staged_index_and_dirty_manifests(self) -> None:
+        from tools import release_preflight as preflight
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _create_fixture(root, "0.1.59")
+            (root / "tools").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                ROOT / "tools/release_preflight.py",
+                root / "tools/release_preflight.py",
+            )
+            _run_git(root, "add", "tools/release_preflight.py")
+            _run_git(root, "commit", "-m", "chore: add preflight gate")
+            _run_git(root, "tag", "v0.1.59")
+
+            plan = preflight.colabone_build_preflight_plan(
+                root, scope="auto", wsl_interop_available=False
+            )
+            preflight.colabone_write_preflight_receipt(
+                root,
+                plan,
+                {"full_offline": {"status": "passed", "duration_seconds": 0.5}},
+            )
+
+            # 1. Pre-staged changes in git index must be blocked even with valid HEAD receipt.
+            (root / "staged-note.txt").write_text("unpreflighted\n", encoding="utf-8")
+            _run_git(root, "add", "staged-note.txt")
+            blocked_staged = _run_prepare(
+                root,
+                "--changed-zh",
+                "拦截预暂存改动",
+                "--changed-en",
+                "Block pre-staged index changes",
+                "--notes-output",
+                str(root / "notes-staged.md"),
+            )
+            self.assertNotEqual(blocked_staged.returncode, 0)
+            self.assertIn("staged changes", blocked_staged.stderr)
+            self.assertIn("staged-note.txt", blocked_staged.stderr)
+
+            # Dry-run remains allowed for previewing release notes.
+            dry_staged = _run_prepare(
+                root,
+                "--dry-run",
+                "--changed-zh",
+                "预览发布说明",
+                "--changed-en",
+                "Preview release notes",
+            )
+            self.assertEqual(dry_staged.returncode, 0, dry_staged.stderr)
+
+            _run_git(root, "reset", "HEAD", "--", "staged-note.txt")
+            (root / "staged-note.txt").unlink()
+
+            # 2. Uncommitted working-tree edit to a release manifest must be blocked.
+            mygo_path = root / "console/mygo.json"
+            original_mygo = mygo_path.read_text(encoding="utf-8")
+            dirty_data = json.loads(original_mygo)
+            dirty_data["description"] = "uncommitted dirty edit"
+            mygo_path.write_text(
+                json.dumps(dirty_data, indent=2) + "\n", encoding="utf-8", newline="\n"
+            )
+            blocked_dirty = _run_prepare(
+                root,
+                "--changed-zh",
+                "拦截脏版本清单",
+                "--changed-en",
+                "Block dirty release manifest",
+                "--notes-output",
+                str(root / "notes-dirty.md"),
+            )
+            self.assertNotEqual(blocked_dirty.returncode, 0)
+            self.assertIn("uncommitted working-tree edits", blocked_dirty.stderr)
+            self.assertIn("console/mygo.json", blocked_dirty.stderr)
+            self.assertEqual(
+                json.loads(mygo_path.read_text(encoding="utf-8"))["version"], "0.1.59"
+            )
+
+            # 3. Clean index + clean manifests passes with the valid HEAD receipt.
+            mygo_path.write_text(original_mygo, encoding="utf-8", newline="\n")
+            allowed = _run_prepare(
+                root,
+                "--changed-zh",
+                "干净工作区通过预检门禁",
+                "--changed-en",
+                "Pass gate with clean handoff",
+                "--notes-output",
+                str(root / "notes-ok.md"),
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertEqual(
+                json.loads(mygo_path.read_text(encoding="utf-8"))["version"], "0.1.60"
+            )
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             original = root / "mygo.json"

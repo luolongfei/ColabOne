@@ -53,7 +53,8 @@ def colabone_benchmark_summary(chunks: list[dict], *, requested_chunks: int,
             "visual_stability": "not_assessed",
             "stable_delivery": (paced and complete
                                 and len(steady) >= 100 and drift is not None and drift < .5
-                                and fps >= 23.5 and max(gaps) <= 1.0
+                                and fps is not None and fps >= 23.5
+                                and bool(gaps) and max(gaps) <= 1.0
                                 and colabone_percentile(gaps, .95) <= .55)}
 
 
@@ -119,8 +120,8 @@ async def colabone_run_benchmark(args) -> dict:
     try:
         video = await asyncio.create_subprocess_exec(*video_command, stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.DEVNULL, stderr=encoder_log)
-        async with websockets.connect(args.url, max_size=256 * 1024**2, compression=None,
-                                       open_timeout=30, ping_timeout=180) as ws:
+        async with websockets.connect(args.url, proxy=None, max_size=256 * 1024**2,
+                                       compression=None, open_timeout=30, ping_timeout=180) as ws:
             await ws.send(msgspec.msgpack.encode({"type": "init", "prompt": prompt,
                 "first_frame": args.portrait.read_bytes(), "seed": seed, "quality": args.quality,
                 "condition_inputs": conditions, "max_chunks": chunks_count,

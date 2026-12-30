@@ -534,7 +534,24 @@ def test_package_stages_native_installer_updater_artifacts_and_optional_portable
     (dist_dir / "colabone-0.1.7-windows-amd64.tar.gz").write_bytes(b"tar-stub")
     (dist_dir / "colabone-0.1.6-to-0.1.7-windows-amd64.delta").write_bytes(b"delta-stub")
     (dist_dir / "update-windows-amd64.json").write_text(
-        json.dumps({"version": "0.1.7", "url": "https://example.invalid/a.tar.gz", "size": 8, "signature": "sig", "signature2": "sig2"}),
+        json.dumps(
+            {
+                "version": "0.1.7",
+                "url": "https://example.invalid/colabone-0.1.7-windows-amd64.tar.gz",
+                "size": 8,
+                "signature": "sig",
+                "signature2": "sig2",
+                "deltas": [
+                    {
+                        "from": "0.1.6",
+                        "url": "https://example.invalid/colabone-0.1.6-to-0.1.7-windows-amd64.delta",
+                        "size": 10,
+                        "signature": "dsig",
+                        "signature2": "dsig2",
+                    }
+                ],
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -764,3 +781,214 @@ def test_run_pytest_retries_only_small_lastfailed_sets_and_never_masks_collectio
     with pytest.raises(subprocess.CalledProcessError):
         install_mod._run_pytest(("tests",), reruns=1)
     assert len(calls) == 1
+
+
+def test_stage_mygo_updater_artifacts_rolls_back_partial_copies_and_ignores_unreferenced_deltas(
+    tmp_path, monkeypatch
+):
+    platform_dir = tmp_path / "console-dist" / "windows-amd64"
+    platform_dir.mkdir(parents=True)
+    out = tmp_path / "out"
+    out.mkdir()
+
+    (platform_dir / "colabone-0.1.7-windows-amd64.tar.gz").write_bytes(b"archive")
+    (platform_dir / "colabone-0.1.6-to-0.1.7-windows-amd64.delta").write_bytes(b"delta-valid")
+    (platform_dir / "colabone-0.1.5-to-0.1.7-windows-amd64.delta").write_bytes(b"delta-stray")
+    (platform_dir / "update-windows-amd64.json").write_text(
+        json.dumps(
+            {
+                "version": "0.1.7",
+                "url": "https://example.invalid/colabone-0.1.7-windows-amd64.tar.gz",
+                "size": 7,
+                "signature": "sig",
+                "signature2": "sig2",
+                "deltas": [
+                    {
+                        "from": "0.1.6",
+                        "url": "https://example.invalid/colabone-0.1.6-to-0.1.7-windows-amd64.delta",
+                        "size": 11,
+                        "signature": "dsig",
+                        "signature2": "dsig2",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Unreferenced stray delta file must not be staged.
+    copied = package_mod.stage_mygo_updater_artifacts(
+        platform_dir, out, "0.1.7", "windows", "amd64"
+    )
+    assert [p.name for p in copied] == [
+        "colabone-0.1.7-windows-amd64.tar.gz",
+        "colabone-0.1.6-to-0.1.7-windows-amd64.delta",
+        "update-windows-amd64.json",
+    ]
+    assert not (out / "colabone-0.1.5-to-0.1.7-windows-amd64.delta").exists()
+
+    # Mid-copy error must clean up earlier copied updater files in out.
+    fail_out = tmp_path / "fail-out"
+    fail_out.mkdir()
+    real_copy2 = package_mod.shutil.copy2
+
+    def fail_on_manifest(src, dst, *a, **kw):
+        if Path(src).name == "update-windows-amd64.json":
+            raise OSError("disk full")
+        return real_copy2(src, dst, *a, **kw)
+
+    monkeypatch.setattr(package_mod.shutil, "copy2", fail_on_manifest)
+    with pytest.raises(OSError, match="disk full"):
+        package_mod.stage_mygo_updater_artifacts(
+            platform_dir, fail_out, "0.1.7", "windows", "amd64"
+        )
+    assert list(fail_out.iterdir()) == []
+
+
+def test_runtime_bundle_ps1_encoding_timeout_and_localappdata_stripping(
+    tmp_path, monkeypatch
+):
+    import subprocess
+
+    fake_home = tmp_path / "home"
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        mp.setenv("LOCALAPPDATA", "   ")
+        mp.setattr(runtime_bundle, "desktop_folder", lambda: fake_home / "Desktop")
+
+        for plat, expected_dir in (
+            ("darwin", fake_home / "Library" / "Application Support"),
+            ("win32", fake_home / "AppData" / "Local"),
+            ("linux", fake_home / ".local" / "share"),
+        ):
+            mp.setattr(sys, "platform", plat)
+            paths = runtime_bundle.ColabOneInstallPaths()
+            assert paths.local_appdata == expected_dir
+
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = dict(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="C:\\Users\\张三\\Desktop\n", stderr="")
+
+    monkeypatch.setattr(runtime_bundle.shutil, "which", lambda name: "/usr/bin/pwsh")
+    monkeypatch.setattr(runtime_bundle.subprocess, "run", fake_run)
+    res = runtime_bundle.run_ps1("Write-Output 'ok'", ["arg1"], timeout=45)
+    assert res.returncode == 0
+    assert captured["kwargs"]["timeout"] == 45
+    assert captured["kwargs"]["encoding"] == "utf-8"
+    assert "UTF8Encoding" in captured["cmd"][3]
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    desk = runtime_bundle.desktop_folder()
+    assert desk == Path("C:\\Users\\张三\\Desktop")
+    assert captured["kwargs"]["encoding"] == "utf-8"
+    assert "UTF8Encoding" in captured["cmd"][3]
+
+
+def test_benchmark_avatar_mini_handles_zero_elapsed_and_stop_process_race():
+    import os
+    from tools import benchmark_avatar_mini as bench
+    from tools import benchmark_avatar_mini_live as bench_live
+
+    chunks = [
+        {"index": i, "frames": 13 if i == 0 else 12, "sent_s": 0.0, "received_s": 1.0}
+        for i in range(120)
+    ]
+    summary = bench.colabone_benchmark_summary(
+        chunks, requested_chunks=120, warmup_chunks=20, paced=True
+    )
+    assert summary["steady_fps"] is None
+    assert summary["stable_delivery"] is False
+
+    class _VanishingProc:
+        pid = 999999
+        def poll(self):
+            return None
+        def wait(self, timeout=None):
+            return 0
+
+    real_killpg = getattr(os, "killpg", None)
+    if real_killpg is not None:
+        from unittest.mock import patch
+        with patch.object(bench_live.os, "killpg", side_effect=ProcessLookupError):
+            bench_live.colabone_stop_owned_process(_VanishingProc())
+
+
+def test_prepare_cast_handles_null_notes_bool_height_broken_siblings_and_stage_cleanup(
+    tmp_path, monkeypatch
+):
+    import hashlib
+    import importlib.util
+
+    script_path = (
+        install_mod.ROOT
+        / ".agents/skills/colabone-import-character/scripts/prepare_cast.py"
+    )
+    spec = importlib.util.spec_from_file_location("colabone_prepare_cast_test", script_path)
+    assert spec is not None and spec.loader is not None
+    cast_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cast_mod)
+
+    lib = tmp_path / "refs"
+    broken = lib / "00-broken"
+    broken.mkdir(parents=True)
+    (broken / "profile.json").write_text("{corrupt-json", encoding="utf-8")
+
+    valid = lib / "01-alice"
+    valid.mkdir(parents=True)
+    img_bytes = b"\x89PNG\r\n\x1a\nfake-image"
+    (valid / "front.png").write_bytes(img_bytes)
+    img_sha = hashlib.sha256(img_bytes).hexdigest()
+    (valid / "profile.json").write_text(
+        json.dumps(
+            {
+                "name": "Alice",
+                "notes": None,
+                "heightCm": True,
+                "cover": "front.png",
+                "photos": [{"path": "front.png", "sha256": img_sha}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Broken sibling profile must not abort locating Alice.
+    folder, profile = cast_mod.locate("Alice", lib, None)
+    assert folder == valid.resolve()
+
+    # Run main --check: notes=None and heightCm=True must NOT trigger staging or corrupt notes.
+    monkeypatch.setattr(cast_mod, "GTA", tmp_path / "missing-gta")
+    monkeypatch.setattr(
+        cast_mod.subprocess,
+        "check_output",
+        lambda cmd, **kw: "C:\\fake\\alice\n",
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["prepare_cast.py", "Alice", "--root", str(lib), "--check"]
+    )
+    import io
+    from contextlib import redirect_stdout
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        cast_mod.main()
+    payload = json.loads(buf.getvalue())
+    assert payload["needs_staging"] is False
+    assert payload["temporary_copy"] is None
+    assert payload["select_folder"] == "C:\\fake\\alice"
+
+    # Failed stage() must remove its temporary colabone-cast-* directory.
+    created_dirs: list[Path] = []
+    real_mkdtemp = cast_mod.tempfile.mkdtemp
+
+    def track_mkdtemp(**kw):
+        d = real_mkdtemp(dir=str(tmp_path), **kw)
+        created_dirs.append(Path(d))
+        return d
+
+    monkeypatch.setattr(cast_mod.tempfile, "mkdtemp", track_mkdtemp)
+    with pytest.raises(ValueError, match="复制期间照片已改变"):
+        cast_mod.stage(valid, profile, {"front.png": "0" * 64})
+    assert len(created_dirs) == 1
+    assert not created_dirs[0].exists()

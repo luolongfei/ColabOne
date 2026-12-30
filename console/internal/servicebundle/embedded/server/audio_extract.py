@@ -52,11 +52,14 @@ from common.comfyui import (
 )
 from common.files import atomic_json, colabone_sanitized_subprocess_env
 from server.audio_extract_engines import (
+    COLABONE_AUDIO_CACHE_GROUPS,
     COLABONE_AUDIO_EXTRACT_MODELS,
     ColabOneAudioExtractEnvManager,
 )
 
 MAX_TOTAL_AUDIO_EXTRACT_UPLOAD_BYTES = 1536 * 1024 * 1024  # 1.5 GiB bounded LRU cache
+MAX_ACTIVE_AUDIO_EXTRACT_UPLOADS = 8
+ACTIVE_UPLOAD_IDLE_TTL_SEC = 1800.0  # 30 minutes idle expiry for abandoned chunk uploads
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._\-\u4e00-\u9fff]+")
 
 
@@ -745,10 +748,22 @@ def _open_pcm_wav_or_transcode(path: Path) -> tuple[Path, Path | None]:
         tmp_path = Path(tmp_name)
         env = colabone_sanitized_subprocess_env()
         proc = subprocess.run(
-            ["ffmpeg", "-y", "-i", str(path), "-c:a", "pcm_s24le", str(tmp_path)],
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                str(path),
+                "-c:a",
+                "pcm_s24le",
+                str(tmp_path),
+            ],
             capture_output=True,
             text=True,
             check=False,
+            stdin=subprocess.DEVNULL,
             env=env,
             timeout=180,
         )
@@ -855,6 +870,16 @@ class ColabOneAudioExtractRunner:
         return self.uploads_dir / "index.json"
 
     def _load_uploads_index(self) -> None:
+        if self.uploads_dir.is_dir() and not self.uploads_dir.is_symlink():
+            try:
+                for entry in self.uploads_dir.iterdir():
+                    if entry.name.startswith(".part_") and entry.is_file() and not entry.is_symlink():
+                        try:
+                            entry.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
         idx_path = self._uploads_index_path()
         if not idx_path.is_file() or idx_path.is_symlink():
             return
@@ -876,11 +901,38 @@ class ColabOneAudioExtractRunner:
 
     def _evict_uploads_locked(self, reserve_bytes: int) -> None:
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        # Expire abandoned in-progress uploads past the idle TTL and unlink their .part_* files.
+        stale_ids = [
+            uid
+            for uid, st in self._active_uploads.items()
+            if (now - float(st.get("updated_at") or st.get("created_at") or 0.0))
+            > ACTIVE_UPLOAD_IDLE_TTL_SEC
+        ]
+        for uid in stale_ids:
+            st = self._active_uploads.pop(uid, None)
+            if not st:
+                continue
+            part_fp = Path(str(st.get("part_path") or ""))
+            try:
+                if part_fp.exists() and not part_fp.is_symlink():
+                    part_fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if len(self._active_uploads) >= MAX_ACTIVE_AUDIO_EXTRACT_UPLOADS:
+            raise ValueError("并发声音提取上传会话数已达上限，请等待现有上传完成后再试")
+
+        active_bytes = sum(
+            max(int(st.get("received") or 0), int(st.get("total_size") or 0))
+            for st in self._active_uploads.values()
+        )
         entries = sorted(
             self._completed_uploads.items(),
             key=lambda kv: float(kv[1].get("last_used") or kv[1].get("created_at") or 0.0),
         )
-        used = sum(int(v.get("size") or 0) for _, v in entries)
+        used = active_bytes + sum(int(v.get("size") or 0) for _, v in entries)
+        evicted_any = False
         for mid, meta in entries:
             if used + reserve_bytes <= MAX_TOTAL_AUDIO_EXTRACT_UPLOAD_BYTES:
                 break
@@ -893,6 +945,9 @@ class ColabOneAudioExtractRunner:
             used = max(0, used - int(meta.get("size") or 0))
             self._completed_uploads.pop(mid, None)
             self._probe_cache.pop(mid, None)
+            evicted_any = True
+        if evicted_any:
+            self._save_uploads_index_locked()
         if used + reserve_bytes > MAX_TOTAL_AUDIO_EXTRACT_UPLOAD_BYTES:
             raise ValueError("远端声音提取上传缓存已达 1.5 GB 上限，请清理缓存或减少同时保留的大文件")
 
@@ -932,6 +987,7 @@ class ColabOneAudioExtractRunner:
             if part_path.is_symlink():
                 raise ValueError("上传临时文件不能是符号链接")
             part_path.write_bytes(b"")
+            now = time.time()
             self._active_uploads[upload_id] = {
                 "upload_id": upload_id,
                 "owner_scope": owner_scope,
@@ -942,7 +998,8 @@ class ColabOneAudioExtractRunner:
                 "received": 0,
                 "part_path": str(part_path),
                 "hasher": hashlib.sha256(),
-                "created_at": time.time(),
+                "created_at": now,
+                "updated_at": now,
             }
             return {
                 "ok": True,
@@ -978,6 +1035,7 @@ class ColabOneAudioExtractRunner:
                 fh.write(chunk)
             state["hasher"].update(chunk)
             state["received"] = new_total
+            state["updated_at"] = time.time()
             return {
                 "ok": True,
                 "upload_id": req.upload_id,
@@ -1067,13 +1125,23 @@ class ColabOneAudioExtractRunner:
             "ffprobe",
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-show_entries",
             "format=duration,size:stream=codec_type,codec_name,width,height,r_frame_rate,sample_rate,channels",
             "-of",
             "json",
             str(media_path),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env, timeout=60)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=60,
+        )
         if proc.returncode != 0:
             return {
                 "duration_sec": 0.0,
@@ -1242,7 +1310,10 @@ class ColabOneAudioExtractRunner:
                     subprocess.run(
                         [
                             "ffmpeg",
+                            "-nostdin",
                             "-y",
+                            "-protocol_whitelist",
+                            "file,pipe",
                             "-ss",
                             f"{ts:.3f}",
                             "-i",
@@ -1257,6 +1328,7 @@ class ColabOneAudioExtractRunner:
                         ],
                         capture_output=True,
                         check=False,
+                        stdin=subprocess.DEVNULL,
                         env=env,
                         timeout=60,
                     )
@@ -1288,6 +1360,7 @@ class ColabOneAudioExtractRunner:
         self,
         req: ColabOneAudioExtractSam3PreviewRequest,
         *,
+        task_id: str = "",
         is_cancelled: Callable[[], bool] | None = None,
         on_progress: Callable[[float, str], None] | None = None,
     ) -> dict[str, Any]:
@@ -1300,12 +1373,16 @@ class ColabOneAudioExtractRunner:
         if dur > 0.2 and target_sec >= dur:
             target_sec = max(0.0, dur - 0.1)
         env = colabone_sanitized_subprocess_env()
+        effective_task_id = str(task_id or req.task_id or "").strip()
         with tempfile.TemporaryDirectory(prefix="co_ae_sam3_") as td:
             frame_path = Path(td) / "frame.png"
             fproc = subprocess.run(
                 [
                     "ffmpeg",
+                    "-nostdin",
                     "-y",
+                    "-protocol_whitelist",
+                    "file,pipe",
                     "-ss",
                     f"{target_sec:.3f}",
                     "-i",
@@ -1319,6 +1396,7 @@ class ColabOneAudioExtractRunner:
                 capture_output=True,
                 text=True,
                 check=False,
+                stdin=subprocess.DEVNULL,
                 env=env,
                 timeout=60,
             )
@@ -1335,7 +1413,7 @@ class ColabOneAudioExtractRunner:
                     "text_hint": req.text_hint,
                     "hf_token": req.hf_token,
                 },
-                task_id=req.task_id,
+                task_id=effective_task_id,
                 is_cancelled=is_cancelled,
                 on_progress=on_progress,
                 timeout_seconds=300.0,
@@ -1443,14 +1521,22 @@ class ColabOneAudioExtractRunner:
     ) -> tuple[Path, Path | None]:
         env = colabone_sanitized_subprocess_env()
         audio_out = work_dir / "source_48k.wav"
-        cmd = ["ffmpeg", "-y"]
+        cmd = ["ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe"]
         if start_sec > 0.0:
             cmd += ["-ss", f"{start_sec:.3f}"]
         cmd += ["-i", str(media_path)]
         if end_sec > start_sec:
             cmd += ["-t", f"{end_sec - start_sec:.3f}"]
         cmd += ["-vn", "-acodec", "pcm_s24le", "-ar", "48000", "-ac", "2", str(audio_out)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env, timeout=600)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=600,
+        )
         if proc.returncode != 0 or not audio_out.is_file():
             raise RuntimeError(f"FFmpeg 音轨无损抽取失败：{proc.stderr[-300:]}")
 
@@ -1458,14 +1544,22 @@ class ColabOneAudioExtractRunner:
         if has_video:
             if start_sec > 0.0 or end_sec > 0.0:
                 clipped_video = work_dir / "source_clip.mp4"
-                vcmd = ["ffmpeg", "-y"]
+                vcmd = ["ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe"]
                 if start_sec > 0.0:
                     vcmd += ["-ss", f"{start_sec:.3f}"]
                 vcmd += ["-i", str(media_path)]
                 if end_sec > start_sec:
                     vcmd += ["-t", f"{end_sec - start_sec:.3f}"]
                 vcmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", str(clipped_video)]
-                vproc = subprocess.run(vcmd, capture_output=True, text=True, check=False, env=env, timeout=600)
+                vproc = subprocess.run(
+                    vcmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                    timeout=600,
+                )
                 if vproc.returncode != 0 or not clipped_video.is_file():
                     clipped_video = media_path
             else:
@@ -1476,11 +1570,48 @@ class ColabOneAudioExtractRunner:
         env = colabone_sanitized_subprocess_env()
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         if fmt == "flac":
-            cmd = ["ffmpeg", "-y", "-i", str(src_wav), "-ar", "48000", "-c:a", "flac", str(dst_path)]
+            cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                str(src_wav),
+                "-ar",
+                "48000",
+                "-c:a",
+                "flac",
+                str(dst_path),
+            ]
         else:
-            cmd = ["ffmpeg", "-y", "-i", str(src_wav), "-ar", "48000", "-c:a", "pcm_s24le", str(dst_path)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env, timeout=600)
-        if proc.returncode != 0 or not dst_path.is_file():
+            cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-i",
+                str(src_wav),
+                "-ar",
+                "48000",
+                "-c:a",
+                "pcm_s24le",
+                str(dst_path),
+            ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=600,
+        )
+        if proc.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
+            dst_path.unlink(missing_ok=True)
+            if fmt == "flac":
+                raise RuntimeError(f"FFmpeg FLAC 无损编码失败：{(proc.stderr or '')[-300:]}")
             shutil.copy2(src_wav, dst_path)
         return dst_path
 
@@ -1488,7 +1619,10 @@ class ColabOneAudioExtractRunner:
         env = colabone_sanitized_subprocess_env()
         cmd = [
             "ffmpeg",
+            "-nostdin",
             "-y",
+            "-protocol_whitelist",
+            "file,pipe",
             "-ss",
             f"{max(0.0, start_sec):.3f}",
             "-i",
@@ -1501,7 +1635,14 @@ class ColabOneAudioExtractRunner:
             "pcm_s16le",
             str(dst_wav),
         ]
-        subprocess.run(cmd, capture_output=True, check=True, env=env, timeout=180)
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            timeout=180,
+        )
         return dst_wav
 
     def _render_speaker_masked_track(
@@ -1526,88 +1667,107 @@ class ColabOneAudioExtractRunner:
         merged: list[dict[str, Any]],
         dst_wav: Path,
     ) -> Path:
-        with wave.open(str(vocal_wav), "rb") as src, wave.open(str(dst_wav), "wb") as out:
-            ch = src.getnchannels()
-            sw = src.getsampwidth()
-            sr = src.getframerate()
+        try:
+            import numpy as np  # type: ignore
+        except ImportError:
+            np = None
+
+        if np is not None:
+            try:
+                with wave.open(str(vocal_wav), "rb") as src, wave.open(str(dst_wav), "wb") as out:
+                    ch = src.getnchannels()
+                    sw = src.getsampwidth()
+                    sr = src.getframerate()
+                    out.setnchannels(1)
+                    out.setsampwidth(2)
+                    out.setframerate(sr)
+                    fade = max(1, int(sr * 0.025))
+                    spans = [
+                        (max(0, int(seg["start"] * sr)), max(0, int(seg["end"] * sr)))
+                        for seg in merged
+                        if seg["end"] > seg["start"]
+                    ]
+                    chunk_frames = max(4096, sr * 5)
+                    pos = 0
+                    while True:
+                        raw = src.readframes(chunk_frames)
+                        if not raw:
+                            break
+                        if sw == 2:
+                            a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                        elif sw == 4:
+                            a = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+                        else:
+                            b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+                            v = (
+                                b[:, 0].astype(np.int32)
+                                | (b[:, 1].astype(np.int32) << 8)
+                                | (b[:, 2].astype(np.int32) << 16)
+                            )
+                            v = np.where(v & 0x800000, v - 0x1000000, v)
+                            a = v.astype(np.float32) / 8388608.0
+                        if ch > 1:
+                            usable = (len(a) // ch) * ch
+                            mono = a[:usable].reshape(-1, ch).mean(axis=1)
+                        else:
+                            mono = a
+                        n_cur = len(mono)
+                        mask = np.zeros(n_cur, dtype=np.float32)
+                        c_end = pos + n_cur
+                        for s_idx, e_idx in spans:
+                            if e_idx <= pos or s_idx >= c_end:
+                                continue
+                            lo = max(pos, s_idx) - pos
+                            hi = min(c_end, e_idx) - pos
+                            seg_m = np.ones(hi - lo, dtype=np.float32)
+                            f_in_end = min(hi, max(lo, s_idx + fade - pos))
+                            if f_in_end > lo:
+                                idxs = np.arange(lo, f_in_end, dtype=np.float32) + float(pos - s_idx)
+                                seg_m[: f_in_end - lo] = np.minimum(seg_m[: f_in_end - lo], idxs / float(fade))
+                            f_out_start = max(lo, min(hi, e_idx - fade - pos))
+                            if hi > f_out_start:
+                                rem = float(e_idx - 1 - pos) - np.arange(f_out_start, hi, dtype=np.float32)
+                                seg_m[f_out_start - lo :] = np.minimum(
+                                    seg_m[f_out_start - lo :], np.maximum(0.0, rem / float(fade))
+                                )
+                            mask[lo:hi] = np.maximum(mask[lo:hi], seg_m)
+                        gated = np.clip(mono * mask, -1.0, 1.0)
+                        pcm16 = np.round(gated * 32767.0).astype("<i2")
+                        out.writeframes(pcm16.tobytes())
+                        pos = c_end
+                return dst_wav
+            except Exception:
+                dst_wav.unlink(missing_ok=True)
+
+        mono, sr = _read_wav_mono_float(vocal_wav)
+        fade = max(1, int(sr * 0.025))
+        spans = [
+            (max(0, int(seg["start"] * sr)), max(0, int(seg["end"] * sr)))
+            for seg in merged
+            if seg["end"] > seg["start"]
+        ]
+        n = len(mono)
+        mask_py = [0.0] * n
+        for s_idx, e_idx in spans:
+            s0 = max(0, s_idx)
+            e0 = min(n, e_idx)
+            for i in range(s0, e0):
+                val = 1.0
+                if i - s0 < fade:
+                    val = min(val, float(i - s0) / float(fade))
+                if e0 - 1 - i < fade:
+                    val = min(val, float(e0 - 1 - i) / float(fade))
+                if val > mask_py[i]:
+                    mask_py[i] = val
+        pcm = array.array(
+            "h",
+            (int(round(max(-1.0, min(1.0, mono[i] * mask_py[i])) * 32767.0)) for i in range(n)),
+        )
+        with wave.open(str(dst_wav), "wb") as out:
             out.setnchannels(1)
             out.setsampwidth(2)
             out.setframerate(sr)
-            fade = max(1, int(sr * 0.025))
-            spans = [
-                (max(0, int(seg["start"] * sr)), max(0, int(seg["end"] * sr)))
-                for seg in merged
-                if seg["end"] > seg["start"]
-            ]
-            chunk_frames = max(4096, sr * 5)
-            pos = 0
-            try:
-                import numpy as np  # type: ignore
-
-                while True:
-                    raw = src.readframes(chunk_frames)
-                    if not raw:
-                        break
-                    if sw == 2:
-                        a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-                    elif sw == 4:
-                        a = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
-                    else:
-                        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
-                        v = (
-                            b[:, 0].astype(np.int32)
-                            | (b[:, 1].astype(np.int32) << 8)
-                            | (b[:, 2].astype(np.int32) << 16)
-                        )
-                        v = np.where(v & 0x800000, v - 0x1000000, v)
-                        a = v.astype(np.float32) / 8388608.0
-                    if ch > 1:
-                        usable = (len(a) // ch) * ch
-                        mono = a[:usable].reshape(-1, ch).mean(axis=1)
-                    else:
-                        mono = a
-                    n_cur = len(mono)
-                    mask = np.zeros(n_cur, dtype=np.float32)
-                    c_end = pos + n_cur
-                    for s_idx, e_idx in spans:
-                        if e_idx <= pos or s_idx >= c_end:
-                            continue
-                        lo = max(pos, s_idx) - pos
-                        hi = min(c_end, e_idx) - pos
-                        seg_m = np.ones(hi - lo, dtype=np.float32)
-                        f_in_end = min(hi, max(lo, s_idx + fade - pos))
-                        if f_in_end > lo:
-                            idxs = np.arange(lo, f_in_end, dtype=np.float32) + float(pos - s_idx)
-                            seg_m[: f_in_end - lo] = np.minimum(seg_m[: f_in_end - lo], idxs / float(fade))
-                        f_out_start = max(lo, min(hi, e_idx - fade - pos))
-                        if hi > f_out_start:
-                            rem = float(e_idx - 1 - pos) - np.arange(f_out_start, hi, dtype=np.float32)
-                            seg_m[f_out_start - lo :] = np.minimum(
-                                seg_m[f_out_start - lo :], np.maximum(0.0, rem / float(fade))
-                            )
-                        mask[lo:hi] = np.maximum(mask[lo:hi], seg_m)
-                    gated = np.clip(mono * mask, -1.0, 1.0)
-                    pcm16 = np.round(gated * 32767.0).astype("<i2")
-                    out.writeframes(pcm16.tobytes())
-                    pos = c_end
-            except Exception:
-                src.rewind()
-                mono, _ = _read_wav_mono_float(vocal_wav)
-                n = len(mono)
-                mask_py = [0.0] * n
-                for s_idx, e_idx in spans:
-                    s0 = max(0, s_idx)
-                    e0 = min(n, e_idx)
-                    for i in range(s0, e0):
-                        val = 1.0
-                        if i - s0 < fade:
-                            val = min(val, float(i - s0) / float(fade))
-                        if e0 - 1 - i < fade:
-                            val = min(val, float(e0 - 1 - i) / float(fade))
-                        if val > mask_py[i]:
-                            mask_py[i] = val
-                pcm = array.array("h", (int(round(max(-1.0, min(1.0, mono[i] * mask_py[i])) * 32767.0)) for i in range(n)))
-                out.writeframes(pcm.tobytes())
+            out.writeframes(pcm.tobytes())
         return dst_wav
 
     def run(
@@ -1741,8 +1901,11 @@ class ColabOneAudioExtractRunner:
                             task=task,
                             usage_path=usage_path,
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._log(
+                            f"声音提取前远端磁盘自动回收失败（继续尝试执行）：{exc}",
+                            "warning",
+                        )
 
         with tempfile.TemporaryDirectory(prefix="co_ae_run_") as td:
             work_dir = Path(td)
@@ -1856,33 +2019,57 @@ class ColabOneAudioExtractRunner:
                 is_visual = "sam3_visual_audio" in plan["stages"]
                 if "flowsep_text_fallback" in plan["stages"]:
                     try:
-                        self.env_mgr.ensure_optional_repo("flowsep")
+                        self.env_mgr.ensure_optional_repo(
+                            "flowsep",
+                            task_id=task.id,
+                            is_cancelled=is_cancelled,
+                        )
                     except Exception as exc:
                         self._log(f"FlowSep 兜底仓库拉取跳过：{exc}", "warning")
                 vp_payload = spec.visual_prompt.model_dump()
                 if is_visual and clip_video is not None and clip_video != media_path and spec.start_sec > 0.0:
                     vp_payload["frame_sec"] = max(0.0, float(vp_payload.get("frame_sec") or 0.0) - spec.start_sec)
                 report(15.0, "Stage 1：正在执行 Meta SAM Audio 万能视觉/文本抠音...")
+                sam_job_payload = {
+                    "action": "sam_audio_visual" if is_visual else "sam_audio_text",
+                    "audio_path": str(audio_48k),
+                    "video_path": str(clip_video) if clip_video else "",
+                    "video_fps": info["fps"],
+                    "output_dir": str(work_dir / "sam_out"),
+                    "text_prompt": spec.text_prompt,
+                    "visual_prompt": vp_payload,
+                    "sam_model_repo": plan["sam_model_repo"],
+                    "predict_spans": plan["sam_predict_spans"],
+                    "reranking_candidates": plan["sam_reranking_candidates"],
+                    "hf_token": hf_token,
+                    "flowsep_repo_dir": str(self.env_mgr.repos_root / "flowsep"),
+                }
                 sam_res = self.env_mgr.run_worker(
                     "audio_sam",
-                    {
-                        "action": "sam_audio_visual" if is_visual else "sam_audio_text",
-                        "audio_path": str(audio_48k),
-                        "video_path": str(clip_video) if clip_video else "",
-                        "video_fps": info["fps"],
-                        "output_dir": str(work_dir / "sam_out"),
-                        "text_prompt": spec.text_prompt,
-                        "visual_prompt": vp_payload,
-                        "sam_model_repo": plan["sam_model_repo"],
-                        "predict_spans": plan["sam_predict_spans"],
-                        "reranking_candidates": plan["sam_reranking_candidates"],
-                        "hf_token": hf_token,
-                        "flowsep_repo_dir": str(self.env_mgr.repos_root / "flowsep"),
-                    },
+                    sam_job_payload,
                     task_id=task.id,
                     is_cancelled=is_cancelled,
                     on_progress=lambda p, m: report(15.0 + p * 0.65, m),
                 )
+                if not is_visual and sam_res.get("gated_required") and not sam_res.get("ok") and hf_token:
+                    report(22.0, "当前 HF Token 未获 Meta SAM Audio 授权，正在拉取并切换至无门控 FlowSep 兜底...")
+                    try:
+                        self.env_mgr.ensure_optional_repo(
+                            "flowsep",
+                            task_id=task.id,
+                            is_cancelled=is_cancelled,
+                        )
+                        fallback_job = dict(sam_job_payload)
+                        fallback_job["hf_token"] = ""
+                        sam_res = self.env_mgr.run_worker(
+                            "audio_sam",
+                            fallback_job,
+                            task_id=task.id,
+                            is_cancelled=is_cancelled,
+                            on_progress=lambda p, m: report(25.0 + p * 0.55, m),
+                        )
+                    except Exception as exc:
+                        self._log(f"FlowSep 兜底回退失败：{exc}", "warning")
                 if sam_res.get("gated_required") and not sam_res.get("ok"):
                     raise ValueError(str(sam_res.get("error") or "该模式需要已获授权的 Hugging Face Token"))
                 tgt = Path(str(sam_res.get("target_path") or ""))
@@ -2089,8 +2276,12 @@ class ColabOneAudioExtractRunner:
                         is_cancelled=is_cancelled,
                         on_progress=lambda p, m: report(34.0 + p * 0.14, m),
                     )
-                    if rv_res.get("stems", {}).get("vocals"):
-                        vocals_wav = Path(rv_res["stems"]["vocals"])
+                    rv_stems = dict(rv_res.get("stems") or {})
+                    if not rv_stems.get("vocals"):
+                        msg = f"Stage 2 RoFormer 人声提纯未产出 vocals 音轨（返回分轨：{sorted(rv_stems.keys())}）"
+                        self._log(msg, "warning")
+                        raise RuntimeError(msg)
+                    vocals_wav = Path(rv_stems["vocals"])
 
                 if "crowd_remove" in plan["stages"]:
                     report(49.0, "Stage 2：正在剥离现场观众欢呼与掌声...")
@@ -2106,9 +2297,13 @@ class ColabOneAudioExtractRunner:
                         task_id=task.id,
                         is_cancelled=is_cancelled,
                     )
-                    cleaned = cr_res.get("stems", {}).get("other") or cr_res.get("stems", {}).get("vocals")
-                    if cleaned:
-                        vocals_wav = Path(cleaned)
+                    cr_stems = dict(cr_res.get("stems") or {})
+                    cleaned = cr_stems.get("other") or cr_stems.get("vocals")
+                    if not cleaned:
+                        msg = f"Stage 2 观众欢呼剥离未产出目标洁净音轨（返回分轨：{sorted(cr_stems.keys())}）"
+                        self._log(msg, "warning")
+                        raise RuntimeError(msg)
+                    vocals_wav = Path(cleaned)
 
                 if "dereverb" in plan["stages"]:
                     report(53.0, "Stage 2：正在运行 Mel-Band RoFormer 录音棚去混响...")
@@ -2124,8 +2319,12 @@ class ColabOneAudioExtractRunner:
                         task_id=task.id,
                         is_cancelled=is_cancelled,
                     )
-                    if dr_res.get("stems", {}).get("noreverb"):
-                        vocals_wav = Path(dr_res["stems"]["noreverb"])
+                    dr_stems = dict(dr_res.get("stems") or {})
+                    if not dr_stems.get("noreverb"):
+                        msg = f"Stage 2 录音棚去混响未产出 noreverb 干声音轨（返回分轨：{sorted(dr_stems.keys())}）"
+                        self._log(msg, "warning")
+                        raise RuntimeError(msg)
+                    vocals_wav = Path(dr_stems["noreverb"])
 
                 if "clearvoice_se48k" in plan["stages"]:
                     report(58.0, "Stage 2：正在运行 MossFormer2_SE_48K 录音棚级降噪...")
@@ -2169,6 +2368,10 @@ class ColabOneAudioExtractRunner:
                         is_cancelled=is_cancelled,
                     )
                     mf_stems = dict(mf_res.get("stems") or {})
+                    if not (mf_stems.get("male") or mf_stems.get("female")):
+                        msg = f"Stage 3 男女声直接分轨未产出 male/female 音轨（返回分轨：{sorted(mf_stems.keys())}）"
+                        self._log(msg, "warning")
+                        raise RuntimeError(msg)
                     if mf_stems.get("male") and spec.gender_filter in ("all", "male_only", "split_both"):
                         register_stem(Path(mf_stems["male"]), stem_key="chorus_male", label="合唱纯男声分轨", category="voice_clone", gender="male", engine_used="bs_roformer_male_female")
                     if mf_stems.get("female") and spec.gender_filter in ("all", "female_only", "split_both"):
@@ -2271,7 +2474,11 @@ class ColabOneAudioExtractRunner:
                     selected_gids = sorted(global_segments.keys())
                     if "solospeech_tse" in plan["stages"] and ref_audio_path is not None:
                         report(78.0, "Stage 3：正在运行 SoloSpeech 生成式目标角色语音提取...")
-                        self.env_mgr.ensure_optional_repo("solospeech")
+                        self.env_mgr.ensure_optional_repo(
+                            "solospeech",
+                            task_id=task.id,
+                            is_cancelled=is_cancelled,
+                        )
                         ss_out = work_dir / "solospeech_target.wav"
                         self.env_mgr.run_worker(
                             "audio_diar",
@@ -2321,16 +2528,34 @@ class ColabOneAudioExtractRunner:
                         segs = global_segments.get(gid) or []
                         g_meta = global_gender.get(gid) or {"gender": "unknown", "f0_median_hz": 0.0}
                         g_str = str(g_meta["gender"])
+                        # Skip early only when gender is already definitively known to mismatch filter.
+                        if spec.gender_filter == "male_only" and g_str == "female":
+                            female_segs.extend(segs)
+                            continue
+                        if spec.gender_filter == "female_only" and g_str == "male":
+                            male_segs.extend(segs)
+                            continue
+                        spk_wav = work_dir / f"{gid.lower()}_dry.wav"
+                        self._render_speaker_masked_track(vocals_wav, segs, spk_wav)
+
+                        # Streaming 8 kHz analysis for F0 fallback BEFORE gender filtering and SR48K
+                        mono_spk, sr_spk = _read_wav_mono_decimated(spk_wav, target_sr=8000)
+                        if g_str == "unknown" and len(mono_spk) > sr_spk // 2:
+                            fb_g = estimate_pitch_gender(mono_spk, sr_spk)
+                            if fb_g["gender"] != "unknown":
+                                g_str = str(fb_g["gender"])
+                                g_meta = fb_g
+
                         if g_str == "male":
                             male_segs.extend(segs)
                         elif g_str == "female":
                             female_segs.extend(segs)
-                        if spec.gender_filter == "male_only" and g_str != "male":
+                        if (spec.gender_filter == "male_only" and g_str != "male") or (
+                            spec.gender_filter == "female_only" and g_str != "female"
+                        ):
+                            spk_wav.unlink(missing_ok=True)
                             continue
-                        if spec.gender_filter == "female_only" and g_str != "female":
-                            continue
-                        spk_wav = work_dir / f"{gid.lower()}_dry.wav"
-                        self._render_speaker_masked_track(vocals_wav, segs, spk_wav)
+
                         if spec.super_res_48k and spk_idx < 6:
                             sr_res = self.env_mgr.run_worker(
                                 "audio_sep",
@@ -2346,18 +2571,7 @@ class ColabOneAudioExtractRunner:
                             )
                             if sr_res.get("files"):
                                 spk_wav = Path(str(sr_res["files"][0]))
-
-                        # Streaming 8 kHz analysis for golden clip selection + F0 fallback if unknown
-                        mono_spk, sr_spk = _read_wav_mono_decimated(spk_wav, target_sr=8000)
-                        if g_str == "unknown" and len(mono_spk) > sr_spk // 2:
-                            fb_g = estimate_pitch_gender(mono_spk, sr_spk)
-                            if fb_g["gender"] != "unknown":
-                                g_str = str(fb_g["gender"])
-                                g_meta = fb_g
-                                if g_str == "male":
-                                    male_segs.extend(segs)
-                                elif g_str == "female":
-                                    female_segs.extend(segs)
+                                mono_spk, sr_spk = _read_wav_mono_decimated(spk_wav, target_sr=8000)
 
                         gender_zh = {"male": "男声", "female": "女声"}.get(g_str, "人声")
                         spk_label = f"角色 {spk_idx + 1}（{gender_zh} · {gid}）"

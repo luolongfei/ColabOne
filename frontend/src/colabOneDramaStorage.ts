@@ -40,6 +40,7 @@ export function colabOneDramaPhotoKeys(desk: ColabOneDramaDesk) {
 // Photos are immutable. A keystroke only persists the small edit list, never another copy of every image.
 export class ColabOneDramaStorage {
   private db?: IDBDatabase;
+  private saveQueue: Promise<void> = Promise.resolve();
   async open(
     scope: string,
   ): Promise<{ desk?: ColabOneDramaDesk; photos: Record<string, string> }> {
@@ -86,6 +87,19 @@ export class ColabOneDramaStorage {
   ) {
     if (!this.db) throw new Error("本机存储不可用");
     const data = JSON.parse(JSON.stringify(desk));
+    const photoSnap = { ...photos };
+    const task = this.saveQueue.then(() =>
+      this.writeTransaction(data, photoSnap, inboxHash),
+    );
+    this.saveQueue = task.catch(() => {});
+    return task;
+  }
+  private async writeTransaction(
+    data: ColabOneDramaDesk,
+    photos: Record<string, string>,
+    inboxHash?: string,
+  ) {
+    if (!this.db) throw new Error("本机存储不可用");
     const db = this.db;
     await new Promise<void>((ok, fail) => {
       const tx = db.transaction(["desk", "photos"], "readwrite");
@@ -110,8 +124,15 @@ export class ColabOneDramaStorage {
       };
     });
   }
+  async flush() {
+    await this.saveQueue;
+  }
   close() {
-    this.db?.close();
+    const db = this.db;
+    this.db = undefined;
+    void this.saveQueue.finally(() => {
+      db?.close();
+    });
   }
 }
 
@@ -209,7 +230,8 @@ export function colabOneDramaCard(
     }
     // A manual or automatic line break can put an internal comma at an edge.
     lines = lines.map(colabOneDramaSubtitleText).filter(Boolean);
-    if (lines.length * size * 1.6 < h * 0.86) break;
+    const maxTextHeight = align === "lower" ? h * 0.48 : h * 0.86;
+    if (lines.length * size * 1.6 < maxTextHeight) break;
     size -= 2;
   } while (size > 12);
   const anchorY = align === "lower" ? h * 0.72 : h / 2;

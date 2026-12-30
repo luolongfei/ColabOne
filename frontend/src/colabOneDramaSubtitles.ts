@@ -452,25 +452,64 @@ export function colabOneExtractFontFamilyName(bytes: Uint8Array): string {
   return candidates[0]?.text ?? "";
 }
 
-const registeredBrowserFonts = new Map<string, { url: string; face: FontFace }>();
+const MAX_REGISTERED_BROWSER_FONTS = 12;
+const registeredBrowserFonts = new Map<
+  string,
+  { fingerprint: string; face: FontFace }
+>();
+
+function fingerprintFontDataUrl(dataUrl: string): string {
+  const len = dataUrl.length;
+  let h1 = 0x811c9dc5;
+  const step = Math.max(1, Math.floor(len / 4096));
+  for (let i = 0; i < len; i += step) {
+    h1 ^= dataUrl.charCodeAt(i);
+    h1 = Math.imul(h1, 0x01000193);
+  }
+  let h2 = 0x811c9dc5;
+  const tailStart = Math.max(0, len - 512);
+  for (let i = tailStart; i < len; i += 1) {
+    h2 ^= dataUrl.charCodeAt(i);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return `${len}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
 
 export async function colabOneRegisterCustomFontFace(
   family: string,
   dataUrl: string,
-): Promise<void> {
-  if (typeof FontFace === "undefined" || typeof document === "undefined") return;
+): Promise<boolean> {
+  if (typeof FontFace === "undefined" || typeof document === "undefined") {
+    return true;
+  }
   const safeFamily = family.replace(/["\\]/g, "").trim();
-  if (!safeFamily || !dataUrl.startsWith("data:")) return;
+  if (!safeFamily || !dataUrl.startsWith("data:")) return false;
+  const fingerprint = fingerprintFontDataUrl(dataUrl);
   const existing = registeredBrowserFonts.get(safeFamily);
-  if (existing?.url === dataUrl) return;
+  if (existing?.fingerprint === fingerprint) {
+    registeredBrowserFonts.delete(safeFamily);
+    registeredBrowserFonts.set(safeFamily, existing);
+    return true;
+  }
   try {
     const face = new FontFace(safeFamily, `url("${dataUrl}")`);
     await face.load();
-    if (existing) document.fonts.delete(existing.face);
+    if (existing) {
+      document.fonts.delete(existing.face);
+      registeredBrowserFonts.delete(safeFamily);
+    } else if (registeredBrowserFonts.size >= MAX_REGISTERED_BROWSER_FONTS) {
+      const oldestKey = registeredBrowserFonts.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldest = registeredBrowserFonts.get(oldestKey);
+        if (oldest) document.fonts.delete(oldest.face);
+        registeredBrowserFonts.delete(oldestKey);
+      }
+    }
     document.fonts.add(face);
-    registeredBrowserFonts.set(safeFamily, { url: dataUrl, face });
+    registeredBrowserFonts.set(safeFamily, { fingerprint, face });
+    return true;
   } catch {
-    /* Non-fatal if browser font loading fails in headless environments. */
+    return false;
   }
 }
 
@@ -479,6 +518,7 @@ export async function colabOneDramaReadFontFile(file: File): Promise<{
   url: string;
   family: string;
   ext: "ttf" | "otf";
+  browserLoaded: boolean;
 }> {
   const lower = file.name.trim().toLowerCase();
   const ext = lower.endsWith(".otf")
@@ -505,8 +545,8 @@ export async function colabOneDramaReadFontFile(file: File): Promise<{
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   const url = `data:${mime};base64,${btoa(binary)}`;
-  await colabOneRegisterCustomFontFace(family, url);
-  return { id: colabOneDramaId(), url, family, ext };
+  const browserLoaded = await colabOneRegisterCustomFontFace(family, url);
+  return { id: colabOneDramaId(), url, family, ext, browserLoaded };
 }
 
 export function colabOneDramaFontDataValid(url: unknown): url is string {
@@ -554,23 +594,41 @@ export function colabOneDistributeWords(
   const language = lang ?? detectLanguage(text);
   const tokens = tokenizeLine(text, language);
   if (!tokens.length) return [];
+  const sameLengthPrev =
+    prevWords && prevWords.length === tokens.length ? prevWords : null;
   const emphasizedSet = new Set(
     (prevWords ?? []).filter((w) => w.emphasis).map((w) => w.text.trim()),
   );
   const weights = tokens.map(visualWeight);
   const totalW = weights.reduce((a, b) => a + b, 0) || 1;
-  const span = Math.max(80, endMs - startMs);
-  let cursor = startMs;
+  const cueStartMs = Math.max(0, Math.round(startMs));
+  const cueEndMs = Math.max(cueStartMs + 20, Math.round(endMs));
+  const span = cueEndMs - cueStartMs;
+  let cursor = cueStartMs;
+  let accW = 0;
   return tokens.map((tok, i) => {
     const isLast = i === tokens.length - 1;
+    accW += weights[i];
+    const wStart = Math.min(cueEndMs, cursor);
+    const remaining = tokens.length - 1 - i;
+    const targetEnd = isLast
+      ? cueEndMs
+      : cueStartMs + Math.round((span * accW) / totalW);
+    const maxAllowedEnd =
+      span >= tokens.length ? Math.max(wStart, cueEndMs - remaining) : cueEndMs;
+    const minEnd =
+      !isLast && span >= tokens.length ? Math.min(maxAllowedEnd, wStart + 1) : wStart;
     const wEnd = isLast
-      ? endMs
-      : Math.min(endMs, cursor + Math.max(30, Math.round((span * weights[i]) / totalW)));
+      ? cueEndMs
+      : Math.max(minEnd, Math.min(maxAllowedEnd, targetEnd));
+    const hasEmphasis = sameLengthPrev
+      ? Boolean(sameLengthPrev[i]?.emphasis)
+      : emphasizedSet.has(tok.trim());
     const item: ColabOneDramaSubtitleWord = {
       text: tok,
-      startMs: cursor,
-      endMs: Math.max(cursor + 20, wEnd),
-      ...(emphasizedSet.has(tok.trim()) ? { emphasis: true } : {}),
+      startMs: wStart,
+      endMs: wEnd,
+      ...(hasEmphasis ? { emphasis: true } : {}),
     };
     cursor = item.endMs;
     return item;
@@ -727,17 +785,69 @@ export function colabOneNudgeSubtitleCue(
   nextEndMs: number,
   maxDurationMs = 3_600_000,
 ): ColabOneDramaSubtitleCue[] {
-  return cues.map((cue) => {
-    if (cue.id !== cueId) return cue;
-    const s = Math.max(0, Math.min(maxDurationMs - 80, Math.round(nextStartMs)));
-    const e = Math.max(s + 80, Math.min(maxDurationMs, Math.round(nextEndMs)));
-    return {
-      ...cue,
-      startMs: s,
-      endMs: e,
-      words: colabOneDistributeWords(cue.text, s, e, cue.language, cue.words),
-    };
-  });
+  const idx = cues.findIndex((cue) => cue.id === cueId);
+  if (idx < 0) return cues;
+  const target = cues[idx];
+  const others = cues
+    .filter((_, i) => i !== idx)
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+
+  let s = Math.max(0, Math.min(maxDurationMs - 80, Math.round(nextStartMs)));
+  let e = Math.max(s + 80, Math.min(maxDurationMs, Math.round(nextEndMs)));
+
+  let insertIdx = others.findIndex((other) => other.startMs > s);
+  if (insertIdx < 0) insertIdx = others.length;
+  const prev = insertIdx > 0 ? others[insertIdx - 1] : undefined;
+  const next = insertIdx < others.length ? others[insertIdx] : undefined;
+
+  const minStart = prev ? Math.max(0, prev.endMs) : 0;
+  const maxEnd = next ? Math.min(maxDurationMs, next.startMs) : maxDurationMs;
+
+  if (maxEnd - minStart < 80) {
+    // Target slot has less than 80ms clearance; keep non-overlapping bounds if possible,
+    // otherwise reject the move cleanly without creating an overlap.
+    if (maxEnd - minStart >= 20) {
+      s = minStart;
+      e = maxEnd;
+    } else {
+      return cues;
+    }
+  } else {
+    s = Math.max(minStart, Math.min(maxEnd - 80, s));
+    e = Math.max(s + 80, Math.min(maxEnd, e));
+  }
+
+  const oldStart = target.startMs;
+  const oldEnd = target.endMs;
+  const oldSpan = oldEnd - oldStart;
+  const newSpan = e - s;
+  let words: ColabOneDramaSubtitleWord[];
+  if (target.words.length > 0 && oldSpan > 0) {
+    const scale = newSpan / oldSpan;
+    let prevWordEnd = s;
+    words = target.words.map((w) => {
+      const relS = Math.max(0, w.startMs - oldStart);
+      const relE = Math.max(relS, w.endMs - oldStart);
+      const ws = Math.max(prevWordEnd, Math.min(e, Math.round(s + relS * scale)));
+      const we = Math.max(ws, Math.min(e, Math.round(s + relE * scale)));
+      prevWordEnd = we;
+      return { ...w, startMs: ws, endMs: we };
+    });
+  } else {
+    words = colabOneDistributeWords(target.text, s, e, target.language, target.words);
+  }
+
+  const updated: ColabOneDramaSubtitleCue = {
+    ...target,
+    startMs: s,
+    endMs: e,
+    words,
+  };
+  return [
+    ...others.slice(0, insertIdx),
+    updated,
+    ...others.slice(insertIdx),
+  ];
 }
 
 export function colabOneSplitSubtitleCue(
@@ -756,16 +866,29 @@ export function colabOneSplitSubtitleCue(
           target.endMs,
           target.language,
         );
-  if (words.length < 2) return cues;
-  const splitAt = Math.max(1, Math.floor(words.length / 2));
-  const leftWords = words.slice(0, splitAt);
-  const rightWords = words.slice(splitAt);
-  const leftText = colabOneDramaSubtitleText(leftWords.map((w) => w.text).join(""));
-  const rightText = colabOneDramaSubtitleText(rightWords.map((w) => w.text).join(""));
+  let leftText = "";
+  let rightText = "";
+  let leftWords: ColabOneDramaSubtitleWord[] = [];
+  let rightWords: ColabOneDramaSubtitleWord[] = [];
+  let rawMidMs = Math.round((target.startMs + target.endMs) / 2);
+  if (words.length >= 2) {
+    const splitAt = Math.max(1, Math.floor(words.length / 2));
+    leftWords = words.slice(0, splitAt);
+    rightWords = words.slice(splitAt);
+    leftText = colabOneDramaSubtitleText(leftWords.map((w) => w.text).join(""));
+    rightText = colabOneDramaSubtitleText(rightWords.map((w) => w.text).join(""));
+    rawMidMs = rightWords[0].startMs;
+  } else {
+    const chars = [...colabOneDramaSubtitleText(target.text)];
+    if (chars.length < 2) return cues;
+    const splitAt = Math.max(1, Math.floor(chars.length / 2));
+    leftText = colabOneDramaSubtitleText(chars.slice(0, splitAt).join(""));
+    rightText = colabOneDramaSubtitleText(chars.slice(splitAt).join(""));
+  }
   if (!leftText || !rightText) return cues;
   const midMs = Math.max(
     target.startMs + 80,
-    Math.min(target.endMs - 80, rightWords[0].startMs),
+    Math.min(target.endMs - 80, rawMidMs),
   );
   const leftCue: ColabOneDramaSubtitleCue = {
     ...target,
@@ -948,12 +1071,14 @@ export function colabOneBuildDramaASS(
     let body = escapeAssText(cue.text);
     if (cue.words.length) {
       if (style.highlightMode === "karaoke_fill") {
-        let cursor = cue.startMs;
+        let cursorCs = Math.round(cue.startMs / 10);
         body = cue.words
           .map((wd) => {
-            const gap = Math.max(0, Math.round((wd.startMs - cursor) / 10));
-            const dur = Math.max(1, Math.round(Math.max(10, wd.endMs - wd.startMs) / 10));
-            cursor = Math.max(cursor, wd.endMs);
+            const startCs = Math.max(cursorCs, Math.round(wd.startMs / 10));
+            const gap = Math.max(0, startCs - cursorCs);
+            const endCs = Math.max(startCs + 1, Math.round(wd.endMs / 10));
+            const dur = Math.max(1, endCs - startCs);
+            cursorCs = endCs;
             const gapTag = gap > 0 ? `{\\k${gap}}` : "";
             const esc = escapeAssText(wd.text);
             return wd.emphasis

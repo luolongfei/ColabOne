@@ -491,3 +491,69 @@ func TestColabOneDesktopMigrationWithEncryptedFileVault(t *testing.T) {
 		t.Fatalf("cold reload comfyui_canvas = %#v", got)
 	}
 }
+
+func TestColabOneMigrationApplyCapturesDesktopPreferenceErrorsAsWarnings(t *testing.T) {
+	prevLoc := colabOneGetLocale()
+	t.Cleanup(func() { colabOneSetLocaleState(prevLoc) })
+
+	// Create a regular file to act as an unwritable parent directory for desktop preference stores.
+	blocked := filepath.Join(t.TempDir(), "blocked-parent")
+	if err := os.WriteFile(blocked, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d, _, _ := newTestMigrationDesktop(t, true)
+	d.appearanceStore = newColabOneAppearanceStore(func() (string, error) {
+		return filepath.Join(blocked, colabOneAppearanceFileName), nil
+	})
+	d.initCloseBehavior(func() (string, error) {
+		return filepath.Join(blocked, colabOneCloseBehaviorFileName), nil
+	})
+
+	payload := &migration.ColabOneMigrationPayload{
+		SchemaVersion:   migration.COLABONE_MIGRATION_SCHEMA_VERSION,
+		AppVersion:      "v0.1.6",
+		ExportedAt:      time.Now().UTC().Format(time.RFC3339),
+		SourceOS:        runtime.GOOS,
+		IncludedModules: []string{migration.ModuleSettings},
+		Settings: &migration.ColabOneMigrationSettingsData{
+			Controller:    map[string]any{"gpu": "L4", "locale": "en-US"},
+			Appearance:    "dark",
+			CloseBehavior: colabOneCloseBehaviorBackground,
+			Updater: &migration.ColabOneMigrationUpdaterPrefs{
+				AutoCheck:         false,
+				IncludePrerelease: false,
+			},
+		},
+	}
+	d.migrationMu.Lock()
+	d.migrationPreview = &colabOneMigrationPreviewSession{
+		id:        "preview-warn-test",
+		filename:  "warn.colabone",
+		payload:   payload,
+		createdAt: time.Now(),
+	}
+	d.migrationMu.Unlock()
+
+	res, err := d.ApplyMigrationPreview(context.Background(), ColabOneMigrationApplyRequest{
+		PreviewID: "preview-warn-test",
+		Modules:   []string{migration.ModuleSettings},
+	})
+	if err != nil {
+		t.Fatalf("ApplyMigrationPreview failed: %v", err)
+	}
+	wantWarnings := map[string]bool{
+		"appearance_apply_failed":     false,
+		"close_behavior_apply_failed": false,
+	}
+	for _, w := range res.Warnings {
+		if _, tracked := wantWarnings[w]; tracked {
+			wantWarnings[w] = true
+		}
+	}
+	for code, seen := range wantWarnings {
+		if !seen {
+			t.Fatalf("expected warning %q in result.Warnings, got %v", code, res.Warnings)
+		}
+	}
+}

@@ -82,6 +82,13 @@ const savingPlan = ref(false);
 const clearingPlan = ref(false);
 const addingLot = ref(false);
 const mutatingLotId = ref("");
+const isAnyMutating = computed(
+  () =>
+    savingPlan.value ||
+    clearingPlan.value ||
+    addingLot.value ||
+    Boolean(mutatingLotId.value),
+);
 const showAddLotForm = ref(false);
 const showExhaustedLots = ref(true);
 
@@ -136,7 +143,7 @@ const nextExpiringUrgency = computed(() =>
 );
 
 const canSavePlan = computed(() => {
-  if (!props.setupColab || savingPlan.value) return false;
+  if (!props.setupColab || isAnyMutating.value) return false;
   if (isNonePreset.value) return true;
   if (!planStartDate.value) return false;
   return (
@@ -147,7 +154,7 @@ const canSavePlan = computed(() => {
 });
 
 const canAddManualLot = computed(() => {
-  if (!props.setupColab || addingLot.value) return false;
+  if (!props.setupColab || isAnyMutating.value) return false;
   return (
     Boolean(manualGrantDate.value) &&
     typeof manualAmount.value === "number" &&
@@ -255,7 +262,7 @@ async function savePlan() {
 }
 
 async function clearPlan() {
-  if (!props.setupColab || clearingPlan.value) return;
+  if (!props.setupColab || isAnyMutating.value) return;
   clearingPlan.value = true;
   try {
     const tz = colabOneCuExpiryTimezonePayload();
@@ -309,7 +316,7 @@ async function addManualLot() {
 }
 
 async function confirmPendingLot(lotId: string) {
-  if (!lotId || mutatingLotId.value) return;
+  if (!lotId || isAnyMutating.value) return;
   mutatingLotId.value = lotId;
   try {
     const tz = colabOneCuExpiryTimezonePayload();
@@ -333,7 +340,7 @@ async function confirmPendingLot(lotId: string) {
 }
 
 async function deleteLot(lotId: string) {
-  if (!lotId || mutatingLotId.value) return;
+  if (!lotId || isAnyMutating.value) return;
   mutatingLotId.value = lotId;
   try {
     const tz = colabOneCuExpiryTimezonePayload();
@@ -357,6 +364,7 @@ async function deleteLot(lotId: string) {
 }
 
 function closeModal() {
+  if (isAnyMutating.value) return;
   emit("update:open", false);
 }
 </script>
@@ -366,10 +374,13 @@ function closeModal() {
     :open="open"
     :width="680"
     :footer="null"
+    :closable="!isAnyMutating"
+    :mask-closable="!isAnyMutating"
+    :keyboard="!isAnyMutating"
     centered
     destroy-on-close
     wrap-class-name="co-cu-expiry-modal-wrap"
-    @update:open="(v: boolean) => emit('update:open', v)"
+    @update:open="(v: boolean) => { if (!v && isAnyMutating) return; emit('update:open', v); }"
     @cancel="closeModal"
   >
     <template #title>
@@ -479,7 +490,7 @@ function closeModal() {
                 size="small"
                 type="primary"
                 :loading="mutatingLotId === lot.id"
-                :disabled="!!mutatingLotId"
+                :disabled="isAnyMutating"
                 @click="confirmPendingLot(lot.id)"
               >
                 <template #icon><PhCheck :size="12" weight="bold" /></template>
@@ -488,7 +499,7 @@ function closeModal() {
               <AButton
                 size="small"
                 :loading="mutatingLotId === lot.id"
-                :disabled="!!mutatingLotId"
+                :disabled="isAnyMutating"
                 @click="deleteLot(lot.id)"
               >
                 {{ t("cuExpiry.pendingDismissBtn") }}
@@ -511,6 +522,7 @@ function closeModal() {
             :title="t('cuExpiry.clearPlanConfirm')"
             :ok-text="t('cuExpiry.clearPlanBtn')"
             :cancel-text="t('common.cancel')"
+            :disabled="isAnyMutating"
             @confirm="clearPlan"
           >
             <AButton
@@ -518,7 +530,7 @@ function closeModal() {
               type="text"
               danger
               :loading="clearingPlan"
-              :disabled="savingPlan"
+              :disabled="isAnyMutating"
             >
               {{ t("cuExpiry.clearPlanBtn") }}
             </AButton>
@@ -533,7 +545,7 @@ function closeModal() {
             <ASelect
               :value="planPreset"
               class="co-ce-select"
-              :disabled="!setupColab || savingPlan"
+              :disabled="!setupColab || isAnyMutating"
               @change="onPresetChange"
             >
               <ASelectOption
@@ -563,7 +575,7 @@ function closeModal() {
               :min="1"
               :max="1000000"
               :step="100"
-              :disabled="!setupColab || savingPlan || !isCustomPreset"
+              :disabled="!setupColab || isAnyMutating || !isCustomPreset"
               class="co-ce-number-input"
               addon-after="CU"
             />
@@ -577,7 +589,7 @@ function closeModal() {
               id="co-ce-plan-start-date"
               v-model:value="planStartDate"
               :disable-future="true"
-              :disabled="!setupColab || savingPlan"
+              :disabled="!setupColab || isAnyMutating"
             />
           </div>
 
@@ -589,7 +601,7 @@ function closeModal() {
               <ASwitch
                 v-model:checked="planAutoRenew"
                 size="small"
-                :disabled="!setupColab || savingPlan"
+                :disabled="!setupColab || isAnyMutating"
               />
               <span class="co-ce-switch-hint">{{
                 planAutoRenew
@@ -645,7 +657,7 @@ function closeModal() {
                 id="co-ce-manual-grant-date"
                 v-model:value="manualGrantDate"
                 :disable-future="true"
-                :disabled="!setupColab || addingLot"
+                :disabled="!setupColab || isAnyMutating"
               />
             </div>
 
@@ -660,13 +672,14 @@ function closeModal() {
                   :max="1000000"
                   :step="50"
                   class="co-ce-number-input"
-                  :disabled="!setupColab || addingLot"
+                  :disabled="!setupColab || isAnyMutating"
                   addon-after="CU"
                 />
                 <div class="co-ce-quick-chips">
                   <button
                     type="button"
                     class="co-ce-quick-chip"
+                    :disabled="!setupColab || isAnyMutating"
                     @click="manualAmount = 100"
                   >
                     +100
@@ -674,6 +687,7 @@ function closeModal() {
                   <button
                     type="button"
                     class="co-ce-quick-chip"
+                    :disabled="!setupColab || isAnyMutating"
                     @click="manualAmount = 500"
                   >
                     +500
@@ -690,12 +704,16 @@ function closeModal() {
                 v-model:value="manualNote"
                 :maxlength="120"
                 :placeholder="t('cuExpiry.manualNotePlaceholder')"
-                :disabled="!setupColab || addingLot"
+                :disabled="!setupColab || isAnyMutating"
               />
             </label>
           </div>
           <div class="co-ce-add-lot-actions">
-            <AButton size="small" @click="showAddLotForm = false">
+            <AButton
+              size="small"
+              :disabled="isAnyMutating"
+              @click="showAddLotForm = false"
+            >
               {{ t("common.cancel") }}
             </AButton>
             <AButton
@@ -755,19 +773,28 @@ function closeModal() {
                 >
                   {{ lot.expires_date }} · {{ formatColabOneCuDaysLeft(lot.days_left) }}
                 </span>
-                <ColabOneTooltip :title="t('cuExpiry.deleteLotTooltip')" placement="top">
-                  <AButton
-                    size="small"
-                    type="text"
-                    class="co-ce-del-btn"
-                    :loading="mutatingLotId === lot.id"
-                    :disabled="!!mutatingLotId"
-                    :aria-label="t('cuExpiry.deleteLotTooltip')"
-                    @click="deleteLot(lot.id)"
-                  >
-                    <template #icon><PhTrash :size="13" /></template>
-                  </AButton>
-                </ColabOneTooltip>
+                <APopconfirm
+                  placement="topRight"
+                  :title="t('cuExpiry.deleteLotTooltip')"
+                  :ok-text="t('common.delete')"
+                  :cancel-text="t('common.cancel')"
+                  :ok-button-props="{ danger: true }"
+                  :disabled="isAnyMutating"
+                  @confirm="deleteLot(lot.id)"
+                >
+                  <ColabOneTooltip :title="t('cuExpiry.deleteLotTooltip')" placement="top">
+                    <AButton
+                      size="small"
+                      type="text"
+                      class="co-ce-del-btn"
+                      :loading="mutatingLotId === lot.id"
+                      :disabled="isAnyMutating"
+                      :aria-label="t('cuExpiry.deleteLotTooltip')"
+                    >
+                      <template #icon><PhTrash :size="13" /></template>
+                    </AButton>
+                  </ColabOneTooltip>
+                </APopconfirm>
               </div>
             </div>
 
@@ -834,19 +861,28 @@ function closeModal() {
                   <span class="co-ce-lot-nums co-ce-mono">
                     0.00 / {{ formatColabOneCuCompactAmount(lot.amount) }} CU
                   </span>
-                  <ColabOneTooltip :title="t('cuExpiry.deleteLotTooltip')" placement="top">
-                    <AButton
-                      size="small"
-                      type="text"
-                      class="co-ce-del-btn"
-                      :loading="mutatingLotId === lot.id"
-                      :disabled="!!mutatingLotId"
-                      :aria-label="t('cuExpiry.deleteLotTooltip')"
-                      @click="deleteLot(lot.id)"
-                    >
-                      <template #icon><PhTrash :size="13" /></template>
-                    </AButton>
-                  </ColabOneTooltip>
+                  <APopconfirm
+                    placement="topRight"
+                    :title="t('cuExpiry.deleteLotTooltip')"
+                    :ok-text="t('common.delete')"
+                    :cancel-text="t('common.cancel')"
+                    :ok-button-props="{ danger: true }"
+                    :disabled="isAnyMutating"
+                    @confirm="deleteLot(lot.id)"
+                  >
+                    <ColabOneTooltip :title="t('cuExpiry.deleteLotTooltip')" placement="top">
+                      <AButton
+                        size="small"
+                        type="text"
+                        class="co-ce-del-btn"
+                        :loading="mutatingLotId === lot.id"
+                        :disabled="isAnyMutating"
+                        :aria-label="t('cuExpiry.deleteLotTooltip')"
+                      >
+                        <template #icon><PhTrash :size="13" /></template>
+                      </AButton>
+                    </ColabOneTooltip>
+                  </APopconfirm>
                 </div>
               </div>
             </div>

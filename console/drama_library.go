@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo"
@@ -30,6 +31,7 @@ import (
 // No path from a web client or from a portable project is ever opened.
 type colabOneDramaLibrary struct {
 	refresh   sync.Mutex
+	picking   atomic.Bool
 	mu        sync.RWMutex
 	directory string
 	files     map[string]colabOneDramaFile
@@ -237,8 +239,6 @@ func colabOneScanDramaLibrary(ctx context.Context, directory string) (ColabOneDr
 // DramaLibrary refreshes a read-only catalog without importing a project or changing any cast.
 func (d *ColabOneDesktop) DramaLibrary(ctx context.Context, action string) (ColabOneDramaCatalog, error) {
 	l := &d.dramaLibrary
-	l.refresh.Lock()
-	defer l.refresh.Unlock()
 	var empty ColabOneDramaCatalog
 	config := colabOneConfigDir()
 	if config == "" {
@@ -247,13 +247,14 @@ func (d *ColabOneDesktop) DramaLibrary(ctx context.Context, action string) (Cola
 	file := filepath.Join(config, "drama-library.json")
 	var src colabOneDramaSource
 	switch action {
-	case "list":
-		b, err := os.ReadFile(file)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) || err == nil && json.Unmarshal(b, &src) != nil {
-			return empty, errors.New("请重新关联定妆库。")
-		}
 	case "pick":
+		if !l.picking.CompareAndSwap(false, true) {
+			return ColabOneDramaCatalog{Cancelled: true}, nil
+		}
+		defer l.picking.Store(false)
+		l.mu.RLock()
 		pick := l.pick
+		l.mu.RUnlock()
 		if pick == nil {
 			pick = func(ctx context.Context) (string, error) {
 				paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -273,10 +274,18 @@ func (d *ColabOneDesktop) DramaLibrary(ctx context.Context, action string) (Cola
 		if src.Directory == "" {
 			return ColabOneDramaCatalog{Cancelled: true}, nil
 		}
-	case "unlink":
-		// Only remove the association. Files in the source are never modified.
+	case "list", "unlink":
 	default:
 		return empty, errors.New("不支持的定妆库操作")
+	}
+
+	l.refresh.Lock()
+	defer l.refresh.Unlock()
+	if action == "list" {
+		b, err := os.ReadFile(file)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) || err == nil && json.Unmarshal(b, &src) != nil {
+			return empty, errors.New("请重新关联定妆库。")
+		}
 	}
 	if src.Directory != "" && !filepath.IsAbs(src.Directory) {
 		return empty, errors.New("请重新选择定妆库文件夹。")

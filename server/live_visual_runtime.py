@@ -84,6 +84,10 @@ class ColabOneResidentModelWorker:
         self._ready: dict[str, Any] = {}
 
     @property
+    def is_closed(self) -> bool:
+        return self._closed.is_set()
+
+    @property
     def ready(self) -> dict[str, Any]:
         proc = self._proc
         if self._closed.is_set() or proc is None or proc.poll() is not None:

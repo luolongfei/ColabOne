@@ -21,7 +21,10 @@ LEGACY_STAGE_DIRS = (
 
 
 def run_ps1(
-    script_content: str, args: list[str] | None = None, env: dict | None = None
+    script_content: str,
+    args: list[str] | None = None,
+    env: dict | None = None,
+    timeout: float | None = 120,
 ) -> subprocess.CompletedProcess:
     """Run a PowerShell script via pwsh -NoProfile -File (never powershell.exe)."""
     if shutil.which("pwsh") is None:
@@ -34,9 +37,28 @@ def run_ps1(
         tf.write(script_content)
         tmp_name = tf.name
     try:
-        cmd = ["pwsh", "-NoProfile", "-File", tmp_name] + (args or [])
+        cmd = [
+            "pwsh",
+            "-NoProfile",
+            "-Command",
+            (
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "$OutputEncoding = [Console]::OutputEncoding; "
+                "$p, $rest = $args; & $p @rest; "
+                "if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }"
+            ),
+            tmp_name,
+            *(args or []),
+        ]
         return subprocess.run(
-            cmd, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
         )
     finally:
         try:
@@ -54,9 +76,19 @@ def desktop_folder() -> Path:
             "PowerShell 7 (pwsh) is required: winget install Microsoft.PowerShell"
         )
     r = subprocess.run(
-        ["pwsh", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+        [
+            "pwsh",
+            "-NoProfile",
+            "-Command",
+            (
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "[Environment]::GetFolderPath('Desktop')"
+            ),
+        ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdin=subprocess.DEVNULL,
         timeout=30,
     )
@@ -88,7 +120,7 @@ class ColabOneInstallPaths:
                 self.start_menu = sandbox / "Applications"
                 self.desktop = sandbox / "Desktop"
             else:
-                base = os.environ.get("LOCALAPPDATA") or str(
+                base = (os.environ.get("LOCALAPPDATA") or "").strip() or str(
                     Path.home() / "Library" / "Application Support"
                 )
                 self.local_appdata = Path(base)
@@ -106,7 +138,7 @@ class ColabOneInstallPaths:
                 self.start_menu = sandbox / "StartMenu"
                 self.desktop = sandbox / "Desktop"
             else:
-                base = os.environ.get("LOCALAPPDATA") or str(
+                base = (os.environ.get("LOCALAPPDATA") or "").strip() or str(
                     Path.home() / "AppData" / "Local"
                 )
                 self.local_appdata = Path(base)

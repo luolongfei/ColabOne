@@ -638,6 +638,7 @@ class ColabOneAnthropicStreamTranslator:
         self.text_closed = False
 
         self.tool_blocks: dict[int, dict[str, Any]] = {}
+        self._closed_tool_blocks: list[dict[str, Any]] = []
         self.open_tool_idx: int | None = None
         self.finish_reason: str | None = None
         self.raw_usage: dict[str, Any] | None = None
@@ -689,14 +690,13 @@ class ColabOneAnthropicStreamTranslator:
             )
         ]
 
-    def _close_open_tool(self) -> list[bytes]:
-        if self.open_tool_idx is None:
-            return []
-        entry = self.tool_blocks.get(self.open_tool_idx)
-        self.open_tool_idx = None
-        if not entry or entry.get("closed"):
+    def _close_tool_entry(self, entry: dict[str, Any]) -> list[bytes]:
+        if entry.get("closed"):
             return []
         entry["closed"] = True
+        if entry["block_index"] is None:
+            entry["block_index"] = self.next_block_index
+            self.next_block_index += 1
         out: list[bytes] = []
         if not entry["started"]:
             entry["started"] = True
@@ -735,6 +735,27 @@ class ColabOneAnthropicStreamTranslator:
         )
         return out
 
+    def _close_open_tool(self) -> list[bytes]:
+        if self.open_tool_idx is None:
+            return []
+        entry = self.tool_blocks.get(self.open_tool_idx)
+        self.open_tool_idx = None
+        if not entry:
+            return []
+        return self._close_tool_entry(entry)
+
+    def _close_all_tools(self) -> list[bytes]:
+        out: list[bytes] = []
+        out.extend(self._close_open_tool())
+        for tc_idx in sorted(self.tool_blocks):
+            entry = self.tool_blocks[tc_idx]
+            if not entry.get("closed"):
+                out.extend(self._close_tool_entry(entry))
+        if self.tool_blocks:
+            self._closed_tool_blocks.extend(self.tool_blocks.values())
+            self.tool_blocks.clear()
+        return out
+
     def feed_chunk(self, chunk: dict[str, Any]) -> list[bytes]:
         events: list[bytes] = []
         if isinstance(chunk.get("usage"), dict):
@@ -750,7 +771,7 @@ class ColabOneAnthropicStreamTranslator:
         r_delta = delta.get("reasoning_content") or delta.get("reasoning")
         if isinstance(r_delta, str) and r_delta:
             events.extend(self._close_text())
-            events.extend(self._close_open_tool())
+            events.extend(self._close_all_tools())
             if self.thinking_idx is None or self.thinking_closed:
                 self.thinking_idx = self.next_block_index
                 self.next_block_index += 1
@@ -780,7 +801,7 @@ class ColabOneAnthropicStreamTranslator:
         t_delta = delta.get("content")
         if isinstance(t_delta, str) and t_delta:
             events.extend(self._close_thinking())
-            events.extend(self._close_open_tool())
+            events.extend(self._close_all_tools())
             if self.text_idx is None or self.text_closed:
                 self.text_idx = self.next_block_index
                 self.next_block_index += 1
@@ -813,17 +834,23 @@ class ColabOneAnthropicStreamTranslator:
             events.extend(self._close_thinking())
             events.extend(self._close_text())
             raw_idx = tc.get("index")
-            tc_idx = int(raw_idx) if isinstance(raw_idx, int) else 0
+            tc_idx = (
+                int(raw_idx)
+                if isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+                else 0
+            )
             existing_entry = self.tool_blocks.get(tc_idx)
             if existing_entry is not None and existing_entry.get("closed"):
                 continue
-            if self.open_tool_idx is not None and self.open_tool_idx != tc_idx:
-                events.extend(self._close_open_tool())
             entry = existing_entry
             fn = tc.get("function") or {}
             if entry is None:
-                block_idx = self.next_block_index
-                self.next_block_index += 1
+                if self.open_tool_idx is None:
+                    block_idx: int | None = self.next_block_index
+                    self.next_block_index += 1
+                    self.open_tool_idx = tc_idx
+                else:
+                    block_idx = None
                 entry = {
                     "block_index": block_idx,
                     "id": str(tc.get("id") or f"toolu_{secrets.token_hex(10)}"),
@@ -834,55 +861,66 @@ class ColabOneAnthropicStreamTranslator:
                     "closed": False,
                 }
                 self.tool_blocks[tc_idx] = entry
-                self.open_tool_idx = tc_idx
             else:
-                if isinstance(tc.get("id"), str) and tc["id"]:
+                if not entry["started"] and isinstance(tc.get("id"), str) and tc["id"]:
                     entry["id"] = tc["id"]
                 if isinstance(fn.get("name"), str) and fn["name"]:
                     entry["name"] += fn["name"]
             arg_delta = fn.get("arguments")
             if isinstance(arg_delta, str) and arg_delta:
                 entry["arguments"] += arg_delta
-                if not entry["started"] and entry["name"]:
-                    entry["started"] = True
-                    events.append(
-                        format_anthropic_sse(
-                            "content_block_start",
-                            {
-                                "type": "content_block_start",
-                                "index": entry["block_index"],
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": entry["id"],
-                                    "name": entry["name"],
-                                    "input": {},
+                if self.open_tool_idx == tc_idx:
+                    if not entry["started"] and entry["name"]:
+                        if entry["block_index"] is None:
+                            entry["block_index"] = self.next_block_index
+                            self.next_block_index += 1
+                        entry["started"] = True
+                        events.append(
+                            format_anthropic_sse(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": entry["block_index"],
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": entry["id"],
+                                        "name": entry["name"],
+                                        "input": {},
+                                    },
                                 },
-                            },
+                            )
                         )
-                    )
-                    for buf in entry["buffered_args"]:
+                        for buf in entry["buffered_args"]:
+                            events.append(
+                                format_anthropic_sse(
+                                    "content_block_delta",
+                                    {
+                                        "type": "content_block_delta",
+                                        "index": entry["block_index"],
+                                        "delta": {
+                                            "type": "input_json_delta",
+                                            "partial_json": buf,
+                                        },
+                                    },
+                                )
+                            )
+                        entry["buffered_args"].clear()
+                    if entry["started"]:
                         events.append(
                             format_anthropic_sse(
                                 "content_block_delta",
                                 {
                                     "type": "content_block_delta",
                                     "index": entry["block_index"],
-                                    "delta": {"type": "input_json_delta", "partial_json": buf},
+                                    "delta": {
+                                        "type": "input_json_delta",
+                                        "partial_json": arg_delta,
+                                    },
                                 },
                             )
                         )
-                    entry["buffered_args"].clear()
-                if entry["started"]:
-                    events.append(
-                        format_anthropic_sse(
-                            "content_block_delta",
-                            {
-                                "type": "content_block_delta",
-                                "index": entry["block_index"],
-                                "delta": {"type": "input_json_delta", "partial_json": arg_delta},
-                            },
-                        )
-                    )
+                    else:
+                        entry["buffered_args"].append(arg_delta)
                 else:
                     entry["buffered_args"].append(arg_delta)
         return events
@@ -891,17 +929,13 @@ class ColabOneAnthropicStreamTranslator:
         events: list[bytes] = []
         events.extend(self._close_thinking())
         events.extend(self._close_text())
-        events.extend(self._close_open_tool())
-        for tc_idx in sorted(self.tool_blocks):
-            entry = self.tool_blocks[tc_idx]
-            if not entry["closed"]:
-                self.open_tool_idx = tc_idx
-                events.extend(self._close_open_tool())
+        events.extend(self._close_all_tools())
 
+        all_tools = self._closed_tool_blocks + list(self.tool_blocks.values())
         est_out = estimate_tokens(
             self.thinking_text
             + self.text_buf
-            + "".join(e["arguments"] for e in self.tool_blocks.values())
+            + "".join(e["arguments"] for e in all_tools)
         )
         usage = normalize_anthropic_usage(
             self.raw_usage,
@@ -915,7 +949,7 @@ class ColabOneAnthropicStreamTranslator:
                     "type": "message_delta",
                     "delta": {
                         "stop_reason": _map_anthropic_stop_reason(
-                            self.finish_reason, bool(self.tool_blocks)
+                            self.finish_reason, bool(all_tools)
                         ),
                         "stop_sequence": None,
                     },

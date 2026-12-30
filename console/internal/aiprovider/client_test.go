@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -325,5 +328,91 @@ func TestAIProviderRefusesAPIRedirectsAndImageURLSSRF(t *testing.T) {
 		if _, err := ValidateColabOneImageDownloadURL(u); err == nil {
 			t.Fatalf("expected SSRF/invalid image URL %q to be rejected", u)
 		}
+	}
+}
+
+func TestAIProviderProfileRedactsAPIKeyAndSanitizesRequestErrors(t *testing.T) {
+	secret := "sk-live-very-secret-token-987654321"
+	profile := ColabOneAIProviderProfile{
+		ProviderID: ColabOneProviderVolcengine,
+		BaseURL:    "https://ark.cn-beijing.volces.com/api/v3",
+		APIKey:     secret,
+		TextModel:  "doubao-seed-2-0",
+		ImageModel: "doubao-seedream-5-5",
+	}
+
+	for _, formatted := range []string{
+		fmt.Sprint(profile),
+		fmt.Sprintf("%v", profile),
+		fmt.Sprintf("%+v", profile),
+		fmt.Sprintf("%#v", profile),
+	} {
+		if strings.Contains(formatted, secret) {
+			t.Fatalf("formatted profile leaked APIKey: %s", formatted)
+		}
+		if !strings.Contains(formatted, "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] in formatted profile, got: %s", formatted)
+		}
+	}
+
+	// Nil urlErr.Err must not panic and must not leak URL query secrets.
+	nilInner := &url.Error{Op: "Post", URL: "https://api.example.com/v1?api_key=" + secret, Err: nil}
+	sanitizedNil := sanitizeAIProviderRequestError(nilInner)
+	if sanitizedNil == nil || strings.Contains(sanitizedNil.Error(), secret) {
+		t.Fatalf("expected nil-inner url.Error sanitized without secret, got: %v", sanitizedNil)
+	}
+	if errors.Unwrap(sanitizedNil) != nil {
+		t.Fatalf("expected nil Unwrap for non-context error, got: %v", errors.Unwrap(sanitizedNil))
+	}
+
+	// Nested *url.Error carrying secret must not expose raw URL or secret via Error() or Unwrap().
+	nested := &url.Error{
+		Op:  "Post",
+		URL: "https://api.example.com/outer?key=" + secret,
+		Err: &url.Error{
+			Op:  "Get",
+			URL: "https://api.example.com/inner?token=" + secret,
+			Err: errors.New("connection refused for Bearer " + secret),
+		},
+	}
+	sanitizedNested := sanitizeAIProviderRequestError(nested, secret)
+	if strings.Contains(sanitizedNested.Error(), secret) {
+		t.Fatalf("nested url.Error leaked secret in Error(): %v", sanitizedNested)
+	}
+	if unwrapped := errors.Unwrap(sanitizedNested); unwrapped != nil {
+		t.Fatalf("nested non-context url.Error must not leak raw cause via Unwrap(), got: %v", unwrapped)
+	}
+
+	// Context cancellation & deadline sentinels must still be preserved via errors.Is.
+	canceledErr := sanitizeAIProviderRequestError(&url.Error{
+		Op:  "Post",
+		URL: "https://api.example.com/v1?key=" + secret,
+		Err: context.Canceled,
+	}, secret)
+	if !errors.Is(canceledErr, context.Canceled) {
+		t.Fatalf("expected errors.Is(context.Canceled), got: %v", canceledErr)
+	}
+	if strings.Contains(canceledErr.Error(), secret) {
+		t.Fatalf("canceled url.Error leaked secret: %v", canceledErr)
+	}
+
+	deadlineErr := sanitizeAIProviderRequestError(&url.Error{
+		Op:  "Post",
+		URL: "https://api.example.com/v1?key=" + secret,
+		Err: context.DeadlineExceeded,
+	}, secret)
+	if !errors.Is(deadlineErr, context.DeadlineExceeded) {
+		t.Fatalf("expected errors.Is(context.DeadlineExceeded), got: %v", deadlineErr)
+	}
+
+	// GeneratePrompts with Volcengine and empty APIKey must mention Volcengine display name, not OpenAI.
+	client := NewColabOneAIProviderClient(nil, nil)
+	_, err := client.GeneratePrompts(context.Background(), ColabOneAIProviderProfile{
+		ProviderID: ColabOneProviderVolcengine,
+		BaseURL:    "https://ark.cn-beijing.volces.com/api/v3",
+		APIKey:     "",
+	}, ColabOnePromptGenRequest{Mode: "expand", UserInput: "test"})
+	if err == nil || !strings.Contains(err.Error(), "字节火山方舟") || strings.Contains(err.Error(), "OpenAI") {
+		t.Fatalf("expected Volcengine provider display name in missing-key error, got: %v", err)
 	}
 }

@@ -752,3 +752,72 @@ def test_final_preflights_every_uncached_shot_even_without_draft_audio(tmp_path,
         path.write_bytes(b"draft")
     with pytest.raises(ValueError, match="第 2 镜.*480P 初剪"):
         runner.run(task, wf, req)
+
+
+@pytest.mark.parametrize("with_card", [True, False])
+def test_sr1080_concat_reencodes_only_when_mixed_with_title_card(tmp_path, monkeypatch, with_card):
+    """sr1080 (SaveVideo PyAV) + card (_edit_clip -preset fast) must re-encode on concat to prevent avcC mismatch."""
+    import base64
+    from PIL import Image
+    from server.comfyui import ColabOneComfyWorkflowStore
+    from server.short_drama import _cached_clip, _take_key, _variant
+    from server.short_drama_sr import COLABONE_DRAMA_SR_REVISION
+
+    store = ColabOneComfyWorkflowStore(tmp_path, builtin_templates=[])
+    card_path = tmp_path / "card.png"
+    Image.new("RGB", (64, 64), (20, 20, 20)).save(card_path)
+    card_rec = store.save_input("card.png", base64.b64encode(card_path.read_bytes()).decode("ascii"))
+
+    shots = []
+    if with_card:
+        shots.append({
+            "shot_id": "card1",
+            "kind": "card",
+            "take": 1,
+            "seed": 1,
+            "duration_seconds": 2,
+            "visual_prompt": "开场卡",
+            "start_keyframe": f"input_id:{card_rec['id']}",
+            "dialogues": [],
+        })
+    shots.append(scene())
+    req = request(shots, "final")
+    ep_data = json.loads(req.overrides["pipeline.episode_json"])
+    ep_data["delivery"] = "sr1080"
+    req.overrides["pipeline.episode_json"] = json.dumps(ep_data, ensure_ascii=False)
+
+    # Pre-populate the sr1080 cache entry for the video shot so only final concat runs.
+    spec, _ = colabone_short_drama_request(req)
+    cache = tmp_path / "short-drama-clips"
+    cache.mkdir(parents=True, exist_ok=True)
+    for shot in spec.shots:
+        if shot.kind != "card":
+            models = colabone_h3_models(81920, _variant(shot))
+            base = _cached_clip(cache, _take_key(spec, shot, models, [], "final"))
+            sr_clip = _cached_clip(cache, [COLABONE_DRAMA_SR_REVISION, base.name])
+            sr_clip.write_bytes(b"sr-clip")
+
+    ffmpeg_cmds: list[list[str]] = []
+
+    def fake_ffmpeg(cmd, _task, _log):
+        ffmpeg_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"mp4")
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None)
+    monkeypatch.setattr("server.short_drama._run_ffmpeg_command", fake_ffmpeg)
+
+    runner = ColabOneShortDramaRunner(SimpleNamespace(
+        store=store,
+        runtime=SimpleNamespace(root=tmp_path, gpu_info=lambda: {"total_mib": 81920}),
+        is_running=lambda: False,
+        free_memory=lambda **_kw: None,
+        ensure_template_ready=lambda *_a, **_kw: None,
+    ))
+    runner.run(ColabOneTask("comfyui_run"), {"id": req.workflow_id, "name": "短剧片场"}, req)
+
+    concat_cmd = next(c for c in ffmpeg_cmds if "-f" in c and "concat" in c)
+    cv_idx = concat_cmd.index("-c:v")
+    if with_card:
+        assert concat_cmd[cv_idx + 1] == "libx264"
+    else:
+        assert concat_cmd[cv_idx + 1] == "copy"

@@ -283,12 +283,21 @@ describe("outputs drawer read / unread state", () => {
     state = markColabOneOutputsUnread(state, [oldItem.id]);
     expect(isColabOneOutputUnread(oldItem, state)).toBe(true);
 
-    // Group unread check ignores inspect-only items when primary items exist.
+    // Group unread check ignores inspect-only items (explicit flag or filename heuristic) when primary items exist.
     expect(
       isColabOneOutputGroupUnread(
         [
           { id: "out-new", created_at: 1005, is_inspect: false },
           { id: "out-inspect", created_at: 1010, is_inspect: true },
+        ],
+        state,
+      ),
+    ).toBe(false);
+    expect(
+      isColabOneOutputGroupUnread(
+        [
+          { id: "out-new", created_at: 1005, filename: "final_01.png" },
+          { id: "out-inspect-name", created_at: 1010, filename: "00_抠衣质检_garment.png" },
         ],
         state,
       ),

@@ -36,6 +36,7 @@ type colabOneOneShotStagedMedia struct {
 
 type colabOneOneShotAudioStage struct {
 	mu        sync.Mutex
+	cancelled bool
 	StageID   string
 	Filename  string
 	FilePath  string
@@ -293,8 +294,22 @@ func (c *ColabOneController) cancelOneShotLocked(onlyWaitingGPU bool) bool {
 	return true
 }
 
+func cancelAndCleanupOneShotStages(stages []*colabOneOneShotAudioStage) {
+	for _, st := range stages {
+		if st == nil {
+			continue
+		}
+		st.mu.Lock()
+		st.cancelled = true
+		if st.FilePath != "" {
+			cleanupOneShotDir(filepath.Dir(st.FilePath))
+		}
+		st.mu.Unlock()
+	}
+}
+
 func (c *ColabOneController) cancelOneShotForAccountSwitchOrClose() {
-	var orphanStageDirs []string
+	var orphanStages []*colabOneOneShotAudioStage
 	c.mu.Lock()
 	if job := c.oneShotRun; job != nil {
 		job.cancel()
@@ -302,28 +317,26 @@ func (c *ColabOneController) cancelOneShotForAccountSwitchOrClose() {
 	}
 	c.oneShotForceDrive = false
 	for id, st := range c.oneShotMediaStages {
-		if st != nil && st.FilePath != "" {
-			orphanStageDirs = append(orphanStageDirs, filepath.Dir(st.FilePath))
+		if st != nil {
+			orphanStages = append(orphanStages, st)
 		}
 		delete(c.oneShotMediaStages, id)
 	}
 	c.mu.Unlock()
-	for _, d := range orphanStageDirs {
-		cleanupOneShotDir(d)
-	}
+	cancelAndCleanupOneShotStages(orphanStages)
 }
 
-func (c *ColabOneController) pruneExpiredOneShotMediaStagesLocked(now time.Time) []string {
-	var dirs []string
+func (c *ColabOneController) pruneExpiredOneShotMediaStagesLocked(now time.Time) []*colabOneOneShotAudioStage {
+	var expired []*colabOneOneShotAudioStage
 	for id, st := range c.oneShotMediaStages {
 		if st == nil || now.Sub(st.UpdatedAt) > colabOneOneShotStageTTL {
-			if st != nil && st.FilePath != "" {
-				dirs = append(dirs, filepath.Dir(st.FilePath))
+			if st != nil {
+				expired = append(expired, st)
 			}
 			delete(c.oneShotMediaStages, id)
 		}
 	}
-	return dirs
+	return expired
 }
 
 func (c *ColabOneController) handleOneShotStageMediaChunk(payload map[string]any) (map[string]any, error) {
@@ -367,21 +380,17 @@ func (c *ColabOneController) handleOneShotStageMediaChunk(payload map[string]any
 	if c.oneShotMediaStages == nil {
 		c.oneShotMediaStages = make(map[string]*colabOneOneShotAudioStage)
 	}
-	expiredDirs := c.pruneExpiredOneShotMediaStagesLocked(now)
+	expiredStages := c.pruneExpiredOneShotMediaStagesLocked(now)
 	st, exists := c.oneShotMediaStages[stageID]
 	if !exists {
 		if offset != 0 {
 			c.mu.Unlock()
-			for _, d := range expiredDirs {
-				cleanupOneShotDir(d)
-			}
+			cancelAndCleanupOneShotStages(expiredStages)
 			return nil, errors.New("分片写入必须从偏移量 0 开始")
 		}
 		if len(c.oneShotMediaStages) >= colabOneOneShotMaxStageEntries {
 			c.mu.Unlock()
-			for _, d := range expiredDirs {
-				cleanupOneShotDir(d)
-			}
+			cancelAndCleanupOneShotStages(expiredStages)
 			return nil, errors.New("临时暂存素材数量已达上限，请稍后再试")
 		}
 		stageDir := filepath.Join(c.oneShotBaseDir(colabOneOneShotMediaStageDirName), stageID)
@@ -397,22 +406,21 @@ func (c *ColabOneController) handleOneShotStageMediaChunk(payload map[string]any
 	} else {
 		if st.TotalSize != int64(totalSize) {
 			c.mu.Unlock()
-			for _, d := range expiredDirs {
-				cleanupOneShotDir(d)
-			}
+			cancelAndCleanupOneShotStages(expiredStages)
 			return nil, errors.New("分片总大小与初始化不一致")
 		}
 		st.UpdatedAt = now
 	}
 	c.mu.Unlock()
-	for _, d := range expiredDirs {
-		cleanupOneShotDir(d)
-	}
+	cancelAndCleanupOneShotStages(expiredStages)
 
 	// Serialize writes per stage to prevent sparse holes or concurrent partial writes.
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	if st.cancelled {
+		return nil, errors.New("暂存素材已取消或过期，请重新选择文件后再试")
+	}
 	if int64(offset) > st.Written {
 		return nil, errors.New("分片偏移量不连续，请重新上传")
 	}
@@ -876,6 +884,9 @@ func (c *ColabOneController) claimOneShotAudioStage(stagingDir string, raw map[s
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	if st.cancelled {
+		return nil, errors.New("声音提取暂存素材已取消或过期，请重新选择文件后再试")
+	}
 	if st.Written < st.TotalSize {
 		cleanupOneShotDir(filepath.Dir(st.FilePath))
 		return nil, errors.New("声音提取暂存素材未完整写入，请重试")
@@ -1165,6 +1176,7 @@ func (c *ColabOneController) mountColabDriveFSSilentlyForOneShot(ctx context.Con
 	defer cancelMount()
 
 	mountRes, err := c.provider.MountColabDriveFS(mountCtx, ColabOneDriveMountOptions{
+		Endpoint:     ep,
 		AccountEmail: accountEmail,
 		OnAuthURL: func(u string) {
 			if strings.TrimSpace(u) != "" {
@@ -1519,6 +1531,15 @@ func (c *ColabOneController) waitAndExecuteOneShot(job *colabOneOneShotRun, star
 	runResRaw, err := c.Command(runCtx, "comfyui.run", runPayload)
 	if err != nil {
 		if job.isCancelled() || c.stop.IsSet() {
+			if job.isCancelled() && !c.stop.IsSet() && wantAutoRelease {
+				baseCtx := c.rootCtx
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				disarmCtx, disarmCancel := context.WithTimeout(baseCtx, 10*time.Second)
+				_, _ = c.Command(disarmCtx, "comfyui.auto_release", map[string]any{"enabled": false})
+				disarmCancel()
+			}
 			return
 		}
 		c.failOneShotJob(job, "自动提交工作流失败："+err.Error(), true)

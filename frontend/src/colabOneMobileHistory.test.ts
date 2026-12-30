@@ -251,4 +251,55 @@ describe("colabOneMobileHistory overlay back-navigation stack", () => {
     expect(fake.getCursor()).toBe(0);
     ctrl.dispose();
   });
+
+  it("preserves strict [parent, child] LIFO order when a vetoing onBack synchronously registers a child overlay", () => {
+    const fake = createFakeHistoryWindow();
+    const ctrl = createColabOneOverlayHistoryController({
+      win: fake.win,
+      enabled: () => true,
+      scheduleMicrotask: (fn) => fn(),
+    });
+
+    const events: string[] = [];
+    const childReleasers: Array<() => void> = [];
+    let vetoNext = true;
+
+    const releaseParent = ctrl.register(() => {
+      if (vetoNext) {
+        vetoNext = false;
+        events.push("parent-veto-open-child");
+        childReleasers.push(
+          ctrl.register(() => {
+            events.push("child-back");
+          }),
+        );
+        return false;
+      }
+      events.push("parent-back");
+    });
+
+    expect(fake.getCursor()).toBe(1);
+    expect(ctrl.activeCount()).toBe(1);
+
+    // 1st Back: parent vetoes and synchronously opens child dialog (history must be [base, parent, child])
+    fake.simulateUserBack();
+    expect(events).toEqual(["parent-veto-open-child"]);
+    expect(ctrl.activeCount()).toBe(2);
+    expect(fake.getCursor()).toBe(2);
+
+    // 2nd Back: must close child FIRST while leaving parent open
+    fake.simulateUserBack();
+    expect(events).toEqual(["parent-veto-open-child", "child-back"]);
+    expect(ctrl.activeCount()).toBe(1);
+    expect(fake.getCursor()).toBe(1);
+    childReleasers.shift()?.();
+
+    // 3rd Back: closes parent cleanly
+    fake.simulateUserBack();
+    expect(events).toEqual(["parent-veto-open-child", "child-back", "parent-back"]);
+    expect(ctrl.activeCount()).toBe(0);
+    expect(fake.getCursor()).toBe(0);
+    releaseParent();
+    ctrl.dispose();
+  });
 });

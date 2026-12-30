@@ -36,6 +36,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/coder/websocket"
 	"github.com/luolongfei/ColabOne/console/internal/brandicon"
 	"github.com/luolongfei/ColabOne/console/internal/fsutil"
 )
@@ -203,6 +204,7 @@ type ColabOneWebConsoleOptions struct {
 	OnWorkflowSharesChange func(ColabOneWorkflowShareListState)
 	OnOutputSharesChange   func(ColabOneOutputShareListState)
 	Now                    func() time.Time
+	TrustedProxies         []netip.Prefix
 }
 
 type colabOneWebSession struct {
@@ -326,6 +328,9 @@ type ColabOneWebConsole struct {
 	outputShareUnlockInflightIP     map[string]int
 	outputShareUnlockInflightGlobal int
 	outputShareMintAttempts         map[string][]time.Time
+	globalOutputShareMintAttempts   []time.Time
+
+	trustedProxies []netip.Prefix
 
 	liveWSSem    chan struct{}
 	liveWSNextID uint64
@@ -512,6 +517,7 @@ func NewColabOneWebConsole(opts ColabOneWebConsoleOptions) *ColabOneWebConsole {
 		hostOutputZipSem:            make(chan struct{}, maxOutputShareConcurrentZips),
 		outputShareUnlockInflightIP: make(map[string]int),
 		outputShareMintAttempts:     make(map[string][]time.Time),
+		trustedProxies:              append([]netip.Prefix(nil), opts.TrustedProxies...),
 		liveWSSem:                   make(chan struct{}, colabOneLiveWSMaxConcurrent),
 		liveWSConns:                 make(map[uint64]colabOneLiveWSConn),
 		listInterfaceIPs:            defaultListInterfaceIPs,
@@ -961,6 +967,7 @@ func (w *ColabOneWebConsole) updateOpLocked(req ColabOneWebConsoleUpdateRequest)
 		w.lastError = ""
 		w.mu.Unlock()
 		w.serveInBackground(newSrv, newListeners, newDone)
+		w.cancelAllLiveWSConns(websocket.StatusGoingAway)
 		shutdownHTTPServer(oldSrv, oldListeners, oldDone)
 		w.logActivity(fmt.Sprintf("网页控制台已切换监听至 %s", newAddr), "info")
 		return w.State(), true, nil
@@ -968,6 +975,7 @@ func (w *ColabOneWebConsole) updateOpLocked(req ColabOneWebConsoleUpdateRequest)
 
 	// Case 5: Already running and only BindMode changed on the same port — stop
 	// old listener first, bind new listener, and restore old listener on failure.
+	w.cancelAllLiveWSConns(websocket.StatusGoingAway)
 	shutdownHTTPServer(oldSrv, oldListeners, oldDone)
 	newListeners, newAddr, err := w.listenTCP(nextCfg.BindMode, nextCfg.Port)
 	if err != nil {
@@ -1286,9 +1294,11 @@ func (w *ColabOneWebConsole) Close() {
 	clear(w.shareAuditLogs)
 	clear(w.shareBlockedLogThrottle)
 	clear(w.shareLastOnlineCounts)
+	clear(w.lastShareForceReleaseAt)
 	w.shareLastPresenceSig = ""
 	clear(w.outputShareSessions)
 	clear(w.outputSharePasswords)
+	w.globalOutputShareMintAttempts = nil
 	w.mu.Unlock()
 	w.outputSharePersistMu.Unlock()
 	w.shareLogPersistMu.Unlock()
@@ -2400,6 +2410,59 @@ func (w *ColabOneWebConsole) hasPublicOrigin() bool {
 	return has
 }
 
+func (w *ColabOneWebConsole) matchesPublicOriginHost(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	w.mu.RLock()
+	publicOrigin := w.cfg.PublicOrigin
+	w.mu.RUnlock()
+	if publicOrigin == "" {
+		return false
+	}
+	u, err := url.Parse(publicOrigin)
+	if err != nil {
+		return false
+	}
+	expectedHost := strings.TrimSpace(u.Hostname())
+	if expectedHost == "" {
+		return false
+	}
+	reqHost, _, ok := parseRequestHost(r.Host)
+	if !ok {
+		return false
+	}
+	return strings.EqualFold(reqHost, expectedHost)
+}
+
+func (w *ColabOneWebConsole) isTrustedImmediateProxyAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	u := addr.Unmap()
+	if u.IsLoopback() {
+		return true
+	}
+	w.mu.RLock()
+	bindMode := w.cfg.BindMode
+	trusted := w.trustedProxies
+	w.mu.RUnlock()
+	for _, pfx := range trusted {
+		if pfx.IsValid() && pfx.Contains(u) {
+			return true
+		}
+	}
+	if bindMode != BindModeLAN {
+		return isTrustedProxyAddr(u)
+	}
+	return false
+}
+
+func (w *ColabOneWebConsole) isTrustedImmediateProxy(r *http.Request) bool {
+	addr, ok := remoteAddrIP(r)
+	return ok && w.isTrustedImmediateProxyAddr(addr)
+}
+
 func remoteAddrIP(r *http.Request) (netip.Addr, bool) {
 	if r == nil {
 		return netip.Addr{}, false
@@ -2466,7 +2529,9 @@ func (w *ColabOneWebConsole) isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	if !isLoopbackRemoteAddr(r) && !(w.hasPublicOrigin() && isTrustedProxyRemoteAddr(r)) {
+	isLoopback := isLoopbackRemoteAddr(r)
+	trustedPublicProxy := w.matchesPublicOriginHost(r) && w.isTrustedImmediateProxy(r)
+	if !isLoopback && !trustedPublicProxy {
 		return false
 	}
 	if protoVals := r.Header.Values("X-Forwarded-Proto"); len(protoVals) > 0 {
@@ -2486,7 +2551,7 @@ func (w *ColabOneWebConsole) isHTTPSRequest(r *http.Request) bool {
 		}
 	}
 checkCFVisitor:
-	if w.hasPublicOrigin() {
+	if trustedPublicProxy {
 		if cfVals := r.Header.Values("CF-Visitor"); len(cfVals) > 0 {
 			for i := len(cfVals) - 1; i >= 0; i-- {
 				if rawVisitor := strings.TrimSpace(cfVals[i]); rawVisitor != "" {

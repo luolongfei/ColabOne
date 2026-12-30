@@ -3,7 +3,7 @@
  * Fully offline unit-testable with Vitest.
  */
 
-import type { ColabOneMessageKey } from "./i18n/locales/zh-CN";
+import { t, type ColabOneMessageKey } from "./i18n";
 import type {
   ColabOneAudioAssetCategory,
   ColabOneAudioExtractPoint,
@@ -94,10 +94,20 @@ export function validateColabOneClipRange(
   const s = Number.isFinite(startSec) ? Math.max(0, startSec) : 0;
   const e = Number.isFinite(endSec) ? Math.max(0, endSec) : 0;
   if (e > 0 && e <= s) {
-    return { valid: false, start: s, end: e, error: "结束裁切时间必须大于开始裁切时间" };
+    return {
+      valid: false,
+      start: s,
+      end: e,
+      error: t("audioExtract.clipEndAfterStart"),
+    };
   }
   if (totalDurationSec > 0 && s >= totalDurationSec) {
-    return { valid: false, start: s, end: e, error: "开始裁切时间超出源媒体总时长" };
+    return {
+      valid: false,
+      start: s,
+      end: e,
+      error: t("audioExtract.clipStartExceedsDuration"),
+    };
   }
   return {
     valid: true,

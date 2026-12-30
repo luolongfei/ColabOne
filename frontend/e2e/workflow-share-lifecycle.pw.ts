@@ -227,6 +227,7 @@ async function openShareManager(page: Page, id: string) {
   await expect(page.getByTestId("nav-web-mode-badge")).toBeVisible();
   await page.getByRole("button", { name: "ComfyUI", exact: true }).click();
   await page.getByTestId("comfy-share-workflows-btn").click();
+  await waitForWorkflowShareModalReady(page);
   await page.getByRole("tab", { name: /管理分享/ }).click();
   await page.getByTestId(`workflow-share-detail-${id}`).click();
   await expect(

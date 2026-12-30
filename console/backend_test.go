@@ -250,6 +250,25 @@ func TestColabOneMethodTimeoutNotifications(t *testing.T) {
 	}
 }
 
+func TestColabOneMethodTimeoutHeadroomForLongRunningRPCs(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		want   time.Duration
+	}{
+		{"audio.extract.sam3_preview", 390 * time.Second},
+		{"audio.extract.probe", 330 * time.Second},
+		{"audio.extract.upload.init", 90 * time.Second},
+		{"fashion.output.refine_hands", 240 * time.Second},
+		{"short_drama.create", 240 * time.Second},
+		{"ai.prompts.generate", 150 * time.Second},
+		{"anime.director.breakdown", 150 * time.Second},
+	} {
+		if got := colabOneMethodTimeout(tc.method); got != tc.want {
+			t.Fatalf("colabOneMethodTimeout(%q) = %v, want %v", tc.method, got, tc.want)
+		}
+	}
+}
+
 func TestWorkflowDraftBridgeRoundTrip(t *testing.T) {
 	cfgDir := t.TempDir()
 	b := &colabOneBridge{

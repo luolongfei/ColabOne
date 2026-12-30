@@ -204,7 +204,7 @@ func (c *ColabOneAIProviderClient) GeneratePrompts(ctx context.Context, profile 
 		return nil, err
 	}
 	if valid.APIKey == "" && !live.IsColabOneLoopbackURL(valid.BaseURL) {
-		return nil, errors.New("请先在外部 AI 服务商设置中填写 OpenAI API Key")
+		return nil, fmt.Errorf("请先在外部 AI 服务商设置中填写 %s API Key", providerDisplayName(valid.ProviderID))
 	}
 	modelName := strings.TrimSpace(valid.TextModel)
 	if modelName == "" {
@@ -1414,23 +1414,49 @@ func validateGeneratedImage(data []byte) error {
 	return nil
 }
 
-// URL errors include signed CDN query strings. Keep the underlying cause while
-// excluding URL credentials and any exact provider key echoed by a transport.
+// URL errors include signed CDN query strings. Keep safe sentinel classification
+// (context.Canceled, context.DeadlineExceeded) while excluding URL credentials
+// and any exact provider key echoed by a transport.
 func sanitizeAIProviderRequestError(err error, secrets ...string) error {
 	if err == nil {
 		return nil
 	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		err = urlErr.Err
+	isCanceled := errors.Is(err, context.Canceled)
+	isDeadline := errors.Is(err, context.DeadlineExceeded)
+
+	cur := err
+	for depth := 0; depth < 16 && cur != nil; depth++ {
+		var urlErr *url.Error
+		if !errors.As(cur, &urlErr) || urlErr == nil {
+			break
+		}
+		if urlErr.Err == nil {
+			if op := strings.TrimSpace(urlErr.Op); op != "" {
+				cur = errors.New(op + " failed")
+			} else {
+				cur = errors.New("request failed")
+			}
+			break
+		}
+		cur = urlErr.Err
 	}
-	message := err.Error()
+	message := "request failed"
+	if cur != nil {
+		message = cur.Error()
+	}
 	for _, secret := range secrets {
 		if secret != "" {
 			message = strings.ReplaceAll(message, secret, "[REDACTED]")
 		}
 	}
-	return &colabOneAIRequestError{message: message, cause: err}
+	var safeCause error
+	switch {
+	case isCanceled:
+		safeCause = context.Canceled
+	case isDeadline:
+		safeCause = context.DeadlineExceeded
+	}
+	return &colabOneAIRequestError{message: message, cause: safeCause}
 }
 
 type colabOneAIRequestError struct {

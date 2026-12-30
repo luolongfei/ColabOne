@@ -21,10 +21,17 @@ def _emit(event: str, **fields):
         pass
 
 
+class _ServiceIdentityChangedError(ValueError):
+    """Raised only when runtime_id genuinely changes on disk or health response."""
+
+
 def _health(config_path: Path, expected_id: str):
-    config = json.loads(config_path.read_text(encoding="utf-8"))
-    if config.get("runtime_id") != expected_id:
-        raise ValueError("service_identity_changed")
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("service_config_invalid_json") from exc
+    if not isinstance(config, dict) or config.get("runtime_id") != expected_id:
+        raise _ServiceIdentityChangedError("service_identity_changed")
     req = urllib.request.Request(
         "http://127.0.0.1:7860/api/v1/service-health",
         headers={"Authorization": "Bearer " + config["token"]},
@@ -32,10 +39,21 @@ def _health(config_path: Path, expected_id: str):
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=3) as response:
         raw = response.read(4097)
     if len(raw) > 4096:
-        raise ValueError("service_health_too_large")
-    health = json.loads(raw)
-    if health.get("runtime_id") != expected_id or not isinstance(health.get("pid"), int) or health["pid"] <= 0:
-        raise ValueError("service_identity_changed")
+        raise RuntimeError("service_health_too_large")
+    try:
+        health = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("service_health_invalid_json") from exc
+    if not isinstance(health, dict):
+        raise RuntimeError("service_health_invalid_payload")
+    if health.get("runtime_id") != expected_id:
+        raise _ServiceIdentityChangedError("service_identity_changed")
+    if (
+        not isinstance(health.get("pid"), int)
+        or isinstance(health.get("pid"), bool)
+        or health["pid"] <= 0
+    ):
+        raise RuntimeError("service_health_invalid_pid")
     return health
 
 
@@ -87,7 +105,15 @@ def supervise_colabone_service(
                 time.sleep(interval)
                 try:
                     health = _health(config_path, expected_id)
-                except ValueError:
+                except json.JSONDecodeError as exc:
+                    if not failed:
+                        _emit("health_unavailable", error_type=type(exc).__name__)
+                        failed = True
+                    if time.monotonic() - last_ok >= recovery_seconds:
+                        _emit("service_lost")
+                        return
+                    continue
+                except (_ServiceIdentityChangedError, ValueError):
                     # An identity change is never a reason to supervise another
                     # service under the previous endpoint's ownership.
                     _emit("identity_changed")

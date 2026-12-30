@@ -269,33 +269,66 @@ def colabone_boot():
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        while pip_proc.poll() is None:
-            now = time.monotonic()
-            if now - pip_started > 180:
+        def _kill_proc_group(target_proc):
+            if target_proc is None or target_proc.poll() is not None:
+                return
+            try:
+                os.killpg(target_proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            except OSError:
                 try:
-                    os.killpg(pip_proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                    target_proc.terminate()
                 except OSError:
-                    pip_proc.terminate()
+                    return
+            try:
+                target_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
                 try:
-                    pip_proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                    os.killpg(target_proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return
+                except OSError:
                     try:
-                        os.killpg(pip_proc.pid, signal.SIGKILL)
+                        target_proc.kill()
+                    except OSError:
+                        return
+                try:
+                    target_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        try:
+            while pip_proc.poll() is None:
+                now = time.monotonic()
+                if now - pip_started > 180:
+                    try:
+                        os.killpg(pip_proc.pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
                     except OSError:
-                        pip_proc.kill()
+                        pip_proc.terminate()
                     try:
-                        pip_proc.wait(timeout=3)
+                        pip_proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
-                        pass
-                raise RuntimeError("远端服务依赖安装超时（超过 180 秒）")
-            if now - pip_last_note >= 10:
-                pip_last_note = now
-                emit_log(f"仍在安装远端服务依赖（已耗时 {int(now - pip_started)} 秒）")
-            time.sleep(0.5)
+                        try:
+                            os.killpg(pip_proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        except OSError:
+                            pip_proc.kill()
+                        try:
+                            pip_proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            pass
+                    raise RuntimeError("远端服务依赖安装超时（超过 180 秒）")
+                if now - pip_last_note >= 10:
+                    pip_last_note = now
+                    emit_log(f"仍在安装远端服务依赖（已耗时 {int(now - pip_started)} 秒）")
+                time.sleep(0.5)
+        except BaseException:
+            _kill_proc_group(pip_proc)
+            raise
         if pip_proc.returncode != 0:
             tail = ""
             if pip_log.is_file():
@@ -366,49 +399,44 @@ def colabone_boot():
             return ""
 
         status_req = urllib.request.Request(
-            "http://127.0.0.1:7860/api/v1/status",
+            "http://127.0.0.1:7860/api/v1/status?fast=true",
             headers={"Authorization": "Bearer " + config["token"]},
         )
         health_started = time.monotonic()
         health_last_note = health_started
-        for _ in range(60):
-            if proc.poll() is not None:
+        try:
+            for _ in range(60):
+                if proc.poll() is not None:
+                    tail = _server_log_tail()
+                    raise RuntimeError(
+                        "ColabOne service failed to start" + (f": {tail}" if tail else "")
+                    )
+                try:
+                    with opener.open(status_req, timeout=5) as resp:
+                        status_payload = json.load(resp)
+                    if status_payload.get("id") == config["runtime_id"]:
+                        emit_log(
+                            f"远端管理服务健康检查通过（耗时 {time.monotonic() - health_started:.1f} 秒）"
+                        )
+                        break
+                except Exception:
+                    pass
+                now = time.monotonic()
+                if now - health_last_note >= 6:
+                    health_last_note = now
+                    emit_log(
+                        f"正在等待远端管理服务就绪（已耗时 {int(now - health_started)} 秒）"
+                    )
+                time.sleep(0.5)
+            else:
+                _kill_proc_group(proc)
                 tail = _server_log_tail()
                 raise RuntimeError(
-                    "ColabOne service failed to start" + (f": {tail}" if tail else "")
+                    "ColabOne service readiness timeout" + (f": {tail}" if tail else "")
                 )
-            try:
-                with opener.open(status_req, timeout=2) as resp:
-                    status_payload = json.load(resp)
-                if status_payload.get("id") == config["runtime_id"]:
-                    emit_log(
-                        f"远端管理服务健康检查通过（耗时 {time.monotonic() - health_started:.1f} 秒）"
-                    )
-                    break
-            except Exception:
-                pass
-            now = time.monotonic()
-            if now - health_last_note >= 6:
-                health_last_note = now
-                emit_log(
-                    f"正在等待远端管理服务就绪（已耗时 {int(now - health_started)} 秒）"
-                )
-            time.sleep(0.5)
-        else:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        pass
-            tail = _server_log_tail()
-            raise RuntimeError(
-                "ColabOne service readiness timeout" + (f": {tail}" if tail else "")
-            )
+        except BaseException:
+            _kill_proc_group(proc)
+            raise
     finally:
         with print_lock:
             telemetry_stop.set()

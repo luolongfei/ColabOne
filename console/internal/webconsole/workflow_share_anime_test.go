@@ -164,19 +164,23 @@ func TestWorkflowShareAnimeGenerationTrackedAndMetered(t *testing.T) {
 
 	wc.mu.RLock()
 	used := wc.workflowShares[shareID].CUUsed
+	trackedWorkflowID := wc.shareTasks[taskID].WorkflowID
 	wc.mu.RUnlock()
 	if used < 0.1 {
 		t.Fatalf("expected guest anime GPU generation CU metering >= 0.1, got %f", used)
 	}
+	if trackedWorkflowID != "anime-drama-2d" {
+		t.Fatalf("expected anime task WorkflowID=%q, got %q", "anime-drama-2d", trackedWorkflowID)
+	}
 
-	release <- struct{}{}
+	// CU exhaustion must actively cancel the in-flight GPU anime generation request.
 	select {
 	case rec := <-done:
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 response after release, got %d body=%s", rec.Code, rec.Body.String())
+		if rec.Code == http.StatusOK {
+			t.Fatalf("expected CU-exhausted anime generation to be cancelled, got 200 body=%s", rec.Body.String())
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("anime generation response blocked")
+		t.Fatal("CU exhaustion did not cancel in-flight anime generation request")
 	}
 }
 
@@ -233,5 +237,94 @@ func TestWorkflowShareAnimeExternalAPIWithoutGPU(t *testing.T) {
 		"prompt": "silver hair anime girl",
 	}); rec.Code != http.StatusForbidden || sawBridgeCall {
 		t.Fatalf("expected 403 for non-canonical engine alias without GPU, got %d saw=%v body=%s", rec.Code, sawBridgeCall, rec.Body.String())
+	}
+}
+
+func TestWorkflowShareAnimeEpisodeReferenceOwnershipGuards(t *testing.T) {
+	const shareID = "anme01234567"
+	const ownedID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const foreignID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	runCalls := 0
+	wc := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+		CallBridge: func(_ context.Context, method string, _ map[string]any) (string, error) {
+			if method == "snapshot" {
+				return `{"runtime":{"state":"ready","id":"rt-anime","tasks":[]},"workflows":[{"id":"anime-drama-2d","fields":[{"key":"pipeline.work_mode","field_type":"text"},{"key":"pipeline.episode_json","field_type":"text"}]}],"comfy_outputs":[]}`, nil
+			}
+			if method == "comfyui.run" {
+				runCalls++
+				return `{"id":"cccccccccccccccccccccccccccccccc","state":"running"}`, nil
+			}
+			return `{"ok":true}`, nil
+		},
+	})
+	defer wc.Close()
+
+	wc.workflowShares[shareID] = colabOneWorkflowShareRecord{
+		ID:          shareID,
+		WorkflowIDs: []string{"anime-drama-2d"},
+		AllowGPUUse: true,
+	}
+	wc.recordShareInput(shareID, ownedID)
+
+	sendAnimeRun := func(workMode, episodeJSON string) *httptest.ResponseRecorder {
+		overrides := map[string]any{
+			"pipeline.work_mode": workMode,
+		}
+		if episodeJSON != "" {
+			overrides["pipeline.episode_json"] = episodeJSON
+		}
+		return colabOneAnimeShareCommand(wc, shareID, "comfyui.run", map[string]any{
+			"workflow_id": "anime-drama-2d",
+			"overrides":   overrides,
+		})
+	}
+
+	// All 9 storyboard media ref fields + malformed/empty storyboard + hidden input_id token must fail closed (403).
+	blocked := []struct {
+		name     string
+		workMode string
+		raw      string
+	}{
+		{"scenes.location_image", "storyboard", `{"scenes":[{"location_image":"input_id:` + foreignID + `"}],"shots":[]}`},
+		{"scenes.bgm_audio", "storyboard", `{"scenes":[{"bgm_audio":"input_id:` + foreignID + `"}],"shots":[]}`},
+		{"shots.start_keyframe", "storyboard", `{"scenes":[],"shots":[{"start_keyframe":"input_id:` + foreignID + `"}]}`},
+		{"shots.end_keyframe", "storyboard", `{"scenes":[],"shots":[{"end_keyframe":"input_id:` + foreignID + `"}]}`},
+		{"shots.scene_image", "storyboard", `{"scenes":[],"shots":[{"scene_image":"input_id:` + foreignID + `"}]}`},
+		{"shots.custom_sfx_audio", "storyboard", `{"scenes":[],"shots":[{"custom_sfx_audio":"input_id:` + foreignID + `"}]}`},
+		{"shots.cast_images", "storyboard", `{"scenes":[],"shots":[{"cast_images":["input_id:` + ownedID + `","input_id:` + foreignID + `"]}]}`},
+		{"dialogues.voice_ref_audio", "storyboard", `{"scenes":[],"shots":[{"dialogues":[{"voice_ref_audio":"input_id:` + foreignID + `"}]}]}`},
+		{"dialogues.emotion_ref_audio", "storyboard", `{"scenes":[],"shots":[{"dialogues":[{"emotion_ref_audio":"input_id:` + foreignID + `"}]}]}`},
+		{"empty storyboard episode_json", "storyboard", ``},
+		{"malformed episode_json", "storyboard", `{"scenes":[`},
+		{"non-storyboard mode with foreign episode_json", "single_shot", `{"extra":"input_id:` + foreignID + `"}`},
+	}
+	for _, tc := range blocked {
+		rec := sendAnimeRun(tc.workMode, tc.raw)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s expected 403, got %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if runCalls != 0 {
+		t.Fatalf("blocked anime storyboard IDOR requests must never hit comfyui.run, got %d calls", runCalls)
+	}
+
+	// Positive case: all 9 media fields owned by this share succeed.
+	validEpisode := fmt.Sprintf(`{
+		"scenes":[{"location_image":"input_id:%[1]s","bgm_audio":"input_id:%[1]s"}],
+		"shots":[{
+			"start_keyframe":"input_id:%[1]s",
+			"end_keyframe":"input_id:%[1]s",
+			"scene_image":"input_id:%[1]s",
+			"custom_sfx_audio":"input_id:%[1]s",
+			"cast_images":["input_id:%[1]s"],
+			"dialogues":[{"voice_ref_audio":"input_id:%[1]s","emotion_ref_audio":"input_id:%[1]s"}]
+		}]
+	}`, ownedID)
+	okRec := sendAnimeRun("storyboard", validEpisode)
+	if okRec.Code != http.StatusOK || runCalls != 1 {
+		t.Fatalf("owned anime storyboard refs expected 200 with 1 run call, got %d calls=%d body=%s", okRec.Code, runCalls, okRec.Body.String())
 	}
 }

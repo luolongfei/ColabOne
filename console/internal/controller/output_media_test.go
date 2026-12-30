@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1306,5 +1307,107 @@ func TestOutputMediaAuditHardening(t *testing.T) {
 	}
 	if rtHits.Load() != 0 {
 		t.Fatalf("expected 0 runtime fallback RPCs on cancelled ctx, got %d", rtHits.Load())
+	}
+}
+
+func TestOutputMediaRuntimeOnlyBypassesHostDiskOutputCache(t *testing.T) {
+	h := newTestHarness(t, false)
+	outID := "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+	cachedBytes := []byte("HOST-CACHED-PAYLOAD-DATA-1234567")
+	liveBytes := []byte("LIVE-RUNTIME-PAYLOAD-DATA-765432")
+	if len(cachedBytes) != len(liveBytes) {
+		t.Fatal("payload lengths must match")
+	}
+
+	var rpcCalls atomic.Int32
+	h.provider.addManagedSession("ep-rt-iso", "L4", "STANDARD", true)
+	h.provider.rpcFn = func(ctx context.Context, method, path string, body any, opts ColabOneRPCOptions) (any, error) {
+		if method == "GET" && strings.Contains(path, outID+"/asset") {
+			rpcCalls.Add(1)
+			return map[string]any{
+				"data":      base64.StdEncoding.EncodeToString(liveBytes),
+				"offset":    0,
+				"size":      len(liveBytes),
+				"extension": "png",
+				"filename":  "live.png",
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	h.ctrl.Update(map[string]any{
+		"runtime": map[string]any{"state": "ready", "id": "ep-rt-iso"},
+		"comfy_outputs": []any{
+			map[string]any{"id": outID, "extension": "png", "mime": "image/png", "size": len(liveBytes), "storage": "runtime"},
+		},
+	})
+
+	// 1) Guest RuntimeOnly GET 200, Range 206, and StreamOutputMediaToWriter must NOT populate host output-cache.
+	guestOpts := ColabOneOutputMediaOptions{RuntimeOnly: true}
+	rec200 := httptest.NewRecorder()
+	req200 := httptest.NewRequest(http.MethodGet, "/media/outputs/"+outID, nil)
+	h.ctrl.ServeOutputMediaHTTPWithOptions(context.Background(), rec200, req200, outID, guestOpts)
+	if rec200.Code != http.StatusOK || !bytes.Equal(rec200.Body.Bytes(), liveBytes) {
+		t.Fatalf("guest GET 200 failed: code=%d body=%q", rec200.Code, rec200.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(h.ctrl.outputCacheDir(), outID+".bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("guest RuntimeOnly GET must not write host output-cache, stat err=%v", err)
+	}
+
+	rec206 := httptest.NewRecorder()
+	req206 := httptest.NewRequest(http.MethodGet, "/media/outputs/"+outID, nil)
+	req206.Header.Set("Range", "bytes=0-7")
+	h.ctrl.ServeOutputMediaHTTPWithOptions(context.Background(), rec206, req206, outID, guestOpts)
+	if rec206.Code != http.StatusPartialContent || !bytes.Equal(rec206.Body.Bytes(), liveBytes[:8]) {
+		t.Fatalf("guest GET 206 failed: code=%d body=%q", rec206.Code, rec206.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(h.ctrl.outputCacheDir(), outID+".bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("guest RuntimeOnly Range must not write host output-cache, stat err=%v", err)
+	}
+
+	var streamBuf bytes.Buffer
+	if _, err := h.ctrl.StreamOutputMediaToWriter(context.Background(), outID, &streamBuf, guestOpts); err != nil {
+		t.Fatalf("guest StreamOutputMediaToWriter failed: %v", err)
+	}
+	if !bytes.Equal(streamBuf.Bytes(), liveBytes) {
+		t.Fatalf("guest stream body mismatch: %q", streamBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(h.ctrl.outputCacheDir(), outID+".bin")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("guest RuntimeOnly StreamOutputMediaToWriter must not write host output-cache, stat err=%v", err)
+	}
+
+	// 2) Even if host output-cache contains an entry for outID (without SHA256 on live meta),
+	// guest RuntimeOnly MUST bypass host output-cache and stream directly from live runtime.
+	if err := os.MkdirAll(h.ctrl.outputCacheDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := os.CreateTemp(h.ctrl.outputCacheDir(), ".seed-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmp.Write(cachedBytes); err != nil {
+		t.Fatal(err)
+	}
+	_ = tmp.Close()
+	if ok, err := h.ctrl.commitTempToOutputCache(outID, tmp.Name(), int64(len(cachedBytes)), "", "png", "cached.png", "image/png", 0); !ok || err != nil {
+		t.Fatalf("seed host output-cache failed: ok=%v err=%v", ok, err)
+	}
+
+	beforeRPCs := rpcCalls.Load()
+	recBypass := httptest.NewRecorder()
+	reqBypass := httptest.NewRequest(http.MethodGet, "/media/outputs/"+outID, nil)
+	h.ctrl.ServeOutputMediaHTTPWithOptions(context.Background(), recBypass, reqBypass, outID, guestOpts)
+	if recBypass.Code != http.StatusOK || !bytes.Equal(recBypass.Body.Bytes(), liveBytes) {
+		t.Fatalf("guest GET must bypass host cache and return live bytes, code=%d body=%q", recBypass.Code, recBypass.Body.String())
+	}
+	if rpcCalls.Load() <= beforeRPCs {
+		t.Fatal("expected live runtime RPC when guest RuntimeOnly bypasses host cache")
+	}
+
+	var bypassBuf bytes.Buffer
+	if _, err := h.ctrl.StreamOutputMediaToWriter(context.Background(), outID, &bypassBuf, guestOpts); err != nil {
+		t.Fatalf("guest bypass stream failed: %v", err)
+	}
+	if !bytes.Equal(bypassBuf.Bytes(), liveBytes) {
+		t.Fatalf("guest StreamOutputMediaToWriter must bypass host cache, got %q", bypassBuf.String())
 	}
 }

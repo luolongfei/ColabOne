@@ -301,9 +301,18 @@ async function onLoadSavedToFields() {
   }
 }
 
+function hasStructuredFields(fields: ColabOneAssignProxyFields): boolean {
+  return Boolean(
+    fields.host.trim() ||
+      fields.port.trim() ||
+      fields.username.trim() ||
+      fields.password.trim(),
+  );
+}
+
 function resolveFieldsForAction(): ColabOneAssignProxyFields | null {
   const pendingQuick = props.quickInput.trim();
-  if (pendingQuick) {
+  if (pendingQuick && !hasStructuredFields(props.fields)) {
     return applyParsedFields(pendingQuick, {
       silentSuccess: true,
       clearQuick: true,

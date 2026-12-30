@@ -3,9 +3,11 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -64,12 +66,18 @@ def locate(name, source, linked):
         if not root or not root.is_dir():
             continue
         root = root.resolve()
-        candidates = [root] if (root / "profile.json").is_file() else sorted(root.iterdir())
+        single_dir = (root / "profile.json").is_file()
+        candidates = [root] if single_dir else sorted(root.iterdir())
         for folder in candidates:
             manifest = folder / "profile.json"
             if folder.is_symlink() or not manifest.is_file():
                 continue
-            data = read_json(manifest)
+            try:
+                data = read_json(manifest)
+            except (OSError, ValueError):
+                if single_dir and source is not None:
+                    raise
+                continue
             if str(data.get("name", "")).strip() == name:
                 hits[folder] = data
     if len(hits) != 1:
@@ -137,15 +145,19 @@ def has_extras(folder, paths):
 def stage(folder, profile, paths):
     # Use a private, new directory only when the original is unsuitable.
     out = Path(tempfile.mkdtemp(prefix="colabone-cast-"))
-    for rel, expected in paths.items():
-        data = validate_path(folder, rel).read_bytes()
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError(f"复制期间照片已改变 {rel}")
-        target = out / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    (out / "profile.json").write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
-    return out
+    try:
+        for rel, expected in paths.items():
+            data = validate_path(folder, rel).read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"复制期间照片已改变 {rel}")
+            target = out / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        (out / "profile.json").write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
+        return out
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
 
 
 def main():
@@ -163,17 +175,29 @@ def main():
     paths, supplied, groups = verify(folder, profile)
     ids = set()
     for file in (GTA / "content/characters").glob("*/*/asset.json"):
-        asset = read_json(file)
-        if asset.get("displayName") == name and asset.get("id"):
-            ids.add(asset["id"])
+        try:
+            asset = read_json(file)
+        except (OSError, ValueError):
+            continue
+        asset_id = asset.get("id")
+        if asset.get("displayName") == name and isinstance(asset_id, str) and asset_id:
+            ids.add(asset_id)
     if len(ids) > 1:
         raise ValueError("GTA 存在多个同名角色编号，请核对身份 " + "、".join(sorted(ids)))
     notes = (profile.get("notes") or "").strip()
     height = profile.get("heightCm")
+    notes_changed = False
     # Folder imports use notes, while linked catalogs read height separately.
-    if isinstance(height, (int, float)) and height > 0 and str(height) not in notes:
+    if (
+        isinstance(height, (int, float))
+        and not isinstance(height, bool)
+        and math.isfinite(height)
+        and height > 0
+        and str(height) not in notes
+    ):
         profile["notes"] = f"{height} cm" + ("。" + notes if notes else "")
-    isolated = profile.get("notes", "") != notes or has_extras(folder, paths)
+        notes_changed = True
+    isolated = notes_changed or has_extras(folder, paths)
     chosen = folder
     if isolated:
         chosen = None if args.check else stage(folder, profile, paths)

@@ -1368,6 +1368,15 @@ export class ColabOneLiveVideoRenderer {
     this.codec = normalizedCodec;
     this.h264CodecString = nextAvc;
     this.videoCodecMime = nextMime;
+    if (prevCodec === "h264" && normalizedCodec !== "h264") {
+      this.closeDecoder();
+    }
+    if (prevCodec === "fmp4" && normalizedCodec !== "fmp4") {
+      this.teardownMsePipeline();
+      this.mseFailed = false;
+      this.resetEpoch();
+      return;
+    }
     if (mseCodecChanged) {
       this.teardownMsePipeline();
       this.mseFailed = false;

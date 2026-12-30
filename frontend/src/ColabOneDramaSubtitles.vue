@@ -37,22 +37,28 @@ import {
 } from "./colabOneDramaSubtitles";
 import type { ColabOneDramaPlan } from "./colabOneShortDrama";
 
-const props = defineProps<{
-  plan: ColabOneDramaPlan;
-  cues: ColabOneDramaSubtitleCue[];
-  alignmentSource: string;
-  outdated: boolean;
-  upgrade: boolean;
-  disabled: boolean;
-  canRepackage: boolean;
-  paid?: boolean;
-  previewMode: "live" | "burned";
-  hasBurnedMaster: boolean;
-  hasCleanMaster: boolean;
-  hasRemoteSrt: boolean;
-  hasRemoteAss: boolean;
-  showSafeZone: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    plan: ColabOneDramaPlan;
+    cues: ColabOneDramaSubtitleCue[];
+    alignmentSource: string;
+    outdated: boolean;
+    upgrade: boolean;
+    disabled: boolean;
+    canRepackage: boolean;
+    canDownload?: boolean;
+    paid?: boolean;
+    previewMode: "live" | "burned";
+    hasBurnedMaster: boolean;
+    hasCleanMaster: boolean;
+    hasRemoteSrt: boolean;
+    hasRemoteAss: boolean;
+    showSafeZone: boolean;
+  }>(),
+  {
+    canDownload: true,
+  },
+);
 
 const emit = defineEmits<{
   checkpoint: [];
@@ -174,6 +180,16 @@ const cardPreviewStyle = computed(() => {
   };
 });
 
+let continuousCheckpointed = false;
+function beginContinuousEdit() {
+  if (continuousCheckpointed) return;
+  continuousCheckpointed = true;
+  emit("checkpoint");
+}
+function endContinuousEdit() {
+  continuousCheckpointed = false;
+}
+
 function patchConfig(partial: Partial<ColabOneDramaSubtitleConfig>) {
   emit("checkpoint");
   emit("updateSubtitles", {
@@ -182,8 +198,12 @@ function patchConfig(partial: Partial<ColabOneDramaSubtitleConfig>) {
   });
 }
 
-function patchStyle(partial: Partial<ColabOneDramaSubtitleConfig["style"]>, markCustom = true) {
-  emit("checkpoint");
+function patchStyle(
+  partial: Partial<ColabOneDramaSubtitleConfig["style"]>,
+  markCustom = true,
+  withCheckpoint = true,
+) {
+  if (withCheckpoint) emit("checkpoint");
   emit("updateSubtitles", {
     ...cfg.value,
     style: {
@@ -214,8 +234,11 @@ function applyPreset(presetId: Exclude<ColabOneDramaSubtitlePresetId, "custom">)
   });
 }
 
-function patchCard(partial: Partial<ColabOneDramaCardStyle>) {
-  emit("checkpoint");
+function patchCard(
+  partial: Partial<ColabOneDramaCardStyle>,
+  withCheckpoint = true,
+) {
+  if (withCheckpoint) emit("checkpoint");
   emit("updateCardStyle", {
     ...cardStyle.value,
     ...partial,
@@ -258,6 +281,9 @@ async function onFontFileSelected(event: Event) {
       family: loaded.family,
       target: fontTarget.value,
     });
+    if (!loaded.browserLoaded) {
+      fontError.value = "字体已保存用于云端渲染，但浏览器本地预览加载失败。";
+    }
   } catch (err) {
     fontError.value = err instanceof Error ? err.message : "字体加载失败";
   } finally {
@@ -295,13 +321,29 @@ function nudgeCue(cue: ColabOneDramaSubtitleCue, dStart: number, dEnd: number) {
 }
 
 function setCueMs(cue: ColabOneDramaSubtitleCue, field: "startMs" | "endMs", event: Event) {
-  const raw = Number((event.target as HTMLInputElement).value);
-  if (!Number.isFinite(raw)) return;
+  const input = event.target as HTMLInputElement;
+  const raw = Number(input.value);
+  if (!Number.isFinite(raw)) {
+    input.value = String(cue[field]);
+    return;
+  }
   const start = field === "startMs" ? raw : cue.startMs;
   const end = field === "endMs" ? raw : cue.endMs;
-  commitCues(
-    colabOneNudgeSubtitleCue(props.cues, cue.id, start, end, totalDurationMs.value),
+  const next = colabOneNudgeSubtitleCue(
+    props.cues,
+    cue.id,
+    start,
+    end,
+    totalDurationMs.value,
   );
+  const updated = next.find((item) => item.id === cue.id);
+  input.value = String(updated ? updated[field] : cue[field]);
+  if (
+    updated &&
+    (updated.startMs !== cue.startMs || updated.endMs !== cue.endMs)
+  ) {
+    commitCues(next);
+  }
 }
 
 function splitCue(cueId: string) {
@@ -329,6 +371,7 @@ function toggleEmphasis(cueId: string, wordIndex: number) {
 }
 
 function exportLocal(kind: "srt" | "ass") {
+  if (!props.canDownload) return;
   const activeCues = props.cues.length
     ? props.cues
     : colabOneEstimateDramaCues(props.plan);
@@ -540,7 +583,11 @@ function formatClockMs(ms: number) {
               step="1"
               :value="cfg.style.fontSize"
               :disabled="disabled"
-              @input="(e: Event) => patchStyle({ fontSize: Number((e.target as HTMLInputElement).value) })"
+              @pointerdown="beginContinuousEdit"
+              @focus="beginContinuousEdit"
+              @change="endContinuousEdit"
+              @blur="endContinuousEdit"
+              @input="(e: Event) => patchStyle({ fontSize: Number((e.target as HTMLInputElement).value) }, true, false)"
             />
           </div>
 
@@ -553,7 +600,11 @@ function formatClockMs(ms: number) {
               step="1"
               :value="cfg.style.marginVPct"
               :disabled="disabled"
-              @input="(e: Event) => patchStyle({ marginVPct: Number((e.target as HTMLInputElement).value) })"
+              @pointerdown="beginContinuousEdit"
+              @focus="beginContinuousEdit"
+              @change="endContinuousEdit"
+              @blur="endContinuousEdit"
+              @input="(e: Event) => patchStyle({ marginVPct: Number((e.target as HTMLInputElement).value) }, true, false)"
             />
           </div>
 
@@ -566,7 +617,11 @@ function formatClockMs(ms: number) {
               step="1"
               :value="cfg.style.maxCharsPerLine"
               :disabled="disabled"
-              @input="(e: Event) => patchStyle({ maxCharsPerLine: Number((e.target as HTMLInputElement).value) })"
+              @pointerdown="beginContinuousEdit"
+              @focus="beginContinuousEdit"
+              @change="endContinuousEdit"
+              @blur="endContinuousEdit"
+              @input="(e: Event) => patchStyle({ maxCharsPerLine: Number((e.target as HTMLInputElement).value) }, true, false)"
             />
           </div>
 
@@ -579,7 +634,11 @@ function formatClockMs(ms: number) {
               step="0.5"
               :value="cfg.style.letterSpacing"
               :disabled="disabled"
-              @input="(e: Event) => patchStyle({ letterSpacing: Number((e.target as HTMLInputElement).value) })"
+              @pointerdown="beginContinuousEdit"
+              @focus="beginContinuousEdit"
+              @change="endContinuousEdit"
+              @blur="endContinuousEdit"
+              @input="(e: Event) => patchStyle({ letterSpacing: Number((e.target as HTMLInputElement).value) }, true, false)"
             />
           </div>
 
@@ -591,7 +650,11 @@ function formatClockMs(ms: number) {
                   type="color"
                   :value="cfg.style.primaryColor"
                   :disabled="disabled"
-                  @input="(e: Event) => patchStyle({ primaryColor: (e.target as HTMLInputElement).value })"
+                  @pointerdown="beginContinuousEdit"
+                  @focus="beginContinuousEdit"
+                  @change="endContinuousEdit"
+                  @blur="endContinuousEdit"
+                  @input="(e: Event) => patchStyle({ primaryColor: (e.target as HTMLInputElement).value }, true, false)"
                 />
                 <span>主色</span>
               </label>
@@ -600,7 +663,11 @@ function formatClockMs(ms: number) {
                   type="color"
                   :value="cfg.style.highlightColor"
                   :disabled="disabled"
-                  @input="(e: Event) => patchStyle({ highlightColor: (e.target as HTMLInputElement).value })"
+                  @pointerdown="beginContinuousEdit"
+                  @focus="beginContinuousEdit"
+                  @change="endContinuousEdit"
+                  @blur="endContinuousEdit"
+                  @input="(e: Event) => patchStyle({ highlightColor: (e.target as HTMLInputElement).value }, true, false)"
                 />
                 <span>高亮</span>
               </label>
@@ -609,7 +676,11 @@ function formatClockMs(ms: number) {
                   type="color"
                   :value="cfg.style.outlineColor"
                   :disabled="disabled"
-                  @input="(e: Event) => patchStyle({ outlineColor: (e.target as HTMLInputElement).value })"
+                  @pointerdown="beginContinuousEdit"
+                  @focus="beginContinuousEdit"
+                  @change="endContinuousEdit"
+                  @blur="endContinuousEdit"
+                  @input="(e: Event) => patchStyle({ outlineColor: (e.target as HTMLInputElement).value }, true, false)"
                 />
                 <span>描边</span>
               </label>
@@ -626,7 +697,11 @@ function formatClockMs(ms: number) {
                 step="0.2"
                 :value="cfg.style.outlineWidth"
                 :disabled="disabled || cfg.style.bgEnabled"
-                @input="(e: Event) => patchStyle({ outlineWidth: Number((e.target as HTMLInputElement).value) })"
+                @pointerdown="beginContinuousEdit"
+                @focus="beginContinuousEdit"
+                @change="endContinuousEdit"
+                @blur="endContinuousEdit"
+                @input="(e: Event) => patchStyle({ outlineWidth: Number((e.target as HTMLInputElement).value) }, true, false)"
               />
               <input
                 type="range"
@@ -635,7 +710,11 @@ function formatClockMs(ms: number) {
                 step="0.2"
                 :value="cfg.style.shadowDepth"
                 :disabled="disabled || cfg.style.bgEnabled"
-                @input="(e: Event) => patchStyle({ shadowDepth: Number((e.target as HTMLInputElement).value) })"
+                @pointerdown="beginContinuousEdit"
+                @focus="beginContinuousEdit"
+                @change="endContinuousEdit"
+                @blur="endContinuousEdit"
+                @input="(e: Event) => patchStyle({ shadowDepth: Number((e.target as HTMLInputElement).value) }, true, false)"
               />
             </div>
           </div>
@@ -675,7 +754,11 @@ function formatClockMs(ms: number) {
                 type="color"
                 :value="cfg.style.bgColor"
                 :disabled="disabled"
-                @input="(e: Event) => patchStyle({ bgColor: (e.target as HTMLInputElement).value })"
+                @pointerdown="beginContinuousEdit"
+                @focus="beginContinuousEdit"
+                @change="endContinuousEdit"
+                @blur="endContinuousEdit"
+                @input="(e: Event) => patchStyle({ bgColor: (e.target as HTMLInputElement).value }, true, false)"
               />
               <span>底色</span>
             </label>
@@ -688,7 +771,11 @@ function formatClockMs(ms: number) {
                 step="0.05"
                 :value="cfg.style.bgOpacity"
                 :disabled="disabled"
-                @input="(e: Event) => patchStyle({ bgOpacity: Number((e.target as HTMLInputElement).value) })"
+                @pointerdown="beginContinuousEdit"
+                @focus="beginContinuousEdit"
+                @change="endContinuousEdit"
+                @blur="endContinuousEdit"
+                @input="(e: Event) => patchStyle({ bgOpacity: Number((e.target as HTMLInputElement).value) }, true, false)"
               />
             </label>
           </template>
@@ -744,6 +831,7 @@ function formatClockMs(ms: number) {
             v-if="cfg.cuesEdited"
             type="button"
             class="co-btn co-small"
+            :disabled="disabled"
             @click="emit('resetCues')"
           >
             恢复自动对齐
@@ -777,6 +865,7 @@ function formatClockMs(ms: number) {
                   type="button"
                   class="co-btn co-small"
                   title="起点提前 50ms"
+                  :disabled="disabled"
                   @click="nudgeCue(cue, -50, 0)"
                 >
                   起-50ms
@@ -785,6 +874,7 @@ function formatClockMs(ms: number) {
                   type="button"
                   class="co-btn co-small"
                   title="起点推迟 50ms"
+                  :disabled="disabled"
                   @click="nudgeCue(cue, 50, 0)"
                 >
                   起+50ms
@@ -793,6 +883,7 @@ function formatClockMs(ms: number) {
                   type="button"
                   class="co-btn co-small"
                   title="终点提前 50ms"
+                  :disabled="disabled"
                   @click="nudgeCue(cue, 0, -50)"
                 >
                   终-50ms
@@ -801,6 +892,7 @@ function formatClockMs(ms: number) {
                   type="button"
                   class="co-btn co-small"
                   title="终点推迟 50ms"
+                  :disabled="disabled"
                   @click="nudgeCue(cue, 0, 50)"
                 >
                   终+50ms
@@ -809,7 +901,7 @@ function formatClockMs(ms: number) {
                   type="button"
                   class="co-btn co-small"
                   title="拆分此句"
-                  :disabled="cue.words.length < 2"
+                  :disabled="disabled || [...cue.text].length < 2"
                   @click="splitCue(cue.id)"
                 >
                   <PhScissors :size="12" />拆分
@@ -819,6 +911,7 @@ function formatClockMs(ms: number) {
                   type="button"
                   class="co-btn co-small"
                   title="与下一句合并"
+                  :disabled="disabled"
                   @click="mergeCue(cue.id)"
                 >
                   <PhArrowsMerge :size="12" />合并
@@ -831,6 +924,7 @@ function formatClockMs(ms: number) {
                 type="text"
                 class="co-sub-text-input"
                 :value="cue.text"
+                :disabled="disabled"
                 :aria-label="'编辑第 ' + (ci + 1) + ' 句字幕'"
                 @change="editCueText(cue.id, $event)"
               />
@@ -838,6 +932,7 @@ function formatClockMs(ms: number) {
                 type="number"
                 class="co-sub-ms-input"
                 :value="cue.startMs"
+                :disabled="disabled"
                 min="0"
                 step="50"
                 title="开始毫秒"
@@ -847,6 +942,7 @@ function formatClockMs(ms: number) {
                 type="number"
                 class="co-sub-ms-input"
                 :value="cue.endMs"
+                :disabled="disabled"
                 min="80"
                 step="50"
                 title="结束毫秒"
@@ -861,6 +957,7 @@ function formatClockMs(ms: number) {
                 type="button"
                 class="co-sub-word-chip"
                 :class="{ 'is-emphasis': !!w.emphasis }"
+                :disabled="disabled"
                 :title="w.emphasis ? '取消重点高亮' : '设为重点高亮词'"
                 @click="toggleEmphasis(cue.id, wi)"
               >
@@ -894,7 +991,11 @@ function formatClockMs(ms: number) {
                       type="color"
                       :value="cardStyle.bgColor"
                       :disabled="disabled"
-                      @input="(e: Event) => patchCard({ bgColor: (e.target as HTMLInputElement).value })"
+                      @pointerdown="beginContinuousEdit"
+                      @focus="beginContinuousEdit"
+                      @change="endContinuousEdit"
+                      @blur="endContinuousEdit"
+                      @input="(e: Event) => patchCard({ bgColor: (e.target as HTMLInputElement).value }, false)"
                     />
                     <span>底色</span>
                   </label>
@@ -903,7 +1004,11 @@ function formatClockMs(ms: number) {
                       type="color"
                       :value="cardStyle.textColor"
                       :disabled="disabled"
-                      @input="(e: Event) => patchCard({ textColor: (e.target as HTMLInputElement).value })"
+                      @pointerdown="beginContinuousEdit"
+                      @focus="beginContinuousEdit"
+                      @change="endContinuousEdit"
+                      @blur="endContinuousEdit"
+                      @input="(e: Event) => patchCard({ textColor: (e.target as HTMLInputElement).value }, false)"
                     />
                     <span>字色</span>
                   </label>
@@ -912,7 +1017,11 @@ function formatClockMs(ms: number) {
                       type="color"
                       :value="cardStyle.outlineColor"
                       :disabled="disabled"
-                      @input="(e: Event) => patchCard({ outlineColor: (e.target as HTMLInputElement).value })"
+                      @pointerdown="beginContinuousEdit"
+                      @focus="beginContinuousEdit"
+                      @change="endContinuousEdit"
+                      @blur="endContinuousEdit"
+                      @input="(e: Event) => patchCard({ outlineColor: (e.target as HTMLInputElement).value }, false)"
                     />
                     <span>描边</span>
                   </label>
@@ -939,6 +1048,7 @@ function formatClockMs(ms: number) {
                     <PhUploadSimple :size="13" />上传
                   </button>
                 </div>
+                <small v-if="fontError" class="co-sub-err">{{ fontError }}</small>
               </div>
 
               <div v-if="!cardStyle.followSubtitle" class="co-sub-field">
@@ -950,7 +1060,11 @@ function formatClockMs(ms: number) {
                   step="0.5"
                   :value="cardStyle.outlineWidth"
                   :disabled="disabled"
-                  @input="(e: Event) => patchCard({ outlineWidth: Number((e.target as HTMLInputElement).value) })"
+                  @pointerdown="beginContinuousEdit"
+                  @focus="beginContinuousEdit"
+                  @change="endContinuousEdit"
+                  @blur="endContinuousEdit"
+                  @input="(e: Event) => patchCard({ outlineWidth: Number((e.target as HTMLInputElement).value) }, false)"
                 />
               </div>
 
@@ -963,7 +1077,11 @@ function formatClockMs(ms: number) {
                   step="0.1"
                   :value="cardStyle.fontScale"
                   :disabled="disabled"
-                  @input="(e: Event) => patchCard({ fontScale: Number((e.target as HTMLInputElement).value) })"
+                  @pointerdown="beginContinuousEdit"
+                  @focus="beginContinuousEdit"
+                  @change="endContinuousEdit"
+                  @blur="endContinuousEdit"
+                  @input="(e: Event) => patchCard({ fontScale: Number((e.target as HTMLInputElement).value) }, false)"
                 />
               </div>
 
@@ -974,6 +1092,7 @@ function formatClockMs(ms: number) {
                     type="button"
                     class="co-btn co-small"
                     :class="{ 'co-primary': cardStyle.align === 'center' }"
+                    :disabled="disabled"
                     @click="patchCard({ align: 'center' })"
                   >
                     居中
@@ -982,6 +1101,7 @@ function formatClockMs(ms: number) {
                     type="button"
                     class="co-btn co-small"
                     :class="{ 'co-primary': cardStyle.align === 'lower' }"
+                    :disabled="disabled"
                     @click="patchCard({ align: 'lower' })"
                   >
                     偏下三分线
@@ -1002,7 +1122,7 @@ function formatClockMs(ms: number) {
       </div>
 
       <!-- Footer: Offline & Cloud Export Actions -->
-      <div class="co-sub-footer">
+      <div v-if="canDownload" class="co-sub-footer">
         <div class="co-sub-footer-group">
           <button
             type="button"

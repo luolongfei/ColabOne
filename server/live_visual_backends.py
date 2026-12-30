@@ -128,12 +128,20 @@ class ColabOneMuseTalkBackend:
         frame = np.frombuffer(raw, dtype=np.uint8).reshape(self.args.height, self.args.width, 3)[:, :, ::-1].copy()
         bbox = self.face.get_detections_for_batch(np.asarray([frame]))[0]
         if bbox is None:
-            raise RuntimeError("MuseTalk 动作帧未检测到人脸，不能生成真实口型")
+            # Gracefully cache a missed-face sentinel so a single side-profile/blurred action
+            # frame passes through instead of crashing the resident worker process.
+            self.cache[key] = None
+            while len(self.cache) > 96:
+                self.cache.popitem(last=False)
+            return None
         x1, y1, x2, y2 = [int(v) for v in bbox]
         x1, y1 = max(0, x1), max(0, y1)
         x2, y2 = min(self.args.width, x2), min(self.args.height, y2 + 10)
         if x2 <= x1 or y2 <= y1:
-            raise RuntimeError("MuseTalk 人脸区域无效")
+            self.cache[key] = None
+            while len(self.cache) > 96:
+                self.cache.popitem(last=False)
+            return None
         bbox = [x1, y1, x2, y2]
         crop = cv2.resize(frame[y1:y2, x1:x2], (256, 256), interpolation=cv2.INTER_LANCZOS4)
         latent = self.vae.get_latents_for_unet(crop).cpu()
@@ -166,16 +174,21 @@ class ColabOneMuseTalkBackend:
             chunks = self.audio.get_whisper_chunk([features], self.device, torch.float16,
                                                  self.whisper, len(context), fps=self.args.fps)[-count:]
             materials = [self._material(frame) for frame in frames]
-            latents = torch.cat([m[2] for m in materials]).to(self.device, dtype=torch.float16)
+            valid_indices = [i for i, m in enumerate(materials) if m is not None]
+            if not valid_indices:
+                return list(frames)
+            valid_materials = [materials[i] for i in valid_indices]
+            latents = torch.cat([m[2] for m in valid_materials]).to(self.device, dtype=torch.float16)
+            valid_chunks = chunks[valid_indices].to(self.device)
             predicted = self.unet.model(latents, self.timesteps,
-                                        encoder_hidden_states=self.pe(chunks.to(self.device))).sample
+                                        encoder_hidden_states=self.pe(valid_chunks)).sample
             faces = self.vae.decode_latents(predicted.to(self.vae.vae.dtype))
-            result = []
-            for face, (frame, bbox, _, mask, crop_box) in zip(faces, materials):
+            result = list(frames)
+            for idx, face, (frame, bbox, _, mask, crop_box) in zip(valid_indices, faces, valid_materials):
                 x1, y1, x2, y2 = bbox
                 face = cv2.resize(face.astype(np.uint8), (x2 - x1, y2 - y1))
                 blended = get_image_blending(frame.copy(), face, bbox, mask, crop_box)
-                result.append(blended[:, :, ::-1].copy().tobytes())
+                result[idx] = blended[:, :, ::-1].copy().tobytes()
             return result
 
 
@@ -201,7 +214,11 @@ class ColabOnePersonaLiveBackend:
             OmegaConf.save(cfg, config_file)
             config_file.flush()
             self.pipeline = PersonaLive(SimpleNamespace(config_path=config_file.name), torch.device("cuda"))
-        portrait = ImageOps.fit(Image.open(args.portrait).convert("RGB"), (args.width, args.height))
+        with Image.open(args.portrait) as raw_portrait:
+            portrait = ImageOps.fit(
+                ImageOps.exif_transpose(raw_portrait).convert("RGB"),
+                (args.width, args.height),
+            )
         self.portrait, self.content_box = _colabone_persona_canvas(portrait)
         self.pipeline.fuse_reference(self.portrait)
         self.epoch = None

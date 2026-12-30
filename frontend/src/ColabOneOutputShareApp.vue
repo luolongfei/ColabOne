@@ -306,7 +306,7 @@ async function onGuestMediaError(item: { id: string; available?: boolean }) {
   }
 }
 
-async function loadManifest() {
+async function loadManifest(options?: { fromExpiredRetry?: boolean }) {
   if (unmounted) return;
   manifestEpoch += 1;
   if (loadAbort) {
@@ -334,6 +334,13 @@ async function loadManifest() {
     if (unmounted || controller.signal.aborted) return;
     if (colabOneOutputShareSessionExpired.value) {
       markSessionExpired();
+      if (options?.fromExpiredRetry) {
+        toastManager.push({
+          kind: "warning",
+          dedupeKey: "output-share-still-expired",
+          message: t("outputShare.guestExpiredTitle"),
+        });
+      }
       return;
     }
     manifest.value = data;
@@ -343,6 +350,13 @@ async function loadManifest() {
     if (err instanceof Error && err.name === "AbortError") return;
     if (colabOneOutputShareSessionExpired.value) {
       markSessionExpired();
+      if (options?.fromExpiredRetry) {
+        toastManager.push({
+          kind: "warning",
+          dedupeKey: "output-share-still-expired",
+          message: t("outputShare.guestExpiredTitle"),
+        });
+      }
     } else {
       loadError.value =
         err instanceof Error && err.message
@@ -378,6 +392,13 @@ function openGalleryModal(group: PreparedGalleryGroup, initialItemId = "") {
 
 function closeGalleryModal() {
   galleryModalOpen.value = false;
+}
+
+function handleGalleryAfterClose() {
+  if (!galleryModalOpen.value) {
+    galleryModalGroupId.value = "";
+    galleryModalInitialItemId.value = "";
+  }
 }
 
 function resolveModalMediaSrc(item: ColabOneGalleryModalItem): string {
@@ -710,7 +731,7 @@ onUnmounted(() => {
               type="primary"
               :loading="loading"
               data-testid="output-share-expired-retry"
-              @click="loadManifest"
+              @click="loadManifest({ fromExpiredRetry: true })"
             >
               <template #icon><PhArrowsClockwise :size="15" /></template>
               {{ t("outputShare.guestRetryBtn") }}
@@ -737,7 +758,7 @@ onUnmounted(() => {
               type="primary"
               :loading="loading"
               data-testid="output-share-error-retry"
-              @click="loadManifest"
+              @click="loadManifest()"
             >
               <template #icon><PhArrowsClockwise :size="15" /></template>
               {{ t("outputShare.guestRetryBtn") }}
@@ -1203,6 +1224,7 @@ onUnmounted(() => {
           )
         "
         @close="closeGalleryModal"
+        @after-close="handleGalleryAfterClose"
         @retry-load="retryModalItemLoad"
         @download-item="downloadSingleItem"
         @download-zip="
@@ -1708,6 +1730,12 @@ onUnmounted(() => {
 .co-gal-single-image-btn:hover .co-gal-zoom-hover-pill,
 .co-gal-single-image-btn:focus-visible .co-gal-zoom-hover-pill {
   opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .co-gal-zoom-hover-pill {
+    opacity: 0.92;
+  }
 }
 
 .co-gal-single-video {

@@ -118,3 +118,69 @@ def test_health_checks_identity_and_does_not_change_budget(tmp_path, monkeypatch
     response.read.return_value = b'{"runtime_id":"different","pid":123}'
     with pytest.raises(ValueError):
         supervisor._health(config, "ep")
+
+
+def test_supervisor_treats_truncated_json_oversized_and_invalid_pid_as_transient_unavailable(
+    tmp_path, monkeypatch, capsys
+):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"runtime_id": "ep", "token": "secret-token"}), encoding="utf-8")
+
+    # 1. _health raises RuntimeError (not ValueError) for truncated JSON, oversized payload, and bad pid.
+    response = Mock()
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    opener = Mock()
+    opener.open.return_value = response
+    monkeypatch.setattr(supervisor.urllib.request, "build_opener", lambda *_: opener)
+
+    for bad_body in (
+        b'{"runtime_id":"ep"',
+        b"x" * 4097,
+        b'{"runtime_id":"ep","pid":0}',
+        b'{"runtime_id":"ep","pid":true}',
+    ):
+        response.read.return_value = bad_body
+        with pytest.raises(RuntimeError):
+            supervisor._health(config, "ep")
+
+    # 2. Supervisor recovers across truncated JSON / JSONDecodeError instead of permanent identity_changed.
+    payloads = iter(
+        [
+            b'{"runtime_id":"ep","pid":101}',
+            b'{"runtime_id":"ep"',  # truncated response during hot-update restart
+            b'{"runtime_id":"ep","pid":102}',
+            b'{"runtime_id":"ep","pid":102,"stopping":true}',
+        ]
+    )
+    response.read.side_effect = lambda _n=4097: next(payloads)
+    monkeypatch.setattr(supervisor.time, "sleep", lambda _: None)
+    supervisor.supervise_colabone_service(
+        "ep", "kid", "sid", config_path=config, lock_path=tmp_path / "lock"
+    )
+    events = capsys.readouterr().out
+    assert '"event": "ready"' in events
+    assert '"event": "health_unavailable"' in events
+    assert '"event": "recovered"' in events
+    assert '"event": "stopped"' in events
+    assert '"event": "identity_changed"' not in events
+
+    # 3. Direct json.JSONDecodeError from _health also enters health_unavailable recovery.
+    monkeypatch.setattr(
+        supervisor,
+        "_health",
+        Mock(
+            side_effect=[
+                {"pid": 1},
+                json.JSONDecodeError("Expecting value", "", 0),
+                {"pid": 2, "stopping": True},
+            ]
+        ),
+    )
+    supervisor.supervise_colabone_service(
+        "ep", "kid2", "sid2", config_path=config, lock_path=tmp_path / "lock2"
+    )
+    events2 = capsys.readouterr().out
+    assert '"event": "health_unavailable"' in events2
+    assert '"event": "stopped"' in events2
+    assert '"event": "identity_changed"' not in events2

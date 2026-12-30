@@ -54,7 +54,7 @@ import {
   colabOneExportWorkflowOutput,
   colabOneOutputPreviewURL,
 } from "./api";
-import { outputBlobURL } from "./comfyui";
+import { outputAssetText, outputBlobURL } from "./comfyui";
 import { colabOneUploadAnimeEpisodeMedia } from "./colabOneAnimeMedia";
 import {
   colabOneDramaPhoto,
@@ -477,12 +477,32 @@ const panel = ref<Panel>(""),
   advanced = ref(false);
 type ColabOneDramaDeleteTarget =
   | { kind: "project"; project: ColabOneDramaProject }
-  | { kind: "role"; entry: ColabOneDramaEntry };
+  | { kind: "role"; entry: ColabOneDramaEntry; sourcePurged?: boolean };
 const deleteDialog = ref<HTMLDialogElement>();
 const deleteTarget = ref<ColabOneDramaDeleteTarget>();
 const deleteSource = ref(false);
 const deleting = ref(false);
 const deleteError = ref("");
+let subdrawerBackdropPressed = false;
+let deleteBackdropPressed = false;
+function onSubdrawerPointerdown(event: PointerEvent) {
+  subdrawerBackdropPressed = event.target === event.currentTarget;
+}
+function onSubdrawerClick(event: MouseEvent) {
+  const shouldClose =
+    subdrawerBackdropPressed && event.target === event.currentTarget;
+  subdrawerBackdropPressed = false;
+  if (shouldClose) leavePanel();
+}
+function onDeleteDialogPointerdown(event: PointerEvent) {
+  deleteBackdropPressed = event.target === deleteDialog.value;
+}
+function onDeleteDialogClick(event: MouseEvent) {
+  const shouldClose =
+    deleteBackdropPressed && event.target === deleteDialog.value;
+  deleteBackdropPressed = false;
+  if (shouldClose) cancelDelete();
+}
 const currentTask = computed({
   get: () => p.value.selectedTask || "",
   set: (id: string) => {
@@ -490,10 +510,20 @@ const currentTask = computed({
   },
 });
 let disposed = false,
+  sessionEpoch = 0,
   dirty = false,
   canSave = false,
   saveTimer = 0,
-  toastTimer = 0;
+  toastTimer = 0,
+  saveQueue: Promise<void> = Promise.resolve();
+function enqueueSave<T>(fn: () => Promise<T>): Promise<T> {
+  const next = saveQueue.then(fn, fn);
+  saveQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
 function toast(text: string) {
   notice.value = text;
@@ -508,7 +538,7 @@ async function save() {
   if (!canSave || !dirty || deleting.value) return;
   dirty = false;
   try {
-    await db.save(desk.value, photos);
+    await enqueueSave(() => db.save(desk.value, photos));
     if (!dirty) saveState.value = "已保存到本机";
   } catch {
     dirty = true;
@@ -596,6 +626,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   disposed = true;
+  sessionEpoch += 1;
   stageRun.value?.abort();
   directorRun.value?.abort();
   catalog.close();
@@ -605,20 +636,35 @@ onBeforeUnmount(() => {
   window.removeEventListener("pagehide", save);
   window.removeEventListener("keydown", onStudioKeydown);
   window.removeEventListener("resize", onViewportResize);
-  void save().finally(() => db.close());
+  void save()
+    .then(() => saveQueue)
+    .then(() => db.flush())
+    .finally(() => db.close());
 });
-function checkpoint() {
-  history.value.push({ plan: colabOneDramaSnapshot(p.value) });
+function checkpoint(force = false) {
+  const snap = colabOneDramaSnapshot(p.value);
+  const last = history.value[history.value.length - 1];
+  if (
+    !force &&
+    last &&
+    !last.library &&
+    JSON.stringify(last.plan) === JSON.stringify(snap)
+  ) {
+    return;
+  }
+  history.value.push({ plan: snap });
   if (history.value.length > 25) history.value.shift();
   redoHistory.value = [];
 }
 function checkpointCast() {
-  checkpoint();
+  checkpoint(true);
   history.value[history.value.length - 1].library = clone(desk.value.library);
 }
 function restore(plan: ColabOneDramaPlan) {
   Object.assign(p.value, clone(plan));
   if (!plan.boards) delete p.value.boards;
+  if (!plan.subtitles) delete p.value.subtitles;
+  if (!plan.cardStyle) delete p.value.cardStyle;
   p.value.autoCamera = plan.autoCamera;
   p.value.scoreMode = plan.scoreMode;
   p.value.index = Math.max(0, Math.min(p.value.index, count.value - 1));
@@ -657,6 +703,7 @@ function open(next: Panel) {
   if (next !== "costumes") pendingCostumes.value = undefined;
   compareAt = undefined;
   camerasOpen.value = false;
+  if (next) directorOpen.value = false;
   stopPreview();
   error.value = "";
   panel.value = next;
@@ -688,7 +735,9 @@ function go(i: number) {
 }
 function projectHome() {
   if (reviewing.value) timeUpdate();
+  sessionEpoch += 1;
   home.value = true;
+  directorOpen.value = false;
   open("");
   void save();
 }
@@ -713,6 +762,11 @@ const activeShelfIntermediateItem = computed<ColabOneDramaShelfItem | null>(() =
       (it) => it.kind === "intermediate" && it.seriesName === series,
     ) || null
   );
+});
+watch(activeShelfIntermediateItem, (item) => {
+  if (!item && shelfIntermediateSeries.value) {
+    shelfIntermediateSeries.value = "";
+  }
 });
 
 function openShelfIntermediates(item: ColabOneDramaShelfItem) {
@@ -785,6 +839,7 @@ function closeShelfReview() {
 }
 
 async function downloadReviewOutput(item: WorkflowOutput) {
+  if (!props.canDownload) return;
   if (!item?.id || shelfReviewDownloadingIds.value[item.id]) return;
   shelfReviewDownloadingIds.value = {
     ...shelfReviewDownloadingIds.value,
@@ -807,6 +862,7 @@ function openProjectFromModal(projectId: string) {
   switchProject(projectId);
 }
 function switchProject(id?: string) {
+  sessionEpoch += 1;
   editingStory.value = false;
   if (!id) {
     const item = colabOneDramaProject();
@@ -894,7 +950,8 @@ async function deleteProject(target: ColabOneDramaProject) {
   busy.value = "正在删除工程";
   deleteError.value = "";
   try {
-    if (canSave) await db.save(next, photos);
+    await saveQueue;
+    if (canSave) await enqueueSave(() => db.save(next, photos));
     desk.value = next;
     dirty = false;
     if (canSave) saveState.value = "已保存到本机";
@@ -927,6 +984,10 @@ async function deleteLibraryRole(
     catalog.desktop &&
     Boolean(entry.canDeleteSource);
   const purgeAnime = removeSource && !props.share && Boolean(entry.animeCastId);
+  const alreadyPurged =
+    deleteTarget.value?.kind === "role" &&
+    deleteTarget.value.entry.role.id === entry.role.id &&
+    Boolean(deleteTarget.value.sourcePurged);
   const nextLibrary = previous.library.filter(
     (item) =>
       item.id !== entry.role.id &&
@@ -934,10 +995,13 @@ async function deleteLibraryRole(
         entry.origin === "定妆库" && colabOneSameDramaGallery(item, entry.role)
       ),
   );
+  const isAnimeRole =
+    entry.origin === "漫剧工坊" ||
+    Boolean(entry.animeCastId) ||
+    entry.role.id.startsWith("anime_");
   const needsHide =
     (entry.origin === "定妆库" && !purgeLinked) ||
-    (entry.origin === "漫剧工坊" && !purgeAnime) ||
-    (entry.origin === "本机" && Boolean(entry.animeCastId) && !purgeAnime);
+    (isAnimeRole && !purgeAnime);
   const prevHidden = previous.hiddenLibrary ?? [];
   const hiddenSet = new Set(prevHidden);
   if (needsHide) hiddenSet.add(entry.role.id);
@@ -962,22 +1026,31 @@ async function deleteLibraryRole(
   busy.value = purgeLinked || purgeAnime ? "正在彻底删除角色" : "正在删除角色";
   deleteError.value = "";
   try {
-    try {
-      if (purgeLinked) {
-        await catalog.deleteLinkedRole(entry.role.id);
-      } else if (purgeAnime && entry.animeCastId) {
-        await catalog.deleteAnimeRole(entry.animeCastId);
+    if (!alreadyPurged) {
+      try {
+        if (purgeLinked) {
+          await catalog.deleteLinkedRole(entry.role.id);
+          if (deleteTarget.value?.kind === "role") {
+            deleteTarget.value.sourcePurged = true;
+          }
+        } else if (purgeAnime && entry.animeCastId) {
+          await catalog.deleteAnimeRole(entry.animeCastId);
+          if (deleteTarget.value?.kind === "role") {
+            deleteTarget.value.sourcePurged = true;
+          }
+        }
+      } catch (e) {
+        deleteError.value =
+          e instanceof Error && e.message
+            ? e.message
+            : "删除源角色失败，角色已保留。请重试。";
+        return;
       }
-    } catch (e) {
-      deleteError.value =
-        e instanceof Error && e.message
-          ? e.message
-          : "删除源角色失败，角色已保留。请重试。";
-      return;
     }
     if (needsDeskSave) {
       try {
-        if (canSave) await db.save(next, photos);
+        await saveQueue;
+        if (canSave) await enqueueSave(() => db.save(next, photos));
         desk.value = next;
         dirty = false;
         if (canSave) saveState.value = "已保存到本机";
@@ -1115,6 +1188,7 @@ const auditionText = ref("好久不见，你还记得我吗？"),
   acting = ref("自然");
 const auditionImage = computed(() => actor.value.photos[selectedPic.value]);
 function editRole(r?: ColabOneDramaRole, libraryOnly = false) {
+  sessionEpoch += 1;
   actorInLibrary.value = libraryOnly || home.value;
   actor.value = r
     ? clone(r)
@@ -1272,22 +1346,36 @@ async function importFolders(files: FileList | null | undefined) {
 }
 async function readPhotos(files: FileList | null, frame = false) {
   if (!files?.length || busy.value) return;
+  const epoch = sessionEpoch;
+  const project = p.value;
+  const targetShot = frame ? s.value : undefined;
+  const targetActor = actor.value;
+  if (frame && (!targetShot || targetShot.locked)) return;
   busy.value = "正在整理参考图";
   try {
-    if (frame) checkpoint();
     for (const file of Array.from(files)) {
       const data = await colabOneDramaPhoto(file);
-      if (disposed) return;
-      const id = register(data.url, data.id);
+      if (disposed || epoch !== sessionEpoch) return;
       if (frame) {
-        delete s.value.direction;
-        s.value.image = id;
+        if (
+          project !== p.value ||
+          !targetShot ||
+          !project.shots.includes(targetShot) ||
+          targetShot.locked
+        )
+          return;
+        checkpoint();
+        const id = register(data.url, data.id);
+        delete targetShot.direction;
+        targetShot.image = id;
         break;
       }
-      actor.value.photos.push(id);
-      (actor.value.photoLabels ??= {})[id] = colabOneDramaPhotoLabel(
+      if (actor.value !== targetActor) return;
+      const id = register(data.url, data.id);
+      targetActor.photos.push(id);
+      (targetActor.photoLabels ??= {})[id] = colabOneDramaPhotoLabel(
         file,
-        actor.value.name,
+        targetActor.name,
       );
     }
   } catch (e) {
@@ -1395,6 +1483,8 @@ async function useLibraryRole(
   action: "view" | "join" | "create" | "edit",
 ) {
   if (busy.value) return;
+  const epoch = sessionEpoch;
+  const project = p.value;
   const missing = r.photos.filter((k) => !photos[k]);
   if (missing.length) {
     batch.value = "import";
@@ -1417,7 +1507,7 @@ async function useLibraryRole(
       busy.value = "";
     }
   }
-  if (disposed) return;
+  if (disposed || epoch !== sessionEpoch || project !== p.value) return;
   if (action === "view") {
     selectedLibraryRole.value = r;
     libraryDetails.value = true;
@@ -1524,7 +1614,11 @@ async function create(
   });
 }
 async function design(mode: "portrait" | "profile") {
+  if (busy.value) return;
+  const epoch = sessionEpoch;
   const a = actor.value;
+  const project = p.value;
+  const inLib = actorInLibrary.value;
   if (!a.name.trim() && !a.intro.trim() && !a.personality.trim())
     return fail("先写个名字或几句人物设定。");
   error.value = "";
@@ -1534,10 +1628,17 @@ async function design(mode: "portrait" | "profile") {
       mode,
       {
         role: castInfo([a])[0],
-        style: actorInLibrary.value ? "跟随参考图" : p.value.style,
+        style: inLib ? "跟随参考图" : project.style,
       },
       mode === "portrait" ? a.photos.slice(0, 3).map(photo) : undefined,
     );
+    if (
+      disposed ||
+      epoch !== sessionEpoch ||
+      actor.value !== a ||
+      (!inLib && project !== p.value)
+    )
+      return;
     if (mode === "portrait") {
       selectedPic.value = a.photos.push(register(String(result.image))) - 1;
     } else {
@@ -1680,11 +1781,14 @@ function pasteStory() {
 }
 async function importText() {
   const input = scriptInput.value;
-  if (!input?.files?.length) return;
+  if (!input?.files?.length || busy.value) return;
+  const epoch = sessionEpoch;
+  const project = p.value;
   try {
     const text = await input.files[0].text();
+    if (disposed || epoch !== sessionEpoch || project !== p.value) return;
     if (text.length > 40000) throw new Error("剧本超过 4 万字，请分集导入。");
-    p.value.story = text;
+    project.story = text;
     if (!count.value) await arrange(!!textProvider.value);
   } catch (e) {
     fail(e);
@@ -1693,20 +1797,32 @@ async function importText() {
   }
 }
 async function rewrite(idx: number) {
+  if (busy.value) return;
+  const epoch = sessionEpoch;
+  const project = p.value;
+  const sh = project.shots[idx];
+  if (!sh || sh.locked) return;
   error.value = "";
   busy.value = "正在按人设调整台词";
-  const sh = p.value.shots[idx];
   try {
     const result = await create("dialogue", {
-      cast: castInfo(p.value.roles),
+      cast: castInfo(project.roles),
       scene: sh.desc,
       kind: sh.kind,
       offscreen: !!sh.excludeCast,
       lines: sh.lines.map(({ readings: _, ...line }) => line),
       seconds: sh.seconds,
-      context: p.value.story,
+      context: project.story,
     });
-    const lines = colabOneDramaLines(result.lines, p.value.roles, sh.lines);
+    if (
+      disposed ||
+      epoch !== sessionEpoch ||
+      project !== p.value ||
+      !project.shots.includes(sh) ||
+      sh.locked
+    )
+      return;
+    const lines = colabOneDramaLines(result.lines, project.roles, sh.lines);
     if (!lines.length) throw new Error("没有收到可用的台词，请重试。");
     const keep = sh.lines.filter((l) => l.keep && l.text.trim());
     const rewritten = lines.map((l) => {
@@ -2173,6 +2289,7 @@ function toggleFrames() {
   if (inspectFrames.value) {
     pauseReview();
     playhead.value = video.value.currentTime;
+    subtitlePlayheadMs.value = Math.round(video.value.currentTime * 1000);
   }
 }
 function seekBeat(seconds: number) {
@@ -2184,6 +2301,7 @@ function seekBeat(seconds: number) {
     ? 0
     : lengthOf(p.value.shots.slice(0, p.value.index));
   playhead.value = player.currentTime = start + seconds;
+  subtitlePlayheadMs.value = Math.round((start + seconds) * 1000);
 }
 function stepFrame(by: number) {
   const player = video.value;
@@ -2197,6 +2315,7 @@ function stepFrame(by: number) {
     by,
   );
   playhead.value = player.currentTime = at.time;
+  subtitlePlayheadMs.value = Math.round(at.time * 1000);
 }
 function pauseReview() {
   video.value?.pause();
@@ -2218,6 +2337,7 @@ function seek(i: number) {
   pick(i);
   const start = lengthOf(p.value.shots.slice(0, i));
   previewTime.value = start;
+  subtitlePlayheadMs.value = Math.round(start * 1000);
   if (video.value) video.value.currentTime = start;
 }
 const labels = {
@@ -2561,10 +2681,9 @@ const displayedOutput = computed(() => {
   if (showingOldTake.value) return outputOf(previousTake.value!);
   const arts = versionArtifacts.value;
   if (
-    subtitlesEnabled.value &&
-    subtitlePreviewMode.value === "live" &&
     !singleReview.value &&
-    arts.clean
+    arts.clean &&
+    (!subtitlesEnabled.value || subtitlePreviewMode.value === "live")
   ) {
     return arts.clean;
   }
@@ -2623,34 +2742,7 @@ watch(
 );
 const hydratedAssIds = new Set<string>();
 async function fetchOutputText(assetId: string, signal: AbortSignal): Promise<string> {
-  const chunks: Uint8Array[] = [];
-  let offset = 0;
-  for (let guard = 0; guard < 16; guard += 1) {
-    signal.throwIfAborted();
-    const res = await colabOneCommand<{
-      data_b64?: string;
-      done?: boolean;
-      next_offset?: number;
-    }>("comfyui.output.asset", { id: assetId, offset });
-    if (res.data_b64) {
-      const raw = atob(res.data_b64);
-      const buf = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i += 1) buf[i] = raw.charCodeAt(i);
-      chunks.push(buf);
-    }
-    if (res.done || !res.data_b64 || typeof res.next_offset !== "number" || res.next_offset <= offset) {
-      break;
-    }
-    offset = res.next_offset;
-  }
-  const total = chunks.reduce((n, b) => n + b.length, 0);
-  const merged = new Uint8Array(total);
-  let pos = 0;
-  for (const ch of chunks) {
-    merged.set(ch, pos);
-    pos += ch.length;
-  }
-  return new TextDecoder("utf-8").decode(merged);
+  return outputAssetText(assetId, signal);
 }
 watch(
   [
@@ -3018,6 +3110,17 @@ function onUploadSubtitleFont(payload: {
 function seekToMs(ms: number) {
   const sec = Math.max(0, ms / 1000);
   subtitlePlayheadMs.value = Math.round(ms);
+  if (loopIndex.value !== undefined) {
+    const looped = p.value.shots[loopIndex.value];
+    if (!looped) {
+      loopIndex.value = undefined;
+    } else {
+      const loopStart = lengthOf(p.value.shots.slice(0, loopIndex.value));
+      if (sec < loopStart || sec >= loopStart + looped.seconds) {
+        loopIndex.value = undefined;
+      }
+    }
+  }
   if (video.value && reviewing.value) {
     video.value.currentTime = Math.min(sec, video.value.duration || sec);
     timeUpdate();
@@ -3028,6 +3131,7 @@ function seekToMs(ms: number) {
 async function downloadSubtitleArtifact(
   role: "subtitled" | "clean" | "srt" | "ass",
 ) {
+  if (!props.canDownload) return;
   const arts = versionArtifacts.value;
   const target =
     role === "subtitled"
@@ -3464,10 +3568,17 @@ const unconfirmedSet = computed(() => new Set(unconfirmed.value));
 function onHorizontalWheel(event: WheelEvent) {
   const el = event.currentTarget as HTMLElement | null;
   if (!el || el.scrollWidth <= el.clientWidth) return;
-  if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.deltaY !== 0) {
-    el.scrollLeft += event.deltaY;
-    event.preventDefault();
-  }
+  if (Math.abs(event.deltaY) <= Math.abs(event.deltaX) || event.deltaY === 0)
+    return;
+  const unit =
+    event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? el.clientWidth : 1;
+  const delta = event.deltaY * unit;
+  const maxLeft = el.scrollWidth - el.clientWidth;
+  const canScrollLeft = delta < 0 && el.scrollLeft > 0;
+  const canScrollRight = delta > 0 && el.scrollLeft < maxLeft - 1;
+  if (!canScrollLeft && !canScrollRight) return;
+  el.scrollLeft = Math.max(0, Math.min(maxLeft, el.scrollLeft + delta));
+  event.preventDefault();
 }
 watch(
   () => p.value.index,
@@ -3485,6 +3596,7 @@ watch(
 function showStage(index: number) {
   go(1);
   pick(index);
+  if (isPro.value) proInspectorTab.value = "motion";
   void nextTick(() => {
     const panel = document.querySelector<HTMLDetailsElement>(
       "#co-short-drama .co-motion",
@@ -3885,7 +3997,8 @@ function hasVisibleOverlay(selector: string): boolean {
   return false;
 }
 function onStudioKeydown(e: KeyboardEvent) {
-  if (e.defaultPrevented || busy.value) return;
+  if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || busy.value)
+    return;
   if (
     document.querySelector("dialog[open]") ||
     hasVisibleOverlay(".ant-modal-wrap, .co-pose3d-backdrop")
@@ -3961,9 +4074,11 @@ const clock = (time: number) =>
   String(Math.floor(time % 60)).padStart(2, "0");
 const primaryCutLabel = computed(() =>
   pendingCut.value
-    ? pendingCut.value.remixedFrom
-      ? "查看混音进度"
-      : "查看拍摄进度"
+    ? pendingCut.value.repackagedFrom
+      ? "查看字幕进度"
+      : pendingCut.value.remixedFrom
+        ? "查看混音进度"
+        : "查看拍摄进度"
     : finalCut.value
       ? "查看正式版"
       : draft.value
@@ -3988,7 +4103,11 @@ function triggerPrimaryCut() {
 }
 const currentShotReviewTime = computed(() => {
   if (!reviewing.value || !movieUrl.value || !s.value) return undefined;
-  return Math.max(0, previewTime.value - lengthOf(p.value.shots.slice(0, p.value.index)));
+  return Math.max(
+    0,
+    subtitlePlayheadMs.value / 1000 -
+      lengthOf(p.value.shots.slice(0, p.value.index)),
+  );
 });
 </script>
 
@@ -4061,7 +4180,7 @@ const currentShotReviewTime = computed(() => {
               :aria-label="name"
               :aria-current="p.step === id ? 'step' : undefined"
               :class="{ 'is-now': p.step === id }"
-              :disabled="[4, 2].includes(id) && !count"
+              :disabled="!!busy || ([4, 2].includes(id) && !count)"
               @click="go(id)"
             >
               {{ name }}
@@ -5662,6 +5781,7 @@ const currentShotReviewTime = computed(() => {
                   :upgrade="!share && !needsUpgrade"
                   :disabled="!!busy || working"
                   :can-repackage="canRepackageSubtitles"
+                  :can-download="canDownload"
                   :paid="!!result && version?.delivery === 'h3_1080'"
                   :preview-mode="subtitlePreviewMode"
                   :has-burned-master="!!versionArtifacts.subtitled"
@@ -5669,6 +5789,7 @@ const currentShotReviewTime = computed(() => {
                   :has-remote-srt="!!versionArtifacts.srt"
                   :has-remote-ass="!!versionArtifacts.ass"
                   :show-safe-zone="showSafeZone"
+                  @focusin.stop
                   @checkpoint="checkpoint"
                   @update-subtitles="onUpdateSubtitles"
                   @update-card-style="onUpdateCardStyle"
@@ -5698,9 +5819,15 @@ const currentShotReviewTime = computed(() => {
                     ></span
                   >
                 </label>
-                <div class="co-review">
+                <div
+                  class="co-review"
+                  :class="{ 'is-tall': p.format === '9:16' }"
+                >
                   <div>
-                    <div class="co-screen">
+                    <div
+                      class="co-screen"
+                      :class="{ 'is-tall': p.format === '9:16' }"
+                    >
                       <template v-if="movieUrl && reviewing">
                         <video
                           :src="movieUrl"
@@ -5786,6 +5913,7 @@ const currentShotReviewTime = computed(() => {
                             :format="p.format"
                             :current-time-ms="previewTime * 1000"
                             :visible="subtitlesEnabled && frame.sh.kind !== 'card'"
+                            :show-safe-zone="showSafeZone"
                           />
                           <span class="co-bigplay" v-if="!playing"
                             ><PhPlay weight="fill"
@@ -6342,13 +6470,17 @@ const currentShotReviewTime = computed(() => {
                     @click="showVersion(pendingCut)"
                   >
                     {{
-                      pendingCut.remixedFrom
+                      pendingCut.repackagedFrom
                         ? working
-                          ? "混音中"
-                          : "查看混音进度"
-                        : working
-                          ? "拍摄中"
-                          : "查看拍摄进度"
+                          ? "重压硬字幕中"
+                          : "查看字幕进度"
+                        : pendingCut.remixedFrom
+                          ? working
+                            ? "混音中"
+                            : "查看混音进度"
+                          : working
+                            ? "拍摄中"
+                            : "查看拍摄进度"
                     }}
                   </button>
                   <button
@@ -6410,7 +6542,6 @@ const currentShotReviewTime = computed(() => {
             v-else-if="s"
             class="co-nle-cockpit co-written"
             aria-label="专业导演台"
-            :key="'pro-' + s.id"
           >
             <div class="co-nle-main">
               <!-- Left Collapsible Scene & Shot Outline -->
@@ -6462,8 +6593,8 @@ const currentShotReviewTime = computed(() => {
                 </div>
                 <div v-else class="co-nle-outline-list">
                   <div
-                    v-for="group in proScenes"
-                    :key="group.name"
+                    v-for="(group, groupIdx) in proScenes"
+                    :key="group.items[0]?.shot.id ?? groupIdx"
                     class="co-nle-scene-group"
                   >
                     <div class="co-nle-scene-name" :title="group.name">
@@ -7037,6 +7168,21 @@ const currentShotReviewTime = computed(() => {
                             <PhImage v-if="p.boards && !s.image" /><PhUploadSimple v-else />{{ s.image ? "换构图" : p.boards ? "分镜构图" : "传构图" }}
                           </button>
                           <button
+                            v-if="s.image"
+                            type="button"
+                            :disabled="s.locked"
+                            class="co-btn co-tool"
+                            aria-label="移除构图"
+                            title="移除构图"
+                            @click="
+                              checkpoint();
+                              s.image = '';
+                              delete s.direction;
+                            "
+                          >
+                            <PhX />
+                          </button>
+                          <button
                             type="button"
                             class="co-btn co-small co-ai"
                             @click="openViews()"
@@ -7235,7 +7381,8 @@ const currentShotReviewTime = computed(() => {
           <div
             v-if="isOverlayPanel"
             class="co-subdrawer-backdrop"
-            @click.self="leavePanel()"
+            @pointerdown="onSubdrawerPointerdown"
+            @click="onSubdrawerClick"
           >
             <aside
               class="co-subdrawer-pane"
@@ -8043,11 +8190,8 @@ const currentShotReviewTime = computed(() => {
           aria-labelledby="co-delete-dialog-title"
           aria-describedby="co-delete-dialog-scope"
           @cancel.stop.prevent="cancelDelete"
-          @click.stop="
-            (e: MouseEvent) => {
-              if (e.target === deleteDialog) cancelDelete();
-            }
-          "
+          @pointerdown.stop="onDeleteDialogPointerdown"
+          @click.stop="onDeleteDialogClick"
         >
           <div v-if="deleteTarget" class="co-stack">
             <template v-if="deleteTarget.kind === 'project'">
@@ -8204,8 +8348,8 @@ const currentShotReviewTime = computed(() => {
       :entries="shelfReviewEntries"
       :active-entry-id="shelfReviewActiveId"
       :initial-output-id="shelfReviewInitialOutputId"
-      :allow-download="true"
-      :show-download="true"
+      :allow-download="canDownload"
+      :show-download="canDownload"
       :downloading-output-ids="shelfReviewDownloadingIds"
       @close="closeShelfReview"
       @select-entry="(id) => (shelfReviewActiveId = id)"

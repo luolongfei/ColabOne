@@ -106,6 +106,8 @@ const imgElRef = ref<HTMLImageElement | null>(null);
 const canvasElRef = ref<HTMLCanvasElement | null>(null);
 const imgNaturalSize = ref<{ w: number; h: number }>({ w: 0, h: 0 });
 let imgResizeObserver: ResizeObserver | null = null;
+let openRedrawTimer: ReturnType<typeof setTimeout> | null = null;
+let activePointerId: number | null = null;
 let editSessionId = 0;
 
 const canUseGpu = computed(() => props.gpuReady && props.allowGpuUse !== false);
@@ -189,16 +191,21 @@ function redrawMaskCanvas() {
   const canvas = canvasElRef.value;
   const img = imgElRef.value;
   if (!canvas || !img) return;
+  // Prefer layout clientWidth/clientHeight so CSS modal zoom-in transforms never shrink backing dimensions.
   const rect = img.getBoundingClientRect();
-  const cw = Math.max(1, Math.round(rect.width));
-  const ch = Math.max(1, Math.round(rect.height));
-  if (canvas.width !== cw || canvas.height !== ch) {
-    canvas.width = cw;
-    canvas.height = ch;
+  const cssW = Math.max(1, Math.round(img.clientWidth || rect.width));
+  const cssH = Math.max(1, Math.round(img.clientHeight || rect.height));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const backingW = Math.max(1, Math.round(cssW * dpr));
+  const backingH = Math.max(1, Math.round(cssH * dpr));
+  if (canvas.width !== backingW || canvas.height !== backingH) {
+    canvas.width = backingW;
+    canvas.height = backingH;
   }
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-  ctx.clearRect(0, 0, cw, ch);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
   if (!brushEnabled.value || comparingOriginal.value) return;
 
   const allStrokes = activeStroke.value
@@ -206,7 +213,7 @@ function redrawMaskCanvas() {
     : strokes.value;
   if (!allStrokes.length) return;
 
-  const minSide = Math.min(cw, ch);
+  const minSide = Math.min(cssW, cssH);
   ctx.save();
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
@@ -217,14 +224,14 @@ function redrawMaskCanvas() {
     const r = Math.max(4, st.radiusRatio * minSide);
     if (st.points.length === 1) {
       ctx.beginPath();
-      ctx.arc(st.points[0].x * cw, st.points[0].y * ch, r, 0, Math.PI * 2);
+      ctx.arc(st.points[0].x * cssW, st.points[0].y * cssH, r, 0, Math.PI * 2);
       ctx.fill();
     } else if (st.points.length > 1) {
       ctx.lineWidth = r * 2;
       ctx.beginPath();
-      ctx.moveTo(st.points[0].x * cw, st.points[0].y * ch);
+      ctx.moveTo(st.points[0].x * cssW, st.points[0].y * cssH);
       for (let i = 1; i < st.points.length; i += 1) {
-        ctx.lineTo(st.points[i].x * cw, st.points[i].y * ch);
+        ctx.lineTo(st.points[i].x * cssW, st.points[i].y * cssH);
       }
       ctx.stroke();
     }
@@ -271,14 +278,37 @@ function getNormalizedPoint(evt: PointerEvent): { x: number; y: number } | null 
   return { x, y };
 }
 
+function releaseActiveCanvasPointer(pointerId: number | null) {
+  if (pointerId === null) return;
+  const canvas = canvasElRef.value;
+  if (!canvas) return;
+  try {
+    if (canvas.hasPointerCapture?.(pointerId)) {
+      canvas.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // Ignore if pointer capture is already released.
+  }
+}
+
 function onCanvasPointerDown(evt: PointerEvent) {
   if (!brushEnabled.value || running.value || comparingOriginal.value) return;
+  if (evt.pointerType === "mouse" && evt.button !== 0) return;
+  if (activePointerId !== null) return;
   const canvas = canvasElRef.value;
   const pt = getNormalizedPoint(evt);
   if (!canvas || !pt) return;
-  canvas.setPointerCapture?.(evt.pointerId);
+  activePointerId = evt.pointerId;
+  try {
+    canvas.setPointerCapture?.(evt.pointerId);
+  } catch {
+    // Ignore synthetic events without active pointer capture.
+  }
+  const img = imgElRef.value;
   const rect = canvas.getBoundingClientRect();
-  const minSide = Math.max(1, Math.min(rect.width, rect.height));
+  const cssW = Math.max(1, img?.clientWidth || rect.width);
+  const cssH = Math.max(1, img?.clientHeight || rect.height);
+  const minSide = Math.max(1, Math.min(cssW, cssH));
   activeStroke.value = {
     radiusRatio: (brushSizePx.value / 2) / minSide,
     points: [pt],
@@ -287,14 +317,24 @@ function onCanvasPointerDown(evt: PointerEvent) {
 }
 
 function onCanvasPointerMove(evt: PointerEvent) {
-  if (!activeStroke.value) return;
+  if (!activeStroke.value || evt.pointerId !== activePointerId) return;
+  if (evt.pointerType === "mouse" && (evt.buttons & 1) === 0) {
+    onCanvasPointerUp(evt);
+    return;
+  }
   const pt = getNormalizedPoint(evt);
   if (!pt) return;
   activeStroke.value.points.push(pt);
   redrawMaskCanvas();
 }
 
-function onCanvasPointerUp() {
+function onCanvasPointerUp(evt?: PointerEvent) {
+  if (evt && activePointerId !== null && evt.pointerId !== activePointerId) {
+    return;
+  }
+  const pid = activePointerId;
+  activePointerId = null;
+  releaseActiveCanvasPointer(pid);
   if (!activeStroke.value) return;
   strokes.value = [...strokes.value, activeStroke.value];
   activeStroke.value = null;
@@ -308,6 +348,8 @@ function undoLastStroke() {
 }
 
 function clearBrushMask() {
+  releaseActiveCanvasPointer(activePointerId);
+  activePointerId = null;
   strokes.value = [];
   activeStroke.value = null;
   redrawMaskCanvas();
@@ -459,11 +501,26 @@ function onWindowResize() {
   redrawMaskCanvas();
 }
 
+function clearOpenRedrawTimer() {
+  if (openRedrawTimer !== null) {
+    clearTimeout(openRedrawTimer);
+    openRedrawTimer = null;
+  }
+}
+
+function handleModalOpenUpdate(nextOpen: boolean) {
+  if (!nextOpen && running.value) return;
+  emit("update:open", nextOpen);
+}
+
 watch(
   () => props.open,
   (isOpen) => {
     editSessionId += 1;
     running.value = false;
+    clearOpenRedrawTimer();
+    releaseActiveCanvasPointer(activePointerId);
+    activePointerId = null;
     if (isOpen) {
       selectedEngine.value = pickDefaultEngine();
       instruction.value = props.initialInstruction || "";
@@ -485,6 +542,11 @@ watch(
         }
         attachImgResizeObserver();
         redrawMaskCanvas();
+        // Redraw once Ant Design Vue's modal zoom-in transition settles.
+        openRedrawTimer = setTimeout(() => {
+          openRedrawTimer = null;
+          redrawMaskCanvas();
+        }, 280);
       });
     } else {
       window.removeEventListener("resize", onWindowResize);
@@ -499,6 +561,9 @@ watch([activeVersionId, comparingOriginal, brushEnabled], () => {
 });
 
 onBeforeUnmount(() => {
+  clearOpenRedrawTimer();
+  releaseActiveCanvasPointer(activePointerId);
+  activePointerId = null;
   window.removeEventListener("resize", onWindowResize);
   detachImgResizeObserver();
 });
@@ -510,9 +575,12 @@ onBeforeUnmount(() => {
     :width="'min(94vw, 960px)'"
     :centered="true"
     :footer="null"
+    :closable="!running"
+    :mask-closable="!running"
+    :keyboard="!running"
     :z-index="zIndex"
     wrap-class-name="co-anime-edit-studio-wrap"
-    @update:open="(v) => emit('update:open', v)"
+    @update:open="handleModalOpenUpdate"
   >
     <template #title>
       <div class="co-ae-head">
@@ -620,6 +688,7 @@ onBeforeUnmount(() => {
                 @pointermove="onCanvasPointerMove"
                 @pointerup="onCanvasPointerUp"
                 @pointercancel="onCanvasPointerUp"
+                @lostpointercapture="onCanvasPointerUp"
               />
               <span v-if="comparingOriginal" class="co-ae-stage-pill">
                 原图对比中

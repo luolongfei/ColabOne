@@ -1084,6 +1084,22 @@ function isCurrentDetailRequest(
   );
 }
 
+function isArchivedRevokedDetail(
+  candidate: ColabOneWorkflowShareDetail | null = detail.value,
+): boolean {
+  if (!candidate || candidate.share.status !== "revoked") {
+    return false;
+  }
+  const activeTaskCount = Array.isArray(candidate.active_tasks)
+    ? candidate.active_tasks.length
+    : 0;
+  const activeSessions =
+    (candidate.share.active_sessions || 0) +
+    (candidate.share.online_sessions || 0) +
+    (candidate.share.background_sessions || 0);
+  return activeTaskCount === 0 && activeSessions === 0;
+}
+
 function applyDetailResult(
   request: ColabOneWorkflowShareDetailRequest,
   result: ColabOneWorkflowShareDetail,
@@ -1097,6 +1113,9 @@ function applyDetailResult(
     (syncDraft === "clean" && (!detail.value || !isDetailDirty.value));
   detail.value = result;
   if (shouldSyncDraft) syncDetailDraftFromShare(result.share);
+  if (isArchivedRevokedDetail(result)) {
+    stopDetailPolling();
+  }
   return true;
 }
 
@@ -1164,12 +1183,17 @@ function stopDetailPolling() {
 function startDetailPolling() {
   stopDetailPolling();
   if (!props.open || !selectedShareId.value) return;
+  if (isArchivedRevokedDetail()) return;
   presenceClockSec.value = Math.floor(Date.now() / 1000);
   presenceClockTimer = setInterval(() => {
     if (typeof document !== "undefined" && document.hidden) return;
     presenceClockSec.value = Math.floor(Date.now() / 1000);
   }, 1000);
   detailPollTimer = setInterval(() => {
+    if (isArchivedRevokedDetail()) {
+      stopDetailPolling();
+      return;
+    }
     if (
       !props.open ||
       !selectedShareId.value ||
@@ -1694,11 +1718,11 @@ async function runDetailAction(
     ip?: string;
     reason?: string;
   } = {},
-) {
+): Promise<boolean> {
   const shareId = selectedShareId.value;
-  if (!shareId || detailActionBusy.value) return;
+  if (!shareId || detailActionBusy.value) return false;
   const request = beginDetailMutation();
-  if (!request) return;
+  if (!request) return false;
   const busyKey = extra.task_id
     ? `${action}:${extra.task_id}`
     : extra.session_id
@@ -1714,7 +1738,7 @@ async function runDetailAction(
       ...extra,
     });
     if (!isUnmounted) emit("refreshShares");
-    if (!applyDetailResult(request, res.detail)) return;
+    if (!applyDetailResult(request, res.detail)) return false;
     let toastText = res.message || "";
     if (!toastText) {
       switch (action) {
@@ -1758,12 +1782,14 @@ async function runDetailAction(
       kind: action === "resume" || action === "reset_cu" ? "success" : "info",
       dedupeKey: `workflow-share-action-${shareId}-${busyKey}`,
     });
+    return true;
   } catch (err) {
-    if (!isCurrentDetailRequest(request)) return;
+    if (!isCurrentDetailRequest(request)) return false;
     emit("notify", {
       text: err instanceof Error ? err.message : String(err),
       kind: "error",
     });
+    return false;
   } finally {
     if (detailRequests.finish(request)) {
       detailActionBusy.value = "";
@@ -2574,7 +2600,16 @@ function filterLogsByIP(ip: string) {
   logSearchQuery.value = clean;
 }
 
-async function handleManualBlockIP() {
+async function handleManualBlockIP(event?: Event) {
+  if (event && "isComposing" in event) {
+    const keyEv = event as KeyboardEvent;
+    if (keyEv.isComposing || keyEv.keyCode === 229) {
+      return;
+    }
+  }
+  if (isMutating.value || detailActionBusy.value) {
+    return;
+  }
   const ip = manualBlockIP.value.trim();
   if (!ip) {
     emit("notify", {
@@ -2585,8 +2620,8 @@ async function handleManualBlockIP() {
     return;
   }
   const reason = manualBlockReason.value.trim();
-  await runDetailAction("block_ip", { ip, reason });
-  if (!detailError.value) {
+  const ok = await runDetailAction("block_ip", { ip, reason });
+  if (ok) {
     manualBlockIP.value = "";
     manualBlockReason.value = "";
   }
@@ -4542,7 +4577,8 @@ watch(
                   tabindex="0"
                   :data-testid="`workflow-share-album-${group.id}`"
                   @click="openGroupGallery(group)"
-                  @keydown.enter="openGroupGallery(group)"
+                  @keydown.enter.self.prevent="openGroupGallery(group)"
+                  @keydown.space.self.prevent="openGroupGallery(group)"
                 >
                   <div class="co-ws-work-thumb co-ws-album-thumb">
                     <div
@@ -4847,7 +4883,12 @@ watch(
                   tabindex="0"
                   :data-testid="`workflow-share-work-${group.items[0].id}`"
                   @click="openGroupGallery(group, group.items[0].id)"
-                  @keydown.enter="openGroupGallery(group, group.items[0].id)"
+                  @keydown.enter.self.prevent="
+                    openGroupGallery(group, group.items[0].id)
+                  "
+                  @keydown.space.self.prevent="
+                    openGroupGallery(group, group.items[0].id)
+                  "
                 >
                   <div class="co-ws-work-thumb">
                     <template v-if="workById.get(group.items[0].id)?.available">
@@ -5919,7 +5960,8 @@ watch(
                 tabindex="0"
                 :data-testid="`workflow-share-card-${share.id}`"
                 @click="openShareDetail(share.id)"
-                @keydown.enter.self="openShareDetail(share.id)"
+                @keydown.enter.self.prevent="openShareDetail(share.id)"
+                @keydown.space.self.prevent="openShareDetail(share.id)"
               >
                 <div class="co-ws-share-head">
                   <div class="co-ws-share-title-block">
@@ -7765,6 +7807,12 @@ watch(
   transform: translateY(-1px);
 }
 
+.co-ws-work-card:focus-visible {
+  outline: 2px solid var(--co-focus);
+  outline-offset: 2px;
+  border-color: var(--co-accent);
+}
+
 .co-ws-work-card.is-offline {
   opacity: 0.84;
 }
@@ -7894,7 +7942,8 @@ watch(
   transition: opacity 0.15s ease;
 }
 
-.co-ws-work-card.is-album:hover .co-ws-album-hover-pill {
+.co-ws-work-card.is-album:hover .co-ws-album-hover-pill,
+.co-ws-work-card.is-album:focus-visible .co-ws-album-hover-pill {
   opacity: 1;
 }
 
@@ -7939,8 +7988,16 @@ watch(
   transition: opacity 0.15s ease;
 }
 
-.co-ws-work-card:hover .co-ws-work-zoom-hint {
+.co-ws-work-card:hover .co-ws-work-zoom-hint,
+.co-ws-work-card:focus-visible .co-ws-work-zoom-hint {
   opacity: 1;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .co-ws-album-hover-pill,
+  .co-ws-work-zoom-hint {
+    opacity: 0.92;
+  }
 }
 
 .co-ws-work-meta {

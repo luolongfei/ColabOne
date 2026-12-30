@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1005,5 +1006,73 @@ func TestWorkflowShareReuseOnlyExposesRuntimeStartOperation(t *testing.T) {
 	snap2 := fetchGuestSnap()
 	if op2 := shareAsMap(shareAsMap(snap2["runtime"])["operation"]); op2 != nil {
 		t.Fatalf("drive_connect operation must not leak to reuse-only guest, got %+v", op2)
+	}
+}
+
+func TestResolveClientIPBindModeLANAndTrustedProxies(t *testing.T) {
+	wcLAN := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir: t.TempDir(),
+		Vault:     newMemoryVault(),
+	})
+	defer wcLAN.Close()
+	wcLAN.mu.Lock()
+	wcLAN.cfg.BindMode = BindModeLAN
+	wcLAN.cfg.PublicOrigin = "https://share.example.com"
+	wcLAN.mu.Unlock()
+
+	// Untrusted LAN/Docker peers MUST be ignored in BindModeLAN even with matching Host & PublicOrigin.
+	for _, peer := range []string{"192.168.1.10:50000", "172.17.0.2:50000", "10.0.0.5:50000", "100.64.10.2:50000"} {
+		req := httptest.NewRequest(http.MethodGet, "https://share.example.com/share", nil)
+		req.Host = "share.example.com"
+		req.RemoteAddr = peer
+		req.Header.Set("CF-Connecting-IP", "203.0.113.42")
+		info := wcLAN.resolveClientIPInfo(req)
+		if info.Source != "remote-addr" || info.ViaProxy {
+			t.Fatalf("BindModeLAN untrusted peer %s must ignore forwarded headers, got %+v", peer, info)
+		}
+	}
+
+	// Loopback peer in BindModeLAN with matching Host IS trusted; mismatched Host is ignored.
+	reqLoopOK := httptest.NewRequest(http.MethodGet, "https://share.example.com/share", nil)
+	reqLoopOK.Host = "share.example.com:443"
+	reqLoopOK.RemoteAddr = "127.0.0.1:41234"
+	reqLoopOK.Header.Set("CF-Connecting-IP", "203.0.113.42")
+	if info := wcLAN.resolveClientIPInfo(reqLoopOK); info.IP != "203.0.113.42" || info.Source != "cf-connecting-ip" {
+		t.Fatalf("BindModeLAN loopback with matching Host expected CF IP, got %+v", info)
+	}
+
+	reqLoopBadHost := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3232/share", nil)
+	reqLoopBadHost.Host = "127.0.0.1:3232"
+	reqLoopBadHost.RemoteAddr = "127.0.0.1:41234"
+	reqLoopBadHost.Header.Set("CF-Connecting-IP", "203.0.113.42")
+	if info := wcLAN.resolveClientIPInfo(reqLoopBadHost); info.IP != "127.0.0.1" || info.Source != "remote-addr" {
+		t.Fatalf("mismatched Host must ignore CF-Connecting-IP, got %+v", info)
+	}
+
+	// Explicit TrustedProxies allowlist permits a configured Docker/LAN proxy in BindModeLAN.
+	wcTrusted := NewColabOneWebConsole(ColabOneWebConsoleOptions{
+		ConfigDir:      t.TempDir(),
+		Vault:          newMemoryVault(),
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("172.17.0.0/16")},
+	})
+	defer wcTrusted.Close()
+	wcTrusted.mu.Lock()
+	wcTrusted.cfg.BindMode = BindModeLAN
+	wcTrusted.cfg.PublicOrigin = "https://share.example.com"
+	wcTrusted.mu.Unlock()
+
+	reqDocker := httptest.NewRequest(http.MethodGet, "https://share.example.com/share", nil)
+	reqDocker.Host = "share.example.com"
+	reqDocker.RemoteAddr = "172.17.0.2:50000"
+	reqDocker.Header.Set("CF-Connecting-IP", "203.0.113.99")
+	if info := wcTrusted.resolveClientIPInfo(reqDocker); info.IP != "203.0.113.99" || info.Source != "cf-connecting-ip" {
+		t.Fatalf("explicitly trusted Docker proxy expected CF IP, got %+v", info)
+	}
+	reqOtherLAN := httptest.NewRequest(http.MethodGet, "https://share.example.com/share", nil)
+	reqOtherLAN.Host = "share.example.com"
+	reqOtherLAN.RemoteAddr = "192.168.1.10:50000"
+	reqOtherLAN.Header.Set("CF-Connecting-IP", "203.0.113.99")
+	if info := wcTrusted.resolveClientIPInfo(reqOtherLAN); info.IP != "192.168.1.10" || info.Source != "remote-addr" {
+		t.Fatalf("non-allowlisted LAN peer must still be ignored, got %+v", info)
 	}
 }

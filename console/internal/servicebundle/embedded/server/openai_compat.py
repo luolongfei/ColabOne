@@ -564,20 +564,32 @@ def normalize_chat_request(raw: Any) -> tuple[str, bool, dict[str, Any]]:
         if role not in ("system", "developer", "user", "assistant", "tool"):
             raise ValueError("不支持的消息角色")
         mapped_role = "system" if role == "developer" else role
-        if mapped_role == "assistant" and item.get("tool_calls") is not None:
-            tool_calls = _normalize_tool_calls(item["tool_calls"])
-            if tool_calls:
-                content = flatten_content(item.get("content"), allow_none=True)
-                msg: dict[str, Any] = {
-                    "role": "assistant",
-                    "content": content,
-                    "tool_calls": tool_calls,
-                }
+        if mapped_role == "assistant":
+            raw_reasoning = item.get("reasoning_content")
+            if not isinstance(raw_reasoning, str) or not raw_reasoning:
+                raw_reasoning = item.get("reasoning")
+            reasoning_text = (
+                raw_reasoning if isinstance(raw_reasoning, str) and raw_reasoning else ""
+            )
+            if item.get("tool_calls") is not None:
+                tool_calls = _normalize_tool_calls(item["tool_calls"])
+                if tool_calls:
+                    content = flatten_content(item.get("content"), allow_none=True)
+                    msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": tool_calls,
+                    }
+                else:
+                    content = flatten_content(item.get("content"), allow_none=False)
+                    msg = {"role": "assistant", "content": content}
             else:
                 content = flatten_content(item.get("content"), allow_none=False)
                 msg = {"role": "assistant", "content": content}
-                if isinstance(item.get("name"), str) and item["name"].strip():
-                    msg["name"] = item["name"].strip()
+            if isinstance(item.get("name"), str) and item["name"].strip():
+                msg["name"] = item["name"].strip()
+            if reasoning_text:
+                msg["reasoning_content"] = reasoning_text
         elif mapped_role == "tool":
             tool_call_id = item.get("tool_call_id")
             if not isinstance(tool_call_id, str) or not tool_call_id.strip():
@@ -2777,8 +2789,13 @@ def prune_older_tool_outputs_with_stats(
             pruned_group: list[dict[str, Any]] = []
             for m_idx, msg in enumerate(group):
                 role = msg.get("role")
-                if role == "tool" and isinstance(msg.get("content"), str):
-                    content = msg["content"]
+                work_msg = msg
+                if isinstance(work_msg.get("reasoning_content"), str) and work_msg["reasoning_content"]:
+                    work_msg = {k: v for k, v in work_msg.items() if k != "reasoning_content"}
+                    changed = True
+                    pruned_group_indices.add(g_idx)
+                if role == "tool" and isinstance(work_msg.get("content"), str):
+                    content = work_msg["content"]
                     orig_toks = estimate_tokens(content)
                     if orig_toks > tool_tok_cap:
                         pruned_text = extract_semantic_tool_output(
@@ -2786,12 +2803,12 @@ def prune_older_tool_outputs_with_stats(
                             tool_tok_cap,
                             pruned_label="earlier tool output",
                         )
-                        pruned_group.append({**msg, "content": pruned_text})
+                        pruned_group.append({**work_msg, "content": pruned_text})
                         changed = True
                         pruned_group_indices.add(g_idx)
                         rec_key = f"tool:{g_idx}:{m_idx}"
-                        cid = str(msg.get("tool_call_id") or "")
-                        tool_name = call_name_by_id.get(cid) or str(msg.get("name") or "tool")
+                        cid = str(work_msg.get("tool_call_id") or "")
+                        tool_name = call_name_by_id.get(cid) or str(work_msg.get("name") or "tool")
                         prev_entry = pruned_outputs_by_key.get(rec_key)
                         orig_baseline = (
                             prev_entry["orig_tokens"] if prev_entry is not None else orig_toks
@@ -2803,11 +2820,11 @@ def prune_older_tool_outputs_with_stats(
                             "preview": pruned_text.splitlines()[0][:140] if pruned_text else "",
                         }
                     else:
-                        pruned_group.append(msg)
-                elif role == "assistant" and isinstance(msg.get("tool_calls"), list):
+                        pruned_group.append(work_msg)
+                elif role == "assistant" and isinstance(work_msg.get("tool_calls"), list):
                     new_calls = []
                     call_changed = False
-                    for tc_idx, tc in enumerate(msg["tool_calls"]):
+                    for tc_idx, tc in enumerate(work_msg["tool_calls"]):
                         if not isinstance(tc, dict):
                             new_calls.append(tc)
                             continue
@@ -2827,11 +2844,11 @@ def prune_older_tool_outputs_with_stats(
                         new_calls.append(tc)
                     if call_changed:
                         changed = True
-                        pruned_group.append({**msg, "tool_calls": new_calls})
+                        pruned_group.append({**work_msg, "tool_calls": new_calls})
                     else:
-                        pruned_group.append(msg)
+                        pruned_group.append(work_msg)
                 else:
-                    pruned_group.append(msg)
+                    pruned_group.append(work_msg)
             next_groups.append(pruned_group)
         current_groups = next_groups
         candidate = rebuild(leading_system, current_groups)
@@ -3100,7 +3117,26 @@ def truncate_messages_to_budget(
         if estimate_messages_tokens(candidate, tools) <= target_tokens:
             return candidate, True
 
-    # 3b. Fit remaining messages (and clip system prompt / sticky summary proportionally if needed).
+    # 3b. Fit remaining messages: drop replayable reasoning_content first before clipping
+    # system prompt, sticky summary, or user/assistant content.
+    stripped_reasoning = False
+    stripped_groups: list[list[dict[str, Any]]] = []
+    for g in groups:
+        new_g: list[dict[str, Any]] = []
+        for m in g:
+            if isinstance(m.get("reasoning_content"), str) and m["reasoning_content"]:
+                new_g.append({k: v for k, v in m.items() if k != "reasoning_content"})
+                stripped_reasoning = True
+            else:
+                new_g.append(m)
+        stripped_groups.append(new_g)
+    if stripped_reasoning:
+        groups = stripped_groups
+        changed = True
+        candidate = rebuild(leading_system, groups, sticky_summary)
+        if estimate_messages_tokens(candidate, tools) <= target_tokens:
+            return candidate, True
+
     tools_toks = estimate_messages_tokens([], tools)
     avail_for_msgs = max(128, target_tokens - tools_toks)
     if leading_system and isinstance(leading_system.get("content"), str):
@@ -3132,6 +3168,9 @@ def truncate_messages_to_budget(
         clipped_tail: list[dict[str, Any]] = []
         for msg in flat_tail:
             new_msg = dict(msg)
+            if isinstance(new_msg.get("reasoning_content"), str) and new_msg["reasoning_content"]:
+                new_msg.pop("reasoning_content", None)
+                changed = True
             if isinstance(new_msg.get("content"), str) and estimate_tokens(new_msg["content"]) > per_msg_budget:
                 new_msg["content"] = clip_text_to_token_budget(
                     new_msg["content"],
@@ -3156,7 +3195,7 @@ def truncate_messages_to_budget(
         groups = [clipped_tail]
 
     final_msgs = rebuild(leading_system, groups, sticky_summary)
-    # 3c. Final tight pass on the largest message content or tool_call arguments if framing still pushed over.
+    # 3c. Final tight pass: drop/clip any remaining reasoning_content first, then largest content/tool_call args.
     max_passes = min(32, max(8, len(final_msgs) * 2))
     for _ in range(max_passes):
         cur_toks = estimate_messages_tokens(final_msgs, tools)
@@ -3167,6 +3206,21 @@ def truncate_messages_to_budget(
         best_msg_idx = -1
         best_call_idx = -1
         best_toks = 0
+        for i, m in enumerate(final_msgs):
+            r = m.get("reasoning_content")
+            if isinstance(r, str) and r:
+                t = estimate_tokens(r)
+                if t > best_toks:
+                    best_toks = t
+                    best_msg_idx = i
+                    best_call_idx = -1
+                    best_kind = "reasoning_content"
+        if best_msg_idx >= 0:
+            final_msgs[best_msg_idx] = {
+                k: v for k, v in final_msgs[best_msg_idx].items() if k != "reasoning_content"
+            }
+            changed = True
+            continue
         for i, m in enumerate(final_msgs):
             c = m.get("content")
             if isinstance(c, str):
@@ -3721,6 +3775,7 @@ class ColabOneResponsesStreamTranslator:
         self.msg_closed = False
 
         self.tool_calls: dict[int, dict[str, Any]] = {}
+        self._closed_tool_calls: list[dict[str, Any]] = []
         self.finish_reason: str | None = None
         self.raw_usage: dict[str, Any] | None = None
         self.final_response: dict[str, Any] | None = None
@@ -3823,268 +3878,10 @@ class ColabOneResponsesStreamTranslator:
             self._emit("response.output_item.done", {"output_index": idx, "item": item}),
         ]
 
-    def feed_chunk(self, chunk: dict[str, Any]) -> list[bytes]:
+    def _close_open_tool_calls(self) -> list[bytes]:
+        if not self.tool_calls:
+            return []
         events: list[bytes] = []
-        if isinstance(chunk.get("usage"), dict):
-            self.raw_usage = chunk["usage"]
-        choices = chunk.get("choices") or []
-        if not choices:
-            return events
-        first = choices[0] or {}
-        if first.get("finish_reason"):
-            self.finish_reason = first["finish_reason"]
-        delta = first.get("delta") or {}
-
-        reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
-        if isinstance(reasoning_delta, str) and reasoning_delta:
-            if self.reasoning_id is None or self.reasoning_closed:
-                self.reasoning_id = f"rs_{secrets.token_hex(12)}"
-                self.reasoning_index = len(self.output)
-                self.reasoning_text = ""
-                self.reasoning_closed = False
-                item = {
-                    "id": self.reasoning_id,
-                    "type": "reasoning",
-                    "status": "in_progress",
-                    "summary": [],
-                }
-                self.output.append(item)
-                events.append(
-                    self._emit(
-                        "response.output_item.added",
-                        {"output_index": self.reasoning_index, "item": item},
-                    )
-                )
-                events.append(
-                    self._emit(
-                        "response.reasoning_summary_part.added",
-                        {
-                            "item_id": self.reasoning_id,
-                            "output_index": self.reasoning_index,
-                            "summary_index": 0,
-                            "part": {"type": "summary_text", "text": ""},
-                        },
-                    )
-                )
-            self.reasoning_text += reasoning_delta
-            events.append(
-                self._emit(
-                    "response.reasoning_summary_text.delta",
-                    {
-                        "item_id": self.reasoning_id,
-                        "output_index": self.reasoning_index,
-                        "summary_index": 0,
-                        "delta": reasoning_delta,
-                    },
-                )
-            )
-
-        text_delta = delta.get("content")
-        if isinstance(text_delta, str) and text_delta:
-            events.extend(self._close_reasoning())
-            if self.msg_id is None or self.msg_closed:
-                self.msg_id = f"msg_{secrets.token_hex(12)}"
-                self.msg_index = len(self.output)
-                self.msg_text = ""
-                self.msg_closed = False
-                item = {
-                    "id": self.msg_id,
-                    "type": "message",
-                    "status": "in_progress",
-                    "role": "assistant",
-                    "content": [],
-                }
-                self.output.append(item)
-                events.append(
-                    self._emit(
-                        "response.output_item.added",
-                        {"output_index": self.msg_index, "item": item},
-                    )
-                )
-                events.append(
-                    self._emit(
-                        "response.content_part.added",
-                        {
-                            "item_id": self.msg_id,
-                            "output_index": self.msg_index,
-                            "content_index": 0,
-                            "part": {"type": "output_text", "text": "", "annotations": []},
-                        },
-                    )
-                )
-            self.msg_text += text_delta
-            events.append(
-                self._emit(
-                    "response.output_text.delta",
-                    {
-                        "item_id": self.msg_id,
-                        "output_index": self.msg_index,
-                        "content_index": 0,
-                        "delta": text_delta,
-                    },
-                )
-            )
-
-        tc_deltas = delta.get("tool_calls") or []
-        if tc_deltas:
-            events.extend(self._close_reasoning())
-            events.extend(self._close_message())
-            for tc in tc_deltas:
-                if not isinstance(tc, dict):
-                    continue
-                raw_idx = tc.get("index")
-                tc_idx = int(raw_idx) if isinstance(raw_idx, int) else 0
-                fn = tc.get("function") or {}
-                entry = self.tool_calls.get(tc_idx)
-
-                def _sync_entry_item(ent: dict[str, Any]) -> None:
-                    ns, wire_name, kind = _resolve_output_tool_meta(
-                        ent["raw_name"],
-                        self.tool_map,
-                        self.tool_aliases,
-                        self.custom_names,
-                    )
-                    ent["namespace"] = ns
-                    ent["name"] = wire_name
-                    ent["kind"] = kind
-                    ent["is_custom"] = kind == "custom"
-                    ent["is_tool_search"] = kind == "tool_search"
-                    if not ent["added_emitted"]:
-                        if kind == "tool_search":
-                            ent["item_id"] = f"tsc_{secrets.token_hex(12)}"
-                            self.output[ent["output_index"]] = {
-                                "id": ent["item_id"],
-                                "type": "tool_search_call",
-                                "status": "in_progress",
-                                "execution": "client",
-                                "call_id": ent["call_id"],
-                                "arguments": {},
-                            }
-                        elif kind == "custom":
-                            ent["item_id"] = f"ctc_{secrets.token_hex(12)}"
-                            item_obj: dict[str, Any] = {
-                                "id": ent["item_id"],
-                                "type": "custom_tool_call",
-                                "status": "in_progress",
-                                "call_id": ent["call_id"],
-                                "name": wire_name,
-                                "input": "",
-                            }
-                            if ns:
-                                item_obj["namespace"] = ns
-                            self.output[ent["output_index"]] = item_obj
-                        else:
-                            if not ent["item_id"].startswith("fc_"):
-                                ent["item_id"] = f"fc_{secrets.token_hex(12)}"
-                            item_obj = {
-                                "id": ent["item_id"],
-                                "type": "function_call",
-                                "status": "in_progress",
-                                "call_id": ent["call_id"],
-                                "name": wire_name,
-                                "arguments": "",
-                            }
-                            if ns:
-                                item_obj["namespace"] = ns
-                            self.output[ent["output_index"]] = item_obj
-
-                if entry is None:
-                    raw_name = str(fn.get("name") or "")
-                    call_id = str(tc.get("id") or f"call_{secrets.token_hex(8)}")
-                    out_idx = len(self.output)
-                    entry = {
-                        "item_id": f"fc_{secrets.token_hex(12)}",
-                        "output_index": out_idx,
-                        "call_id": call_id,
-                        "raw_name": raw_name,
-                        "name": raw_name,
-                        "namespace": None,
-                        "kind": "function",
-                        "is_custom": False,
-                        "is_tool_search": False,
-                        "arguments": "",
-                        "buffered_args": [],
-                        "added_emitted": False,
-                    }
-                    self.output.append({})
-                    self.tool_calls[tc_idx] = entry
-                    _sync_entry_item(entry)
-                else:
-                    if isinstance(tc.get("id"), str) and tc["id"]:
-                        entry["call_id"] = tc["id"]
-                        self.output[entry["output_index"]]["call_id"] = tc["id"]
-                    if isinstance(fn.get("name"), str) and fn["name"]:
-                        entry["raw_name"] += fn["name"]
-                        _sync_entry_item(entry)
-                        if entry["added_emitted"] and entry["kind"] == "function":
-                            self.output[entry["output_index"]]["name"] = entry["name"]
-                            if entry["namespace"]:
-                                self.output[entry["output_index"]]["namespace"] = entry["namespace"]
-
-                arg_delta = fn.get("arguments")
-                has_arg_delta = isinstance(arg_delta, str) and bool(arg_delta)
-                deferred_kind = entry["is_custom"] or entry["is_tool_search"]
-                could_be_prefix = (
-                    not deferred_kind
-                    and bool(entry["raw_name"])
-                    and not has_arg_delta
-                    and any(
-                        kn.startswith(entry["raw_name"]) and kn != entry["raw_name"]
-                        for kn in self._known_tool_names
-                    )
-                )
-                if (
-                    not deferred_kind
-                    and not entry["added_emitted"]
-                    and entry["name"]
-                    and not could_be_prefix
-                ):
-                    entry["added_emitted"] = True
-                    events.append(
-                        self._emit(
-                            "response.output_item.added",
-                            {
-                                "output_index": entry["output_index"],
-                                "item": self.output[entry["output_index"]],
-                            },
-                        )
-                    )
-                    for buffered in entry["buffered_args"]:
-                        events.append(
-                            self._emit(
-                                "response.function_call_arguments.delta",
-                                {
-                                    "item_id": entry["item_id"],
-                                    "output_index": entry["output_index"],
-                                    "delta": buffered,
-                                },
-                            )
-                        )
-                    entry["buffered_args"].clear()
-
-                if has_arg_delta:
-                    entry["arguments"] += arg_delta
-                    if not deferred_kind:
-                        if entry["added_emitted"]:
-                            events.append(
-                                self._emit(
-                                    "response.function_call_arguments.delta",
-                                    {
-                                        "item_id": entry["item_id"],
-                                        "output_index": entry["output_index"],
-                                        "delta": arg_delta,
-                                    },
-                                )
-                            )
-                        else:
-                            entry["buffered_args"].append(arg_delta)
-        return events
-
-    def finish(self) -> list[bytes]:
-        events: list[bytes] = []
-        events.extend(self._close_reasoning())
-        events.extend(self._close_message())
-
         for tc_idx in sorted(self.tool_calls):
             entry = self.tool_calls[tc_idx]
             out_idx = entry["output_index"]
@@ -4225,6 +4022,283 @@ class ColabOneResponsesStreamTranslator:
                         {"output_index": out_idx, "item": done_item},
                     )
                 )
+            self._closed_tool_calls.append(entry)
+        self.tool_calls.clear()
+        return events
+
+    def feed_chunk(self, chunk: dict[str, Any]) -> list[bytes]:
+        events: list[bytes] = []
+        if isinstance(chunk.get("usage"), dict):
+            self.raw_usage = chunk["usage"]
+        choices = chunk.get("choices") or []
+        if not choices:
+            return events
+        first = choices[0] or {}
+        if first.get("finish_reason"):
+            self.finish_reason = first["finish_reason"]
+        delta = first.get("delta") or {}
+
+        reasoning_delta = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(reasoning_delta, str) and reasoning_delta:
+            events.extend(self._close_message())
+            events.extend(self._close_open_tool_calls())
+            if self.reasoning_id is None or self.reasoning_closed:
+                self.reasoning_id = f"rs_{secrets.token_hex(12)}"
+                self.reasoning_index = len(self.output)
+                self.reasoning_text = ""
+                self.reasoning_closed = False
+                item = {
+                    "id": self.reasoning_id,
+                    "type": "reasoning",
+                    "status": "in_progress",
+                    "summary": [],
+                }
+                self.output.append(item)
+                events.append(
+                    self._emit(
+                        "response.output_item.added",
+                        {"output_index": self.reasoning_index, "item": item},
+                    )
+                )
+                events.append(
+                    self._emit(
+                        "response.reasoning_summary_part.added",
+                        {
+                            "item_id": self.reasoning_id,
+                            "output_index": self.reasoning_index,
+                            "summary_index": 0,
+                            "part": {"type": "summary_text", "text": ""},
+                        },
+                    )
+                )
+            self.reasoning_text += reasoning_delta
+            events.append(
+                self._emit(
+                    "response.reasoning_summary_text.delta",
+                    {
+                        "item_id": self.reasoning_id,
+                        "output_index": self.reasoning_index,
+                        "summary_index": 0,
+                        "delta": reasoning_delta,
+                    },
+                )
+            )
+
+        text_delta = delta.get("content")
+        if isinstance(text_delta, str) and text_delta:
+            events.extend(self._close_reasoning())
+            events.extend(self._close_open_tool_calls())
+            if self.msg_id is None or self.msg_closed:
+                self.msg_id = f"msg_{secrets.token_hex(12)}"
+                self.msg_index = len(self.output)
+                self.msg_text = ""
+                self.msg_closed = False
+                item = {
+                    "id": self.msg_id,
+                    "type": "message",
+                    "status": "in_progress",
+                    "role": "assistant",
+                    "content": [],
+                }
+                self.output.append(item)
+                events.append(
+                    self._emit(
+                        "response.output_item.added",
+                        {"output_index": self.msg_index, "item": item},
+                    )
+                )
+                events.append(
+                    self._emit(
+                        "response.content_part.added",
+                        {
+                            "item_id": self.msg_id,
+                            "output_index": self.msg_index,
+                            "content_index": 0,
+                            "part": {"type": "output_text", "text": "", "annotations": []},
+                        },
+                    )
+                )
+            self.msg_text += text_delta
+            events.append(
+                self._emit(
+                    "response.output_text.delta",
+                    {
+                        "item_id": self.msg_id,
+                        "output_index": self.msg_index,
+                        "content_index": 0,
+                        "delta": text_delta,
+                    },
+                )
+            )
+
+        tc_deltas = delta.get("tool_calls") or []
+        if tc_deltas:
+            events.extend(self._close_reasoning())
+            events.extend(self._close_message())
+            for tc in tc_deltas:
+                if not isinstance(tc, dict):
+                    continue
+                raw_idx = tc.get("index")
+                tc_idx = (
+                    int(raw_idx)
+                    if isinstance(raw_idx, int) and not isinstance(raw_idx, bool)
+                    else 0
+                )
+                fn = tc.get("function") or {}
+                entry = self.tool_calls.get(tc_idx)
+
+                def _sync_entry_item(ent: dict[str, Any]) -> None:
+                    ns, wire_name, kind = _resolve_output_tool_meta(
+                        ent["raw_name"],
+                        self.tool_map,
+                        self.tool_aliases,
+                        self.custom_names,
+                    )
+                    ent["namespace"] = ns
+                    ent["name"] = wire_name
+                    ent["kind"] = kind
+                    ent["is_custom"] = kind == "custom"
+                    ent["is_tool_search"] = kind == "tool_search"
+                    if not ent["added_emitted"]:
+                        if kind == "tool_search":
+                            ent["item_id"] = f"tsc_{secrets.token_hex(12)}"
+                            self.output[ent["output_index"]] = {
+                                "id": ent["item_id"],
+                                "type": "tool_search_call",
+                                "status": "in_progress",
+                                "execution": "client",
+                                "call_id": ent["call_id"],
+                                "arguments": {},
+                            }
+                        elif kind == "custom":
+                            ent["item_id"] = f"ctc_{secrets.token_hex(12)}"
+                            item_obj: dict[str, Any] = {
+                                "id": ent["item_id"],
+                                "type": "custom_tool_call",
+                                "status": "in_progress",
+                                "call_id": ent["call_id"],
+                                "name": wire_name,
+                                "input": "",
+                            }
+                            if ns:
+                                item_obj["namespace"] = ns
+                            self.output[ent["output_index"]] = item_obj
+                        else:
+                            if not ent["item_id"].startswith("fc_"):
+                                ent["item_id"] = f"fc_{secrets.token_hex(12)}"
+                            item_obj = {
+                                "id": ent["item_id"],
+                                "type": "function_call",
+                                "status": "in_progress",
+                                "call_id": ent["call_id"],
+                                "name": wire_name,
+                                "arguments": "",
+                            }
+                            if ns:
+                                item_obj["namespace"] = ns
+                            self.output[ent["output_index"]] = item_obj
+
+                if entry is None:
+                    raw_name = str(fn.get("name") or "")
+                    call_id = str(tc.get("id") or f"call_{secrets.token_hex(8)}")
+                    out_idx = len(self.output)
+                    entry = {
+                        "item_id": f"fc_{secrets.token_hex(12)}",
+                        "output_index": out_idx,
+                        "call_id": call_id,
+                        "raw_name": raw_name,
+                        "name": raw_name,
+                        "namespace": None,
+                        "kind": "function",
+                        "is_custom": False,
+                        "is_tool_search": False,
+                        "arguments": "",
+                        "buffered_args": [],
+                        "added_emitted": False,
+                    }
+                    self.output.append({})
+                    self.tool_calls[tc_idx] = entry
+                    _sync_entry_item(entry)
+                else:
+                    if (
+                        not entry["added_emitted"]
+                        and isinstance(tc.get("id"), str)
+                        and tc["id"]
+                    ):
+                        entry["call_id"] = tc["id"]
+                        self.output[entry["output_index"]]["call_id"] = tc["id"]
+                    if isinstance(fn.get("name"), str) and fn["name"]:
+                        entry["raw_name"] += fn["name"]
+                        _sync_entry_item(entry)
+                        if entry["added_emitted"] and entry["kind"] == "function":
+                            self.output[entry["output_index"]]["name"] = entry["name"]
+                            if entry["namespace"]:
+                                self.output[entry["output_index"]]["namespace"] = entry["namespace"]
+
+                arg_delta = fn.get("arguments")
+                has_arg_delta = isinstance(arg_delta, str) and bool(arg_delta)
+                deferred_kind = entry["is_custom"] or entry["is_tool_search"]
+                could_be_prefix = (
+                    not deferred_kind
+                    and bool(entry["raw_name"])
+                    and not has_arg_delta
+                    and any(
+                        kn.startswith(entry["raw_name"]) and kn != entry["raw_name"]
+                        for kn in self._known_tool_names
+                    )
+                )
+                if (
+                    not deferred_kind
+                    and not entry["added_emitted"]
+                    and entry["name"]
+                    and not could_be_prefix
+                ):
+                    entry["added_emitted"] = True
+                    events.append(
+                        self._emit(
+                            "response.output_item.added",
+                            {
+                                "output_index": entry["output_index"],
+                                "item": self.output[entry["output_index"]],
+                            },
+                        )
+                    )
+                    for buffered in entry["buffered_args"]:
+                        events.append(
+                            self._emit(
+                                "response.function_call_arguments.delta",
+                                {
+                                    "item_id": entry["item_id"],
+                                    "output_index": entry["output_index"],
+                                    "delta": buffered,
+                                },
+                            )
+                        )
+                    entry["buffered_args"].clear()
+
+                if has_arg_delta:
+                    entry["arguments"] += arg_delta
+                    if not deferred_kind:
+                        if entry["added_emitted"]:
+                            events.append(
+                                self._emit(
+                                    "response.function_call_arguments.delta",
+                                    {
+                                        "item_id": entry["item_id"],
+                                        "output_index": entry["output_index"],
+                                        "delta": arg_delta,
+                                    },
+                                )
+                            )
+                        else:
+                            entry["buffered_args"].append(arg_delta)
+        return events
+
+    def finish(self) -> list[bytes]:
+        events: list[bytes] = []
+        events.extend(self._close_reasoning())
+        events.extend(self._close_message())
+        events.extend(self._close_open_tool_calls())
 
         raw_usage = dict(self.raw_usage or {})
         if self.extra_usage:
@@ -4241,10 +4315,11 @@ class ColabOneResponsesStreamTranslator:
             )
             raw_usage["total_tokens"] = raw_usage["input_tokens"] + raw_usage["output_tokens"]
 
+        all_tool_entries = self._closed_tool_calls + list(self.tool_calls.values())
         est_out = estimate_tokens(
             self.reasoning_text
             + self.msg_text
-            + "".join(entry["arguments"] for entry in self.tool_calls.values())
+            + "".join(entry["arguments"] for entry in all_tool_entries)
         )
         usage = normalize_responses_usage(
             raw_usage,

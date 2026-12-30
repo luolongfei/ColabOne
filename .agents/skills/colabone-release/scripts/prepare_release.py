@@ -617,6 +617,63 @@ def _load_preflight_module(repo_root: Path):
     return None
 
 
+def colabone_verify_clean_release_handoff(repo_root: Path) -> None:
+    """Reject pre-staged index changes or dirty release manifests before writing."""
+    staged = colabone_run_git(repo_root, "diff", "--cached", "--quiet")
+    if staged.returncode == 1:
+        names = colabone_run_git(
+            repo_root, "-c", "core.quotepath=false", "diff", "--cached", "--name-only"
+        )
+        changed = [line.strip() for line in names.stdout.splitlines() if line.strip()]
+        preview = ", ".join(changed[:8]) + (" ..." if len(changed) > 8 else "")
+        raise SystemExit(
+            "release preflight gate blocked release preparation: git index already "
+            f"contains staged changes ({preview or 'staged files'}); unstage or commit "
+            "them and re-run 'python3 tools/release_preflight.py'"
+        )
+    if staged.returncode != 0:
+        detail = (staged.stderr or staged.stdout).strip() or f"exit {staged.returncode}"
+        raise SystemExit(
+            f"release preflight gate failed to inspect git index: {detail}"
+        )
+
+    manifest_rel_paths = [
+        rel.as_posix()
+        for rel in COLABONE_MANIFEST_PATHS
+        if (repo_root / rel).exists()
+    ]
+    if manifest_rel_paths:
+        dirty_manifests = colabone_run_git(
+            repo_root, "diff", "--quiet", "HEAD", "--", *manifest_rel_paths
+        )
+        if dirty_manifests.returncode == 1:
+            names = colabone_run_git(
+                repo_root,
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-only",
+                "HEAD",
+                "--",
+                *manifest_rel_paths,
+            )
+            changed = [line.strip() for line in names.stdout.splitlines() if line.strip()]
+            preview = ", ".join(changed) or ", ".join(manifest_rel_paths)
+            raise SystemExit(
+                "release preflight gate blocked release preparation: release-managed "
+                f"manifest(s) have uncommitted working-tree edits ({preview}); commit "
+                "or revert them and re-run 'python3 tools/release_preflight.py'"
+            )
+        if dirty_manifests.returncode != 0:
+            detail = (
+                (dirty_manifests.stderr or dirty_manifests.stdout).strip()
+                or f"exit {dirty_manifests.returncode}"
+            )
+            raise SystemExit(
+                f"release preflight gate failed to inspect release manifests: {detail}"
+            )
+
+
 def colabone_enforce_preflight_gate(
     repo_root: Path,
     *,
@@ -637,6 +694,8 @@ def colabone_enforce_preflight_gate(
     repo_has_preflight = (repo_root / "tools/release_preflight.py").is_file()
     if not require_preflight and not repo_has_preflight:
         return None
+
+    colabone_verify_clean_release_handoff(repo_root)
 
     preflight_mod = _load_preflight_module(repo_root)
     if preflight_mod is None:

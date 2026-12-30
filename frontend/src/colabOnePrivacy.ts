@@ -273,6 +273,16 @@ export function segmentColabOneDomainInput(
     if (tail) segments.push(...segmentColabOnePrivacyText(tail));
     return segments;
   }
+  const bareEmailMatch = /^[^:@\s/?#]+@[^:@\s/?#]+\.[^:@\s/?#]+$/.test(text);
+  if (bareEmailMatch) {
+    return [
+      {
+        text: colabOneSynthesizeEmail(text),
+        masked: true,
+        original: text,
+      },
+    ];
+  }
   return [
     {
       text: colabOneSynthesizeHost(text),

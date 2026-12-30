@@ -2,7 +2,11 @@ import {
   COLABONE_FASHION_POSE_PRESET_BY_ID,
   type ColabOneFashionPoseShot,
 } from "./colabOneFashionPoseCatalog";
-import { normalizeColabOneWorkflowDisplayName } from "./colabOneOutputGallery";
+import {
+  isColabOneInspectOutput,
+  normalizeColabOneWorkflowDisplayName,
+} from "./colabOneOutputGallery";
+import { t } from "./i18n";
 import type {
   ColabOneOutputRunConfig,
   ColabOneWorkflowPreset,
@@ -141,24 +145,26 @@ export function formatColabOneShortHandRefiner(
     case "colab_flux2":
     case "flux2":
     case "flux2_dev":
-      return "FLUX.2修手";
+      return t("outputProvenance.handRefinerShort", { engine: "FLUX.2" });
     case "colab_qwen_edit":
     case "qwen_edit":
     case "qwen_edit_2511":
-      return "Qwen修手";
+      return t("outputProvenance.handRefinerShort", { engine: "Qwen" });
     case "colab_minimax":
     case "minimax":
     case "minimax_h3":
-      return "H3修手";
+      return t("outputProvenance.handRefinerShort", { engine: "H3" });
     case "colab_flux_fill":
     case "flux_fill":
-      return "FLUX修手";
+      return t("outputProvenance.handRefinerShort", { engine: "FLUX" });
     case "api_openai":
     case "openai":
-      return "OpenAI修手";
+      return t("outputProvenance.handRefinerShort", { engine: "OpenAI" });
     case "api_volcengine":
     case "volcengine":
-      return "火山修手";
+      return t("outputProvenance.handRefinerShort", {
+        engine: t("outputProvenance.volcengineShort"),
+      });
     default: {
       const label = String(refinerLabel || "").trim();
       return label;
@@ -305,7 +311,10 @@ export function buildColabOneOutputTitleInfo(
     parts.push(detailShort);
   }
 
-  const compactTitle = parts.length > 0 ? parts.join(" · ") : rawWfName || "Output";
+  const compactTitle =
+    parts.length > 0
+      ? parts.join(" · ")
+      : rawWfName || t("outputProvenance.fallbackOutput");
   const tooltipParts = [
     seqLabel,
     rawWfName,
@@ -550,10 +559,10 @@ export function parseImportedWorkflowConfig(
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    throw new Error("配置文件不是有效的 JSON 格式");
+    throw new Error(t("outputProvenance.errInvalidJson"));
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("配置文件格式无效");
+    throw new Error(t("outputProvenance.errInvalidFormat"));
   }
   const obj = parsed as Record<string, unknown>;
   // Accept portable config envelope, preset record, or bare run_config.
@@ -566,7 +575,7 @@ export function parseImportedWorkflowConfig(
     nested.workflow_id || obj.workflow_id || "",
   ).trim();
   if (!workflowId) {
-    throw new Error("配置文件缺少所属工作流 ID（workflow_id）");
+    throw new Error(t("outputProvenance.errMissingWorkflowId"));
   }
   const rawParams =
     nested.params &&
@@ -892,11 +901,15 @@ export function isColabOneOutputUnread(
 }
 
 export function isColabOneOutputGroupUnread(
-  items: ReadonlyArray<Pick<WorkflowOutput, "id" | "created_at" | "is_inspect">>,
+  items: ReadonlyArray<
+    Pick<WorkflowOutput, "id" | "created_at" | "is_inspect"> & {
+      filename?: string;
+    }
+  >,
   state: ColabOneOutputsReadState,
 ): boolean {
   if (!items.length || !state.initialized) return false;
-  const primary = items.filter((it) => !it.is_inspect);
+  const primary = items.filter((it) => !isColabOneInspectOutput(it));
   const target = primary.length > 0 ? primary : items;
   return target.some((it) => isColabOneOutputUnread(it, state));
 }
@@ -1097,7 +1110,7 @@ export function parseColabOneConfigPoseShots(
         (typeof shot.label === "string" && shot.label.trim()) ||
         (typeof shot.pose_summary === "string" && shot.pose_summary.trim()) ||
         (typeof shot.note === "string" && shot.note.trim()) ||
-        `3D Pose #${out.length + 1}`;
+        t("outputProvenance.pose3dItem", { index: out.length + 1 });
       const note =
         typeof shot.note === "string" && shot.note.trim() && shot.note.trim() !== label
           ? shot.note.trim()
@@ -1119,7 +1132,10 @@ export function parseColabOneConfigPoseShots(
       out.push({
         index: out.length + 1,
         kind: "reference",
-        title: note || slot || `Reference #${out.length + 1}`,
+        title:
+          note ||
+          slot ||
+          t("outputProvenance.refItem", { index: out.length + 1 }),
         view: viewRaw || undefined,
         borrowSceneLighting: Boolean(shot.borrow_scene_lighting),
       });

@@ -83,6 +83,7 @@ func (c *ColabOneController) clearAutoStartPublicAPIForEndpoint(endpoint string)
 	prefix := ep + ":"
 	c.mu.Lock()
 	c.autoStartAPISuppressGen[ep]++
+	delete(c.deferredAutoStartAPI, ep)
 	for key := range c.autoStartAPIHandled {
 		if strings.HasPrefix(key, prefix) {
 			delete(c.autoStartAPIHandled, key)
@@ -204,6 +205,25 @@ func (c *ColabOneController) ResetInstance(ctx context.Context, endpoint string,
 		"endpoint":     targetEP,
 		"keep_outputs": keepOutputs,
 	}
+	onStart := func() error {
+		reTargetEP, reRPCEP, reActive, reErr := c.resolveResetTarget(endpoint)
+		if reErr != nil {
+			return reErr
+		}
+		if c.remoteExplicitlyLacksResetCapability(reTargetEP, !reActive) {
+			return errors.New(colabOneRuntimeResetUpgradeHint)
+		}
+		targetEP = reTargetEP
+		rpcEP = reRPCEP
+		active = reActive
+		meta["endpoint"] = targetEP
+		if !active && targetEP != "" {
+			meta["title"] = "重置远端实例 " + targetEP
+		} else {
+			meta["title"] = "重置远端 GPU 实例"
+		}
+		return nil
+	}
 	return c.asyncOperation(title, func() error {
 		c.mu.Lock()
 		if active {
@@ -286,5 +306,5 @@ func (c *ColabOneController) ResetInstance(ctx context.Context, endpoint string,
 		}
 		c.Update(map[string]any{"last_reset": lastReset})
 		return nil
-	}, meta, nil)
+	}, meta, onStart)
 }

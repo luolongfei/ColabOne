@@ -111,23 +111,26 @@ func TestOutputCacheLRUEvictionSizeCapAndPersistenceAcrossReload(t *testing.T) {
 		t.Fatal("expected commit > maxFileBytes to be skipped")
 	}
 
-	// Commit A (70B), B (70B) -> total 140B <= 200B.
+	// Commit A (70B), B (70B) for total 140B <= 200B, with deterministic timestamps (no sleep jitter).
 	if !commit(idA, bytes.Repeat([]byte("A"), 70)) {
 		t.Fatal("commit A failed")
 	}
-	time.Sleep(5 * time.Millisecond)
 	if !commit(idB, bytes.Repeat([]byte("B"), 70)) {
 		t.Fatal("commit B failed")
 	}
-	time.Sleep(5 * time.Millisecond)
+	h.ctrl.outputCacheMu.Lock()
+	h.ctrl.outputCacheIndex.Entries[idA].LastAccess = 1000
+	h.ctrl.outputCacheIndex.Entries[idA].CreatedAt = 1000
+	h.ctrl.outputCacheIndex.Entries[idB].LastAccess = 2000
+	h.ctrl.outputCacheIndex.Entries[idB].CreatedAt = 2000
+	h.ctrl.outputCacheMu.Unlock()
 
-	// Touch A so B becomes least recently used.
+	// Touch A so its LastAccess jumps to nowUnixFloat() (> 2000), making B least recently used.
 	fA, _, hitA := h.ctrl.openLocalOutputCacheFile(idA, 70)
 	if !hitA {
 		t.Fatal("expected cache hit on A")
 	}
 	_ = fA.Close()
-	time.Sleep(5 * time.Millisecond)
 
 	// Commit C (70B) -> total 210B > 200B -> must evict B (LRU), keeping A and C (140B).
 	if !commit(idC, bytes.Repeat([]byte("C"), 70)) {
@@ -332,9 +335,22 @@ func TestOutputCacheSingleFlightCoalescingAndPartialCancel(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	// Cancel waiter 0 ONLY, then release upstream gate.
+	// Cancel waiter 0 ONLY, wait for its waiter count to drop, then release upstream gate.
 	cancelOne()
-	time.Sleep(20 * time.Millisecond)
+	deadlineCancel := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineCancel) {
+		h.ctrl.outputCacheMu.Lock()
+		fl := h.ctrl.outputCacheInflight[outputCacheFlightKey("runtime", outID)]
+		w := 0
+		if fl != nil {
+			w = fl.waiters
+		}
+		h.ctrl.outputCacheMu.Unlock()
+		if w == 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	close(gate)
 	wg.Wait()
 
@@ -392,7 +408,20 @@ func TestOutputCacheSingleFlightCoalescingAndPartialCancel(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for second flight")
 	}
-	time.Sleep(20 * time.Millisecond)
+	deadline2 := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline2) {
+		h.ctrl.outputCacheMu.Lock()
+		fl := h.ctrl.outputCacheInflight[outputCacheFlightKey("runtime", outID2)]
+		w := 0
+		if fl != nil {
+			w = fl.waiters
+		}
+		h.ctrl.outputCacheMu.Unlock()
+		if w == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	cancelA()
 	cancelB()
 	wg2.Wait()

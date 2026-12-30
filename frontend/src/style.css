@@ -346,27 +346,27 @@ samp {
 }
 
 .ant-btn-primary:not(.ant-btn-dangerous):not(.ant-btn-background-ghost) {
-  background: var(--co-accent);
-  border-color: var(--co-accent);
+  background: var(--co-accent-solid);
+  border-color: var(--co-accent-solid);
   color: var(--co-on-accent);
-  box-shadow: 0 1px 2px rgba(59, 130, 246, 0.24);
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.24);
 }
 
 .ant-btn-primary:not(.ant-btn-dangerous):not(.ant-btn-background-ghost):hover:not(:disabled) {
-  background: var(--co-accent-hover);
-  border-color: var(--co-accent-hover);
-  box-shadow: 0 2px 6px rgba(59, 130, 246, 0.3);
+  background: var(--co-accent-solid-hover);
+  border-color: var(--co-accent-solid-hover);
+  box-shadow: 0 2px 6px rgba(29, 78, 216, 0.3);
 }
 
 .ant-btn-primary:not(.ant-btn-dangerous):not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
-  background: var(--co-accent-strong);
-  border-color: var(--co-accent-strong);
-  box-shadow: 0 1px 2px rgba(29, 78, 216, 0.28);
+  background: var(--co-accent-solid-active);
+  border-color: var(--co-accent-solid-active);
+  box-shadow: 0 1px 2px rgba(30, 64, 175, 0.28);
 }
 
 :root[data-theme="dark"] .ant-btn-primary:not(.ant-btn-dangerous):not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
-  background: #2563eb;
-  border-color: #2563eb;
+  background: var(--co-accent-solid-active);
+  border-color: var(--co-accent-solid-active);
 }
 
 .ant-btn-primary.ant-btn-background-ghost:not(.ant-btn-dangerous) {
@@ -400,26 +400,26 @@ samp {
   color: #eff6ff;
 }
 
-.ant-btn-primary.ant-btn-dangerous {
-  background: var(--co-danger);
-  border-color: var(--co-danger);
+.ant-btn-primary.ant-btn-dangerous:not(.ant-btn-background-ghost) {
+  background: var(--co-danger-solid);
+  border-color: var(--co-danger-solid);
   color: var(--co-on-danger);
-  box-shadow: 0 1px 2px rgba(239, 68, 68, 0.24);
+  box-shadow: 0 1px 2px rgba(220, 38, 38, 0.24);
 }
 
-.ant-btn-primary.ant-btn-dangerous:hover:not(:disabled) {
-  background: var(--co-danger-hover);
-  border-color: var(--co-danger-hover);
+.ant-btn-primary.ant-btn-dangerous:not(.ant-btn-background-ghost):hover:not(:disabled) {
+  background: var(--co-danger-solid-hover);
+  border-color: var(--co-danger-solid-hover);
 }
 
 .ant-btn-primary.ant-btn-dangerous:not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
-  background: #b91c1c;
-  border-color: #b91c1c;
+  background: var(--co-danger-solid-active);
+  border-color: var(--co-danger-solid-active);
 }
 
 :root[data-theme="dark"] .ant-btn-primary.ant-btn-dangerous:not(.ant-btn-background-ghost):active:not(:disabled):not(.ant-btn-loading) {
-  background: #dc2626;
-  border-color: #dc2626;
+  background: var(--co-danger-solid-active);
+  border-color: var(--co-danger-solid-active);
 }
 
 .ant-btn-default:not(.ant-btn-dangerous) {

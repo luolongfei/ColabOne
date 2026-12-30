@@ -1004,6 +1004,7 @@ func (w *wireColabClientAdapter) ListAssignments(ctx context.Context) ([]provide
 	for i, item := range items {
 		out[i] = provider.ListedAssignment{
 			Endpoint:         item.Endpoint,
+			RuntimeName:      item.RuntimeName,
 			Variant:          item.Variant,
 			Accelerator:      item.Accelerator,
 			MachineShape:     item.MachineShape,
@@ -1023,8 +1024,10 @@ func (w *wireColabClientAdapter) GetAssignment(ctx context.Context, nbh, variant
 	}
 	return &provider.Assignment{
 		Endpoint:         assigned.Endpoint,
+		RuntimeName:      assigned.RuntimeName,
 		Variant:          assigned.Variant,
 		Accelerator:      assigned.Accelerator,
+		MachineShape:     assigned.MachineShape,
 		RuntimeProxyInfo: mapProxyInfo(assigned.RuntimeProxyInfo),
 	}, xsrf, nil
 }
@@ -1036,8 +1039,10 @@ func (w *wireColabClientAdapter) PostAssignment(ctx context.Context, nbh, token,
 	}
 	return &provider.Assignment{
 		Endpoint:         assigned.Endpoint,
+		RuntimeName:      assigned.RuntimeName,
 		Variant:          assigned.Variant,
 		Accelerator:      assigned.Accelerator,
+		MachineShape:     assigned.MachineShape,
 		RuntimeProxyInfo: mapProxyInfo(assigned.RuntimeProxyInfo),
 	}, nil
 }
@@ -1175,8 +1180,10 @@ func (w *wireKernelAdapter) Start(ctx context.Context) error {
 
 func (w *wireKernelAdapter) ExecuteCode(ctx context.Context, code string, opts provider.ExecuteOptions) ([]provider.KernelOutput, error) {
 	jOpts := jupyterws.ColabOneExecuteOptions{
-		AllowStdin: opts.AllowStdin,
-		Timeout:    opts.Timeout,
+		AllowStdin:     opts.AllowStdin,
+		Timeout:        opts.Timeout,
+		DiscardOutputs: opts.DiscardOutputs,
+		MaxOutputBytes: opts.MaxOutputBytes,
 	}
 	if opts.StdinHook != nil {
 		jOpts.StdinHook = func(prompt string, _ bool) (string, error) {
@@ -1582,6 +1589,10 @@ func (w *wireControllerProviderAdapter) ObserveExternalTelemetry(ctx context.Con
 
 func (w *wireControllerProviderAdapter) CloseObserver(endpoint string, shutdownKernel bool) {
 	w.p.CloseObserver(endpoint, shutdownKernel)
+}
+
+func (w *wireControllerProviderAdapter) ResetAccountState() {
+	w.p.ResetAccountState()
 }
 
 func (w *wireControllerProviderAdapter) ProbeExternalRemoteColabOne(ctx context.Context, endpoint string) (bool, error) {

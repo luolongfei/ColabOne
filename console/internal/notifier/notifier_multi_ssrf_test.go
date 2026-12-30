@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -310,5 +311,49 @@ func TestSSRFRejectsSingleLabelHostAndEmailCapAndDelimiterOnlyBark(t *testing.T)
 		},
 	}, opts); err == nil {
 		t.Fatalf("expected > %d email recipients to be rejected", COLABONE_MAX_NOTIFICATION_RECIPIENTS)
+	}
+}
+
+func TestSSRFBlocksNonGlobalIPv6AndTransitionPrefixes(t *testing.T) {
+	blockedIPs := []string{
+		"64:ff9b::127.0.0.1",
+		"64:ff9b:1::1",
+		"2002:7f00:1::1",
+		"2001::1",
+		"2001:10::1",
+		"2001:20::1",
+		"fec0::1",
+		"::ffff:0:127.0.0.1",
+		"::ffff:127.0.0.1",
+		"0.0.0.1",
+		"240.0.0.1",
+		"fe80::1%eth0",
+	}
+	for _, raw := range blockedIPs {
+		addr := netip.MustParseAddr(raw)
+		if colabOneIsPublicNotificationIP(addr) {
+			t.Fatalf("expected %s to be rejected by colabOneIsPublicNotificationIP", raw)
+		}
+	}
+
+	publicIPs := []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"}
+	for _, raw := range publicIPs {
+		addr := netip.MustParseAddr(raw)
+		if !colabOneIsPublicNotificationIP(addr) {
+			t.Fatalf("expected public IP %s to be accepted", raw)
+		}
+	}
+
+	opts := ColabOnePatchOptions{ForbidPrivateEndpoints: true, RemoteOnly: true}
+	for _, host := range []string{"[64:ff9b:1::1]", "[2002:7f00:1::1]", "[2001::1]", "[2001:10::1]", "[2001:20::1]", "[fec0::1]", "[::ffff:0:127.0.0.1]"} {
+		if _, err := ApplyPatchWithOptions(DefaultConfig(), map[string]any{
+			"bark": map[string]any{
+				"enabled":    true,
+				"server_url": "https://" + host,
+				"device_key": "Key123",
+			},
+		}, opts); err == nil {
+			t.Fatalf("expected guest SSRF guard to reject Bark server %s", host)
+		}
 	}
 }

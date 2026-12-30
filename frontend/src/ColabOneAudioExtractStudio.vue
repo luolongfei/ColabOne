@@ -93,15 +93,18 @@ const props = defineProps<{
   running: boolean;
   shareMode?: boolean;
   canApplyAnimeCast?: boolean;
+  resetSeq?: number;
 }>();
 
 const emit = defineEmits<{
   "update-field": [key: string, value: string | number | boolean];
   "open-audio-library": [opts: { mode: "manage" | "picker"; category?: string; targetField?: string }];
+  "uploading-change": [uploading: boolean];
   notify: [message: string, kind?: "info" | "success" | "warning" | "error"];
 }>();
 
 // Local media & chunked upload state
+const studioRootRef = ref<HTMLElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const videoElRef = ref<HTMLVideoElement | null>(null);
 const audioElRef = ref<HTMLAudioElement | null>(null);
@@ -113,7 +116,13 @@ const currentPlayTimeSec = ref(0);
 const uploading = ref(false);
 const uploadProgress = ref(0);
 const uploadedSignature = ref("");
+const isMediaDragging = ref(false);
 let activeUploadPromise: Promise<string> | null = null;
+let activeUploadSig = "";
+let mediaSelectionGen = 0;
+let disposed = false;
+let activeCanvasPointerId: number | null = null;
+let sam3HintDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Probe & visual interaction state
 const probing = ref(false);
@@ -305,15 +314,55 @@ function goNextStep() {
   }
 }
 
+const seenStemOutputIds = new Set<string>(
+  extractedStems.value.map((s) => s.output.id),
+);
+
 watch(
-  () => `${extractedStems.value.length}:${extractedStems.value[0]?.output.id || ""}`,
-  (nextSig, prevSig) => {
-    if (
-      prevSig !== undefined &&
-      nextSig !== prevSig &&
-      extractedStems.value.length > 0
-    ) {
+  () => extractedStems.value.map((s) => s.output.id),
+  (nextIds) => {
+    let hasNewStem = false;
+    for (const id of nextIds) {
+      if (!seenStemOutputIds.has(id)) {
+        hasNewStem = true;
+        seenStemOutputIds.add(id);
+      }
+    }
+    if (hasNewStem && nextIds.length > 0) {
       currentStep.value = "results";
+    }
+  },
+);
+
+watch(uploading, (val) => {
+  emit("uploading-change", val);
+});
+
+watch(activeStepId, (step, prevStep) => {
+  if (prevStep === "media" && step !== "media") {
+    pauseLocalMedia();
+  }
+});
+
+watch(visualTab, () => {
+  syncVisualPromptField();
+});
+
+watch(sam3TextHint, () => {
+  if (sam3HintDebounceTimer) clearTimeout(sam3HintDebounceTimer);
+  sam3HintDebounceTimer = setTimeout(() => {
+    sam3HintDebounceTimer = null;
+    if (!disposed) {
+      syncVisualPromptField();
+    }
+  }, 200);
+});
+
+watch(
+  () => props.resetSeq,
+  (nextSeq, prevSeq) => {
+    if (nextSeq !== undefined && prevSeq !== undefined && nextSeq !== prevSeq) {
+      reset();
     }
   },
 );
@@ -357,6 +406,10 @@ watch(
   () => props.runtimeId,
   (nextId, prevId) => {
     if (nextId !== prevId && prevId !== undefined) {
+      mediaSelectionGen += 1;
+      activeUploadPromise = null;
+      activeUploadSig = "";
+      uploading.value = false;
       uploadedSignature.value = "";
       if (mediaInputId.value) {
         emit("update-field", "pipeline.media_input_id", "");
@@ -383,7 +436,77 @@ watch(
   { immediate: true },
 );
 
+function pauseLocalMedia() {
+  try {
+    videoElRef.value?.pause();
+  } catch {
+    // ignore
+  }
+  try {
+    audioElRef.value?.pause();
+  } catch {
+    // ignore
+  }
+}
+
+function onStudioMediaPlay(evt: Event) {
+  const current = evt.target as HTMLMediaElement | null;
+  const root = studioRootRef.value;
+  if (!current || !root) return;
+  const mediaEls = root.querySelectorAll<HTMLMediaElement>("audio, video");
+  for (const el of mediaEls) {
+    if (el !== current && !el.paused) {
+      try {
+        el.pause();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function reset() {
+  mediaSelectionGen += 1;
+  activeUploadPromise = null;
+  activeUploadSig = "";
+  uploading.value = false;
+  uploadProgress.value = 0;
+  probing.value = false;
+  sam3Previewing.value = false;
+  pauseLocalMedia();
+  if (localObjectUrl.value) {
+    URL.revokeObjectURL(localObjectUrl.value);
+    localObjectUrl.value = "";
+  }
+  localFile.value = null;
+  localIsVideo.value = false;
+  localDurationSec.value = 0;
+  currentPlayTimeSec.value = 0;
+  uploadedSignature.value = "";
+  probeResult.value = null;
+  selectedFaceIds.value = [];
+  canvasPoints.value = [];
+  canvasBox.value = null;
+  boxDragStart.value = null;
+  activeCanvasPointerId = null;
+  sam3TextHint.value = "";
+  sam3Preview.value = null;
+  activeFrameDataUrl.value = "";
+  activeFrameSec.value = 0;
+  isMediaDragging.value = false;
+  currentStep.value = "media";
+}
+
 onBeforeUnmount(() => {
+  disposed = true;
+  pauseLocalMedia();
+  if (sam3HintDebounceTimer) {
+    clearTimeout(sam3HintDebounceTimer);
+    sam3HintDebounceTimer = null;
+  }
+  if (uploading.value) {
+    emit("uploading-change", false);
+  }
   if (localObjectUrl.value) {
     URL.revokeObjectURL(localObjectUrl.value);
   }
@@ -469,11 +592,34 @@ function onChooseFileClick() {
   fileInputRef.value?.click();
 }
 
+const ALLOWED_AUDIO_EXTRACT_MEDIA_EXT_RE =
+  /\.(mp4|mov|mkv|webm|m4v|wav|flac|mp3|ogg|m4a)$/i;
+
 async function handleSelectedFile(file: File) {
+  if (file.size <= 0) {
+    emit("notify", t("audioLib.uploadReadFailed"), "warning");
+    return;
+  }
+  const isAllowedMedia =
+    ALLOWED_AUDIO_EXTRACT_MEDIA_EXT_RE.test(file.name) ||
+    file.type.startsWith("video/") ||
+    file.type.startsWith("audio/");
+  if (!isAllowedMedia) {
+    emit("notify", t("audioExtract.dropMediaHint"), "warning");
+    return;
+  }
   if (file.size > 512 * 1024 * 1024) {
     emit("notify", t("audioExtract.fileTooLarge"), "warning");
     return;
   }
+  mediaSelectionGen += 1;
+  activeUploadPromise = null;
+  activeUploadSig = "";
+  uploading.value = false;
+  uploadProgress.value = 0;
+  probing.value = false;
+  sam3Previewing.value = false;
+  pauseLocalMedia();
   if (localObjectUrl.value) {
     URL.revokeObjectURL(localObjectUrl.value);
   }
@@ -487,6 +633,8 @@ async function handleSelectedFile(file: File) {
   selectedFaceIds.value = [];
   canvasPoints.value = [];
   canvasBox.value = null;
+  boxDragStart.value = null;
+  activeCanvasPointerId = null;
   sam3Preview.value = null;
   activeFrameDataUrl.value = "";
   startSec.value = 0;
@@ -506,7 +654,15 @@ function onFileInputChange(evt: Event) {
   if (f) void handleSelectedFile(f);
 }
 
+function onDropzoneDragLeave(evt: DragEvent) {
+  const current = evt.currentTarget as HTMLElement | null;
+  const related = evt.relatedTarget as Node | null;
+  if (current && related && current.contains(related)) return;
+  isMediaDragging.value = false;
+}
+
 function onDropMedia(evt: DragEvent) {
+  isMediaDragging.value = false;
   const f = evt.dataTransfer?.files?.[0];
   if (f) void handleSelectedFile(f);
 }
@@ -558,22 +714,33 @@ async function ensureUploadedToRemote(): Promise<string> {
   if (mediaInputId.value && uploadedSignature.value === sig) {
     return mediaInputId.value;
   }
-  if (activeUploadPromise) {
+  if (activeUploadPromise && activeUploadSig === sig) {
     return activeUploadPromise;
   }
+  const gen = mediaSelectionGen;
   uploading.value = true;
   uploadProgress.value = 1;
-  const runPromise = (async () => {
+  activeUploadSig = sig;
+  let runPromise!: Promise<string>;
+  runPromise = (async () => {
     try {
       const res = await colabOneUploadAudioExtractMedia(f, (pct) => {
-        uploadProgress.value = pct;
+        if (!disposed && gen === mediaSelectionGen) {
+          uploadProgress.value = pct;
+        }
       });
+      if (disposed || gen !== mediaSelectionGen) {
+        return "";
+      }
       uploadedSignature.value = sig;
       emit("update-field", "pipeline.media_input_id", res.media_input_id);
       emit("update-field", "pipeline.media_filename", res.filename || f.name);
       emit("notify", t("audioExtract.uploadDoneToast", { name: f.name }), "success");
       return res.media_input_id;
     } catch (err) {
+      if (disposed || gen !== mediaSelectionGen) {
+        return "";
+      }
       emit(
         "notify",
         err instanceof Error ? err.message : t("audioExtract.uploadFailed"),
@@ -581,8 +748,13 @@ async function ensureUploadedToRemote(): Promise<string> {
       );
       return "";
     } finally {
-      uploading.value = false;
-      activeUploadPromise = null;
+      if (activeUploadPromise === runPromise) {
+        activeUploadPromise = null;
+        activeUploadSig = "";
+      }
+      if (gen === mediaSelectionGen) {
+        uploading.value = false;
+      }
     }
   })();
   activeUploadPromise = runPromise;
@@ -590,8 +762,10 @@ async function ensureUploadedToRemote(): Promise<string> {
 }
 
 async function runProbeVideo() {
+  if (probing.value) return;
+  const gen = mediaSelectionGen;
   const mid = await ensureUploadedToRemote();
-  if (!mid) return;
+  if (!mid || disposed || gen !== mediaSelectionGen) return;
   probing.value = true;
   try {
     const res = await colabOneAudioExtractProbe({
@@ -601,6 +775,7 @@ async function runProbeVideo() {
       detect_faces: true,
       max_keyframes: 8,
     });
+    if (disposed || gen !== mediaSelectionGen) return;
     probeResult.value = res;
     if (res.duration_sec > 0 && localDurationSec.value <= 0) {
       localDurationSec.value = res.duration_sec;
@@ -624,13 +799,16 @@ async function runProbeVideo() {
       currentStep.value = "visual";
     }
   } catch (err) {
+    if (disposed || gen !== mediaSelectionGen) return;
     emit(
       "notify",
       err instanceof Error ? err.message : t("audioExtract.probeFailed"),
       "error",
     );
   } finally {
-    probing.value = false;
+    if (gen === mediaSelectionGen) {
+      probing.value = false;
+    }
   }
 }
 
@@ -660,15 +838,22 @@ function selectKeyframe(kf: { time_sec: number; data_url: string }) {
   syncVisualPromptField();
 }
 
-function onCanvasMouseDown(evt: MouseEvent) {
+function onCanvasPointerDown(evt: PointerEvent) {
   const el = canvasWrapRef.value;
   if (!el) return;
+  if (evt.button !== 0 && evt.button !== 2) return;
   const rect = el.getBoundingClientRect();
   if (canvasTool.value === "box") {
     if (evt.button !== 0) return;
     const pt = normalizeColabOneCanvasPoint(evt.clientX, evt.clientY, rect, 1);
     boxDragStart.value = { x: pt.x, y: pt.y };
     canvasBox.value = null;
+    activeCanvasPointerId = evt.pointerId;
+    try {
+      el.setPointerCapture(evt.pointerId);
+    } catch {
+      // Ignore if pointer capture is unsupported in synthetic environments.
+    }
     return;
   }
   const label: 0 | 1 = evt.button === 2 || canvasTool.value === "neg" ? 0 : 1;
@@ -679,18 +864,31 @@ function onCanvasMouseDown(evt: MouseEvent) {
   syncVisualPromptField();
 }
 
-function onCanvasMouseMove(evt: MouseEvent) {
+function onCanvasPointerMove(evt: PointerEvent) {
   if (!boxDragStart.value || !canvasWrapRef.value) return;
+  if (activeCanvasPointerId !== null && evt.pointerId !== activeCanvasPointerId) return;
   const rect = canvasWrapRef.value.getBoundingClientRect();
   const pt = normalizeColabOneCanvasPoint(evt.clientX, evt.clientY, rect, 1);
   canvasBox.value = normalizeColabOneCanvasBox(boxDragStart.value, pt);
 }
 
-function onCanvasMouseUp(evt: MouseEvent) {
+function finishCanvasBoxDrag(evt: PointerEvent, commitPoint: boolean) {
   if (!boxDragStart.value || !canvasWrapRef.value) return;
-  const rect = canvasWrapRef.value.getBoundingClientRect();
-  const pt = normalizeColabOneCanvasPoint(evt.clientX, evt.clientY, rect, 1);
-  canvasBox.value = normalizeColabOneCanvasBox(boxDragStart.value, pt);
+  if (activeCanvasPointerId !== null && evt.pointerId !== activeCanvasPointerId) return;
+  const el = canvasWrapRef.value;
+  if (commitPoint) {
+    const rect = el.getBoundingClientRect();
+    const pt = normalizeColabOneCanvasPoint(evt.clientX, evt.clientY, rect, 1);
+    canvasBox.value = normalizeColabOneCanvasBox(boxDragStart.value, pt);
+  }
+  try {
+    if (el.hasPointerCapture?.(evt.pointerId)) {
+      el.releasePointerCapture(evt.pointerId);
+    }
+  } catch {
+    // ignore
+  }
+  activeCanvasPointerId = null;
   boxDragStart.value = null;
   if (canvasBox.value) {
     extractionTargets.value = "visual_sam3_audio";
@@ -699,15 +897,12 @@ function onCanvasMouseUp(evt: MouseEvent) {
   }
 }
 
-function onCanvasMouseLeave() {
-  if (boxDragStart.value) {
-    boxDragStart.value = null;
-    if (canvasBox.value) {
-      extractionTargets.value = "visual_sam3_audio";
-      sceneMode.value = "universal_prompt";
-      syncVisualPromptField();
-    }
-  }
+function onCanvasPointerUp(evt: PointerEvent) {
+  finishCanvasBoxDrag(evt, true);
+}
+
+function onCanvasPointerCancel(evt: PointerEvent) {
+  finishCanvasBoxDrag(evt, false);
 }
 
 function clearCanvasSelection() {
@@ -718,8 +913,10 @@ function clearCanvasSelection() {
 }
 
 async function runSam3Preview() {
+  if (sam3Previewing.value) return;
+  const gen = mediaSelectionGen;
   const mid = await ensureUploadedToRemote();
-  if (!mid) return;
+  if (!mid || disposed || gen !== mediaSelectionGen) return;
   if (!canvasPoints.value.length && !canvasBox.value && !sam3TextHint.value.trim()) {
     emit("notify", t("audioExtract.sam3NeedPrompt"), "warning");
     return;
@@ -733,6 +930,7 @@ async function runSam3Preview() {
       box: canvasBox.value,
       text_hint: sam3TextHint.value.trim(),
     });
+    if (disposed || gen !== mediaSelectionGen) return;
     sam3Preview.value = res;
     if (!res.ok) {
       emit("notify", res.error || t("audioExtract.sam3Failed"), "warning");
@@ -746,13 +944,16 @@ async function runSam3Preview() {
     syncVisualPromptField();
     emit("notify", t("audioExtract.sam3PreviewReady"), "success");
   } catch (err) {
+    if (disposed || gen !== mediaSelectionGen) return;
     emit(
       "notify",
       err instanceof Error ? err.message : t("audioExtract.sam3Failed"),
       "error",
     );
   } finally {
-    sam3Previewing.value = false;
+    if (gen === mediaSelectionGen) {
+      sam3Previewing.value = false;
+    }
   }
 }
 
@@ -760,6 +961,7 @@ async function saveStemToAudioLibrary(
   output: WorkflowOutput,
   stem: ColabOneAudioExtractStemMeta,
 ) {
+  if (savingStemId.value) return;
   savingStemId.value = output.id;
   try {
     const refText =
@@ -826,6 +1028,7 @@ async function applyStemToAnimeCast(
   stem: ColabOneAudioExtractStemMeta,
   castId: string,
 ) {
+  if (applyingCastStemId.value) return;
   applyingCastStemId.value = output.id;
   try {
     let assetId = savedStemIds.value[output.id];
@@ -901,6 +1104,7 @@ async function clearCacheGroup(groupId: string) {
 
 defineExpose({
   ensureUploadedToRemote,
+  reset,
   getLocalFile: () => localFile.value,
   hasPendingLocalMedia: () =>
     Boolean(
@@ -912,7 +1116,7 @@ defineExpose({
 </script>
 
 <template>
-  <div class="co-audio-extract-studio">
+  <div ref="studioRootRef" class="co-audio-extract-studio">
     <!-- Top Capability & Audio Library Strip -->
     <div class="co-ae-banner">
       <div class="co-ae-banner-title">
@@ -1060,8 +1264,16 @@ defineExpose({
 
       <div
         class="co-ae-dropzone"
+        :class="{ 'is-dragging': isMediaDragging }"
+        role="button"
+        tabindex="0"
+        :aria-label="mediaFilename || t('audioExtract.dropMediaTitle')"
         @click="onChooseFileClick"
-        @dragover.prevent
+        @keydown.enter.prevent="onChooseFileClick"
+        @keydown.space.prevent="onChooseFileClick"
+        @dragenter.prevent="isMediaDragging = true"
+        @dragover.prevent="isMediaDragging = true"
+        @dragleave.prevent="onDropzoneDragLeave"
         @drop.prevent="onDropMedia"
       >
         <PhUploadSimple :size="22" />
@@ -1091,6 +1303,7 @@ defineExpose({
           :src="localObjectUrl"
           controls
           class="co-ae-video-player"
+          @play="onStudioMediaPlay"
           @loadedmetadata="onLocalMediaMetadata"
           @timeupdate="onLocalMediaTimeUpdate"
         />
@@ -1100,6 +1313,7 @@ defineExpose({
           :src="localObjectUrl"
           controls
           class="co-ae-audio-player"
+          @play="onStudioMediaPlay"
           @loadedmetadata="onLocalMediaMetadata"
           @timeupdate="onLocalMediaTimeUpdate"
         />
@@ -1363,10 +1577,10 @@ defineExpose({
           v-if="activeFrameDataUrl"
           ref="canvasWrapRef"
           class="co-ae-canvas-stage"
-          @mousedown.prevent="onCanvasMouseDown"
-          @mousemove="onCanvasMouseMove"
-          @mouseup="onCanvasMouseUp"
-          @mouseleave="onCanvasMouseLeave"
+          @pointerdown.prevent="onCanvasPointerDown"
+          @pointermove="onCanvasPointerMove"
+          @pointerup="onCanvasPointerUp"
+          @pointercancel="onCanvasPointerCancel"
           @contextmenu.prevent
         >
           <img
@@ -1554,6 +1768,7 @@ defineExpose({
               :src="getOutputPreviewSrc(output)"
               controls
               class="co-ae-stem-player"
+              @play="onStudioMediaPlay"
             />
             <div v-else-if="loadOutputPreview" class="co-ae-stem-preview-load">
               <AButton
@@ -1733,8 +1948,12 @@ defineExpose({
   transition: border-color 0.16s ease;
 }
 
-.co-ae-dropzone:hover {
+.co-ae-dropzone:hover,
+.co-ae-dropzone:focus-visible,
+.co-ae-dropzone.is-dragging {
   border-color: var(--co-accent, #0ea5e9);
+  background: var(--co-selected);
+  outline: none;
 }
 
 .co-ae-dropzone-text {
@@ -1918,6 +2137,7 @@ defineExpose({
   border: 1px solid var(--co-border);
   cursor: crosshair;
   user-select: none;
+  touch-action: none;
 }
 
 .co-ae-canvas-img {

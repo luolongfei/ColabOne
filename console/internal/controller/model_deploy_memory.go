@@ -343,11 +343,6 @@ func (c *ColabOneController) ensureDeployedCustomModelLocked(mid string, spec ma
 			clean[field] = val
 		}
 	}
-	for _, extra := range []string{"format", "engine", "speculative_mode", "kv_cache_mode", "parallel_slots", "drafter_id"} {
-		if val, ok := spec[extra]; ok {
-			clean[extra] = val
-		}
-	}
 	if validated, err := c.validateModelSpec(clean); err == nil && validated != nil {
 		c.customModels[mid] = validated
 	}
@@ -372,10 +367,13 @@ func (c *ColabOneController) recordModelDeploy(modelID string, requested map[str
 	opts := colabOneNormalizeModelDeployOptions(requested, baseFallback)
 	c.modelDeployOptions[mid] = deepCopyMap(opts)
 	c.lastModelDeploy = c.buildLastModelDeployLocked(mid, spec, opts, rt, sessions, activeEP)
+	corrupt := c.libraryCorrupt
 	c.mu.Unlock()
 
-	if err := c.saveLibrary(); err != nil && c.activity != nil {
-		c.log("保存上次部署模型配置失败："+SafeMessage(err.Error()), "模型", "warning")
+	if !corrupt {
+		if err := c.saveLibrary(); err != nil && c.activity != nil {
+			c.log("保存上次部署模型配置失败："+SafeMessage(err.Error()), "模型", "warning")
+		}
 	}
 }
 

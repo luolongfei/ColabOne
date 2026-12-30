@@ -152,8 +152,20 @@ function scrollStoryboardToTop() {
 const projectsDrawerOpen = ref(false);
 const projectSearchQuery = ref("");
 let loadProjectReqId = 0;
+let projectSessionGen = 0;
 const globalAdvancedOpen = ref(false);
 const shotAdvancedOpenMap = ref<Record<string, boolean>>({});
+const submitInlineNotice = ref<{ tone: "warning" | "info" | "error"; text: string } | null>(null);
+
+const hasBusyShot = computed(() => Object.values(shotBusyMap.value).some(Boolean));
+const storyboardBusy = computed(
+  () =>
+    directorLoading.value ||
+    batchKfLoading.value ||
+    savingProject.value ||
+    submitting.value ||
+    hasBusyShot.value,
+);
 
 // AI Director controls
 const directorShotCount = ref(6);
@@ -181,7 +193,7 @@ watch(externalApiDisabled, (disabled) => {
 
 // Surgical / Brush-mask edit modal state
 const editModalOpen = ref(false);
-const editModalShotIdx = ref(-1);
+const editModalShotId = ref("");
 const editModalTargetSlot = ref<"start" | "end">("start");
 const editModalSourceImage = ref("");
 const editModalRefs = ref<string[]>([]);
@@ -196,13 +208,13 @@ const selectedCacheGroups = ref<string[]>([]);
 
 const lightboxActiveKey = ref<string | null>(null);
 const kfUploadInputRef = ref<HTMLInputElement | null>(null);
-const kfUploadTarget = ref<{ shotIdx: number; slot: "start" | "end" } | null>(null);
+const kfUploadTarget = ref<{ shotId: string; slot: "start" | "end"; gen: number } | null>(null);
 const bgmUploadInputRef = ref<HTMLInputElement | null>(null);
 const audioLibPickerOpen = ref(false);
 const audioLibPickerCategory = ref<"bgm" | "sfx" | "voice_clone">("bgm");
-const audioLibTargetShotIdx = ref<number>(-1);
+const audioLibTargetShotId = ref("");
 const sfxUploadInputRef = ref<HTMLInputElement | null>(null);
-const sfxUploadShotIdx = ref(-1);
+const sfxUploadTarget = ref<{ shotId: string; gen: number } | null>(null);
 
 const canUseGpu = computed(() => props.gpuReady && props.allowGpuUse !== false);
 
@@ -280,13 +292,13 @@ function toggleShotAdvanced(shotId: string) {
 
 function openAudioLibraryForBgm() {
   audioLibPickerCategory.value = "bgm";
-  audioLibTargetShotIdx.value = -1;
+  audioLibTargetShotId.value = "";
   audioLibPickerOpen.value = true;
 }
 
 function openAudioLibraryForShotSfx(shotIdx: number) {
   audioLibPickerCategory.value = "sfx";
-  audioLibTargetShotIdx.value = shotIdx;
+  audioLibTargetShotId.value = project.value.shots[shotIdx]?.shot_id || "";
   audioLibPickerOpen.value = true;
 }
 
@@ -300,9 +312,9 @@ function handlePickedAudioLibraryAsset(picked: ColabOnePickedAudioAsset) {
     }
   } else if (
     audioLibPickerCategory.value === "sfx" &&
-    audioLibTargetShotIdx.value >= 0
+    audioLibTargetShotId.value
   ) {
-    const shot = project.value.shots[audioLibTargetShotIdx.value];
+    const shot = project.value.shots.find((s) => s.shot_id === audioLibTargetShotId.value);
     if (shot) {
       shot.custom_sfx_audio = picked.data_url;
       shot.custom_sfx_filename = picked.filename || `${picked.item.name}.wav`;
@@ -665,9 +677,16 @@ watch(
   () => props.pickedCastEvent,
   async (evt) => {
     if (!evt || !evt.cast?.id) return;
+    const myGen = projectSessionGen;
+    const targetShotId = project.value.shots[evt.shotIdx]?.shot_id || "";
     await refreshCastListOnly();
-    const shot = project.value.shots[evt.shotIdx];
+    if (myGen !== projectSessionGen) return;
+    const shot =
+      (targetShotId
+        ? project.value.shots.find((s) => s.shot_id === targetShotId)
+        : undefined) || project.value.shots[evt.shotIdx];
     if (!shot) return;
+    const resolvedIdx = project.value.shots.indexOf(shot);
     if (evt.cast.category === "scene") {
       shot.scene_cast_id = evt.cast.id;
     } else {
@@ -677,19 +696,102 @@ watch(
         shot.cast_ids = existing;
       }
     }
-    emit("notify", `已将「${evt.cast.name}」绑定到分镜 #${evt.shotIdx + 1}`, "success");
+    emit("notify", `已将「${evt.cast.name}」绑定到分镜 #${(resolvedIdx >= 0 ? resolvedIdx : evt.shotIdx) + 1}`, "success");
   },
 );
+
+const lastCleanProjectFingerprint = ref("");
+
+function summarizeProjectValue(val: unknown): unknown {
+  if (typeof val === "string") {
+    if (val.length <= 128) return val;
+    return `${val.length}:${val.slice(0, 32)}:${val.slice(-24)}`;
+  }
+  if (Array.isArray(val)) {
+    return val.map(summarizeProjectValue);
+  }
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (k === "updated_at" || k === "created_at") continue;
+      out[k] = summarizeProjectValue(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+function computeProjectFingerprint(p: ColabOneAnimeProjectRecord): string {
+  return JSON.stringify(summarizeProjectValue(p));
+}
+
+function markProjectClean() {
+  lastCleanProjectFingerprint.value = computeProjectFingerprint(project.value);
+}
+
+const isDirty = computed(
+  () =>
+    Boolean(lastCleanProjectFingerprint.value) &&
+    computeProjectFingerprint(project.value) !== lastCleanProjectFingerprint.value,
+);
+
+function confirmDiscardIfDirty(actionLabel: string): Promise<boolean> {
+  if (!isDirty.value) return Promise.resolve(true);
+  const confirmFn = (AModal as unknown as { confirm?: (opts: Record<string, unknown>) => void })?.confirm;
+  if (typeof confirmFn !== "function") return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    confirmFn({
+      title: "当前剧集尚未保存",
+      content: `检测到未保存的分镜修改，确定放弃当前修改并${actionLabel}吗？`,
+      okText: "放弃并继续",
+      cancelText: "取消",
+      okButtonProps: { danger: true },
+      zIndex: 1090,
+      onOk: () => resolve(true),
+      onCancel: () => resolve(false),
+    });
+  });
+}
+
+function resetTransientProjectState() {
+  shotBusyMap.value = {};
+  shotAdvancedOpenMap.value = {};
+  editModalOpen.value = false;
+  editModalShotId.value = "";
+  submitInlineNotice.value = null;
+}
+
+async function requestLoadProjectById(
+  id: string,
+  options?: { closeDrawer?: boolean; jumpToShots?: boolean },
+) {
+  if (storyboardBusy.value) return;
+  if (id && id === project.value.id) {
+    if (options?.closeDrawer) projectsDrawerOpen.value = false;
+    return;
+  }
+  if (!(await confirmDiscardIfDirty("切换剧集工程"))) return;
+  await loadProjectById(id, options);
+}
+
+async function requestNewProject(closeDrawer = false) {
+  if (storyboardBusy.value) return;
+  if (!(await confirmDiscardIfDirty("新建空白剧集"))) return;
+  handleNewProject(closeDrawer);
+}
 
 async function loadProjectById(
   id: string,
   options?: { closeDrawer?: boolean; jumpToShots?: boolean },
 ) {
   const reqId = ++loadProjectReqId;
+  projectSessionGen += 1;
+  resetTransientProjectState();
   if (!id) {
     selectedProjectId.value = "";
     project.value = createDefaultProject();
     currentStep.value = "script";
+    markProjectClean();
     if (options?.closeDrawer) projectsDrawerOpen.value = false;
     return;
   }
@@ -704,8 +806,11 @@ async function loadProjectById(
       if (!Array.isArray(p.shots) || p.shots.length === 0) {
         p.shots = [createEmptyShot(0, p.scenes[0].scene_id)];
       }
+      projectSessionGen += 1;
+      resetTransientProjectState();
       project.value = p;
       selectedProjectId.value = p.id;
+      markProjectClean();
       const hasShotContent = p.shots.some((s) =>
         Boolean((s.visual_prompt || "").trim() || s.start_keyframe),
       );
@@ -724,31 +829,41 @@ async function loadProjectById(
 
 function handleNewProject(closeDrawer = false) {
   loadProjectReqId += 1;
+  projectSessionGen += 1;
+  resetTransientProjectState();
   selectedProjectId.value = "";
   project.value = createDefaultProject();
   currentStep.value = "script";
+  markProjectClean();
   if (closeDrawer) {
     projectsDrawerOpen.value = false;
   }
   scrollStoryboardToTop();
 }
 
+// Initialize clean baseline for the initial empty project.
+markProjectClean();
+
 async function handleSaveProject(silent = false): Promise<ColabOneAnimeProjectRecord | null> {
+  const myGen = projectSessionGen;
   savingProject.value = true;
   try {
     const res = await colabOneSaveAnimeProject(project.value);
     if (Array.isArray(res?.items)) {
       projectList.value = res.items;
     }
+    if (myGen !== projectSessionGen) return null;
     if (res?.project) {
       project.value = res.project;
       selectedProjectId.value = res.project.id;
     }
+    markProjectClean();
     if (!silent) {
       emit("notify", `已保存剧集「${project.value.title}」`, "success");
     }
     return project.value;
   } catch (err) {
+    if (myGen !== projectSessionGen) return null;
     emit("notify", err instanceof Error ? err.message : "保存剧集失败", "error");
     return null;
   } finally {
@@ -823,6 +938,7 @@ async function handleDirectorBreakdown() {
     emit("notify", "请先输入故事梗概，或点选上方一条「示例故事灵感」试试！", "warning");
     return;
   }
+  const myGen = projectSessionGen;
   directorLoading.value = true;
   try {
     const res = await colabOneAnimeDirectorBreakdown({
@@ -838,6 +954,7 @@ async function handleDirectorBreakdown() {
         appearance_prompt_zh: c.appearance_prompt_zh || "",
       })),
     });
+    if (myGen !== projectSessionGen) return;
     if (res?.title) {
       project.value.title = res.title;
     }
@@ -903,6 +1020,7 @@ async function handleDirectorBreakdown() {
       "success",
     );
   } catch (err) {
+    if (myGen !== projectSessionGen) return;
     emit(
       "notify",
       err instanceof Error ? err.message : "AI 导演拆解剧本失败",
@@ -997,23 +1115,35 @@ function ensureKeyframeEngineReady(): boolean {
   return true;
 }
 
+function findShotByIdOrIndex(shotRef: string | number): ColabOneAnimeShotSpec | undefined {
+  if (typeof shotRef === "string") {
+    return project.value.shots.find((s) => s.shot_id === shotRef);
+  }
+  return project.value.shots[shotRef];
+}
+
 async function handleGenerateShotKeyframe(
-  shotIdx: number,
+  shotRef: number | string,
   slot: "start" | "end" = "start",
 ): Promise<boolean> {
   if (!ensureKeyframeEngineReady()) return false;
-  const shot = project.value.shots[shotIdx];
+  const shot = findShotByIdOrIndex(shotRef);
   if (!shot) return false;
+  const shotId = shot.shot_id;
   const prompt = (shot.visual_prompt || shot.title || "").trim();
   if (!prompt) {
     emit("notify", "请先填写该镜头的画面描述", "warning");
     return false;
   }
-  shotBusyMap.value = { ...shotBusyMap.value, [shot.shot_id]: true };
+  const myGen = projectSessionGen;
+  shotBusyMap.value = { ...shotBusyMap.value, [shotId]: true };
   try {
     const refs = await collectCastReferenceDataUrls(shot);
+    if (myGen !== projectSessionGen) return false;
+    const liveShotBeforeGen = project.value.shots.find((s) => s.shot_id === shotId);
+    if (!liveShotBeforeGen) return false;
     const res = await colabOneGenerateAnimeKeyframe({
-      shot_id: shot.shot_id,
+      shot_id: shotId,
       engine: project.value.keyframe_engine || "qwen21",
       anime_style: project.value.anime_style,
       aspect_ratio: project.value.aspect_ratio,
@@ -1023,71 +1153,86 @@ async function handleGenerateShotKeyframe(
           ? `${prompt}, final ending pose after action completes`
           : prompt,
       reference_images:
-        slot === "end" && shot.start_keyframe
-          ? [shot.start_keyframe, ...refs].slice(0, 10)
+        slot === "end" && liveShotBeforeGen.start_keyframe
+          ? [liveShotBeforeGen.start_keyframe, ...refs].slice(0, 10)
           : refs,
-      seed: slot === "end" ? (shot.seed || 202601) + 99 : shot.seed || 202601,
+      seed: slot === "end" ? (liveShotBeforeGen.seed || 202601) + 99 : liveShotBeforeGen.seed || 202601,
     });
+    if (myGen !== projectSessionGen) return false;
+    const liveShotAfterGen = project.value.shots.find((s) => s.shot_id === shotId);
+    if (!liveShotAfterGen) return false;
     if (res?.data_url) {
       if (slot === "end") {
-        shot.end_keyframe = res.data_url;
+        liveShotAfterGen.end_keyframe = res.data_url;
       } else {
-        shot.start_keyframe = res.data_url;
+        liveShotAfterGen.start_keyframe = res.data_url;
       }
-      emit("notify", `分镜 ${shot.shot_id} 关键帧已生成`, "success");
+      emit("notify", `分镜 ${shotId} 关键帧已生成`, "success");
       return true;
     }
     return false;
   } catch (err) {
+    if (myGen !== projectSessionGen) return false;
     emit(
       "notify",
-      err instanceof Error ? err.message : `分镜 ${shot.shot_id} 关键帧生成失败`,
+      err instanceof Error ? err.message : `分镜 ${shotId} 关键帧生成失败`,
       "error",
     );
     return false;
   } finally {
-    shotBusyMap.value = { ...shotBusyMap.value, [shot.shot_id]: false };
+    if (myGen === projectSessionGen) {
+      shotBusyMap.value = { ...shotBusyMap.value, [shotId]: false };
+    }
   }
 }
 
 async function handleBatchGenerateMissingKeyframes() {
-  if (!ensureKeyframeEngineReady()) return;
-  const targets = project.value.shots
-    .map((s, idx) => ({ s, idx }))
-    .filter(({ s }) => !s.start_keyframe && (s.visual_prompt || "").trim());
-  if (!targets.length) {
+  if (storyboardBusy.value || !ensureKeyframeEngineReady()) return;
+  const targetShotIds = project.value.shots
+    .filter((s) => !s.start_keyframe && (s.visual_prompt || "").trim())
+    .map((s) => s.shot_id);
+  if (!targetShotIds.length) {
     emit("notify", "所有分镜已有关键帧（或缺少画面描述）", "info");
     return;
   }
+  const myGen = projectSessionGen;
   batchKfLoading.value = true;
   let succeeded = 0;
   try {
-    for (const { idx } of targets) {
-      if (await handleGenerateShotKeyframe(idx, "start")) {
+    for (const shotId of targetShotIds) {
+      if (myGen !== projectSessionGen) break;
+      if (await handleGenerateShotKeyframe(shotId, "start")) {
         succeeded += 1;
       }
     }
-    if (succeeded === targets.length) {
+    if (myGen !== projectSessionGen) return;
+    if (succeeded === targetShotIds.length) {
       emit("notify", `已完成 ${succeeded} 个分镜的关键帧批量生成`, "success");
     } else if (succeeded > 0) {
-      emit("notify", `已完成 ${succeeded}/${targets.length} 个分镜关键帧生成`, "warning");
+      emit("notify", `已完成 ${succeeded}/${targetShotIds.length} 个分镜关键帧生成`, "warning");
     }
   } finally {
     batchKfLoading.value = false;
   }
 }
 
-async function openSurgicalEditModal(shotIdx: number, slot: "start" | "end") {
-  const shot = project.value.shots[shotIdx];
+async function openSurgicalEditModal(shotRef: number | string, slot: "start" | "end") {
+  const shot = findShotByIdOrIndex(shotRef);
   if (!shot || !shot.start_keyframe) {
     emit("notify", "请先生成或上传该镜头的首帧关键帧后再进行局部精修", "warning");
     return;
   }
-  editModalShotIdx.value = shotIdx;
+  const myGen = projectSessionGen;
+  const shotId = shot.shot_id;
+  const refs = (await collectCastReferenceDataUrls(shot)).slice(0, 2);
+  if (myGen !== projectSessionGen) return;
+  const liveShot = project.value.shots.find((s) => s.shot_id === shotId);
+  if (!liveShot || !liveShot.start_keyframe) return;
+  editModalShotId.value = shotId;
   editModalTargetSlot.value = slot;
   editModalSourceImage.value =
-    slot === "end" && shot.end_keyframe ? shot.end_keyframe : shot.start_keyframe;
-  editModalRefs.value = (await collectCastReferenceDataUrls(shot)).slice(0, 2);
+    slot === "end" && liveShot.end_keyframe ? liveShot.end_keyframe : liveShot.start_keyframe;
+  editModalRefs.value = refs;
   editModalInitialInstruction.value =
     slot === "end"
       ? "保持同一角色与背景，将角色姿势调整为挥剑完成后的收势动作，飘落花瓣与动态风效"
@@ -1096,8 +1241,9 @@ async function openSurgicalEditModal(shotIdx: number, slot: "start" | "end") {
 }
 
 function handleApplyEditedKeyframe(dataUrl: string) {
-  const shot = project.value.shots[editModalShotIdx.value];
-  if (!shot || !dataUrl) return;
+  if (!editModalShotId.value || !dataUrl) return;
+  const shot = project.value.shots.find((s) => s.shot_id === editModalShotId.value);
+  if (!shot) return;
   if (editModalTargetSlot.value === "end") {
     shot.end_keyframe = dataUrl;
   } else {
@@ -1107,6 +1253,7 @@ function handleApplyEditedKeyframe(dataUrl: string) {
 }
 
 function addShot() {
+  if (storyboardBusy.value) return;
   if (project.value.shots.length >= 64) {
     emit("notify", "单个剧集最多支持 64 个分镜", "warning");
     return;
@@ -1117,6 +1264,7 @@ function addShot() {
 }
 
 function duplicateShot(idx: number) {
+  if (storyboardBusy.value) return;
   if (project.value.shots.length >= 64) {
     emit("notify", "单个剧集最多支持 64 个分镜", "warning");
     return;
@@ -1131,6 +1279,7 @@ function duplicateShot(idx: number) {
 }
 
 function moveShot(idx: number, delta: -1 | 1) {
+  if (storyboardBusy.value) return;
   const next = idx + delta;
   if (next < 0 || next >= project.value.shots.length) return;
   const [item] = project.value.shots.splice(idx, 1);
@@ -1138,6 +1287,7 @@ function moveShot(idx: number, delta: -1 | 1) {
 }
 
 function removeShot(idx: number) {
+  if (storyboardBusy.value) return;
   if (project.value.shots.length <= 1) {
     emit("notify", "剧集至少需要保留 1 个分镜", "warning");
     return;
@@ -1201,7 +1351,9 @@ function readFileAsDataUrl(file: File): Promise<string> {
 }
 
 function triggerKeyframeUpload(shotIdx: number, slot: "start" | "end") {
-  kfUploadTarget.value = { shotIdx, slot };
+  const shotId = project.value.shots[shotIdx]?.shot_id || "";
+  if (!shotId) return;
+  kfUploadTarget.value = { shotId, slot, gen: projectSessionGen };
   kfUploadInputRef.value?.click();
 }
 
@@ -1214,7 +1366,8 @@ async function onKeyframeUploadChange(evt: Event) {
   if (!file || !target) return;
   try {
     const url = await readFileAsDataUrl(file);
-    const shot = project.value.shots[target.shotIdx];
+    if (target.gen !== projectSessionGen) return;
+    const shot = project.value.shots.find((s) => s.shot_id === target.shotId);
     if (shot) {
       if (target.slot === "end") {
         shot.end_keyframe = url;
@@ -1231,9 +1384,12 @@ async function onCustomBgmUploadChange(evt: Event) {
   const input = evt.target as HTMLInputElement;
   const file = input.files?.[0];
   input.value = "";
+  const myGen = projectSessionGen;
   if (!file || !project.value.scenes[0]) return;
   try {
-    project.value.scenes[0].bgm_audio = await readFileAsDataUrl(file);
+    const dataUrl = await readFileAsDataUrl(file);
+    if (myGen !== projectSessionGen || !project.value.scenes[0]) return;
+    project.value.scenes[0].bgm_audio = dataUrl;
     project.value.scenes[0].bgm_filename = file.name;
     project.value.scenes[0].bgm_mode = "custom_audio";
   } catch (err) {
@@ -1242,7 +1398,9 @@ async function onCustomBgmUploadChange(evt: Event) {
 }
 
 function triggerSfxUpload(shotIdx: number) {
-  sfxUploadShotIdx.value = shotIdx;
+  const shotId = project.value.shots[shotIdx]?.shot_id || "";
+  if (!shotId) return;
+  sfxUploadTarget.value = { shotId, gen: projectSessionGen };
   sfxUploadInputRef.value?.click();
 }
 
@@ -1250,11 +1408,15 @@ async function onCustomSfxUploadChange(evt: Event) {
   const input = evt.target as HTMLInputElement;
   const file = input.files?.[0];
   input.value = "";
-  const shot = project.value.shots[sfxUploadShotIdx.value];
-  sfxUploadShotIdx.value = -1;
-  if (!file || !shot) return;
+  const target = sfxUploadTarget.value;
+  sfxUploadTarget.value = null;
+  if (!file || !target) return;
   try {
-    shot.custom_sfx_audio = await readFileAsDataUrl(file);
+    const dataUrl = await readFileAsDataUrl(file);
+    if (target.gen !== projectSessionGen) return;
+    const shot = project.value.shots.find((s) => s.shot_id === target.shotId);
+    if (!shot) return;
+    shot.custom_sfx_audio = dataUrl;
     shot.custom_sfx_filename = file.name;
   } catch (err) {
     emit("notify", err instanceof Error ? err.message : "读取自定义音效失败", "error");
@@ -1298,13 +1460,24 @@ async function handleClearSelectedCache() {
 }
 
 async function handleSyncAndRenderEpisode() {
+  if (submitting.value) return;
   if (!project.value.shots.length) {
     emit("notify", "请至少添加 1 个分镜", "warning");
     return;
   }
+  const myGen = projectSessionGen;
+  submitInlineNotice.value = null;
   submitting.value = true;
   try {
     const saved = await handleSaveProject(true);
+    if (myGen !== projectSessionGen) return;
+    if (!canUseGpu.value) {
+      const msg =
+        "整集分镜已自动保存，但远端 Colab GPU 尚未就绪。请先启动 GPU 实例，再点击「同步分镜并一键渲染整集」。";
+      submitInlineNotice.value = { tone: "warning", text: msg };
+      emit("notify", msg, "warning");
+      return;
+    }
     const baseProj = saved || project.value;
 
     const rawScenes =
@@ -1487,9 +1660,11 @@ async function handleSyncAndRenderEpisode() {
       shots: hydratedShots,
     };
 
+    if (myGen !== projectSessionGen) return;
     emit("submit-episode", episodePayload);
     emit("update:open", false);
   } catch (err) {
+    if (myGen !== projectSessionGen) return;
     emit("notify", err instanceof Error ? err.message : "同步剧集分镜失败", "error");
   } finally {
     submitting.value = false;
@@ -1566,10 +1741,20 @@ async function handleSyncAndRenderEpisode() {
       <ColabOneWizardStepper
         :steps="wizardSteps"
         :active-id="activeStepId"
-        aria-label="动漫分镜制作步骤"
         test-id="anime-sb-stepper"
         step-test-id-prefix="anime-sb-step"
         @select="goToStep"
+      />
+
+      <AAlert
+        v-if="submitInlineNotice"
+        :type="submitInlineNotice.tone"
+        show-icon
+        closable
+        :message="submitInlineNotice.text"
+        style="margin: 8px 16px 0"
+        data-testid="storyboard-submit-inline-notice"
+        @close="submitInlineNotice = null"
       />
 
       <!-- Scrollable Region on Mobile (Episode Context Bar + Step Content); Desktop keeps Bar Fixed -->
@@ -1602,8 +1787,9 @@ async function handleSyncAndRenderEpisode() {
             size="small"
             type="primary"
             ghost
+            :disabled="storyboardBusy"
             data-testid="storyboard-new-project-btn"
-            @click="handleNewProject(false)"
+            @click="requestNewProject(false)"
           >
             <template #icon><PhPlus :size="13" /></template>
             {{ t("anime.projectNewBtn") }}
@@ -1615,11 +1801,13 @@ async function handleSyncAndRenderEpisode() {
             cancel-text="取消"
             :ok-button-props="{ danger: true }"
             :overlay-style="{ zIndex: 1072 }"
+            :disabled="storyboardBusy"
             @confirm="handleNewProject(false)"
           >
             <AButton
               size="small"
               type="text"
+              :disabled="storyboardBusy"
               data-testid="storyboard-reset-draft-btn"
             >
               <template #icon><PhArrowCounterClockwise :size="13" /></template>
@@ -1633,9 +1821,10 @@ async function handleSyncAndRenderEpisode() {
             cancel-text="取消"
             :ok-button-props="{ danger: true }"
             :overlay-style="{ zIndex: 1072 }"
+            :disabled="storyboardBusy"
             @confirm="handleDeleteCurrentProject"
           >
-            <AButton size="small" danger type="text" title="删除当前剧集">
+            <AButton size="small" danger type="text" title="删除当前剧集" :disabled="storyboardBusy">
               <template #icon><PhTrash :size="13" /></template>
             </AButton>
           </APopconfirm>
@@ -2049,12 +2238,13 @@ async function handleSyncAndRenderEpisode() {
             <AButton
               size="small"
               :loading="batchKfLoading"
+              :disabled="storyboardBusy && !batchKfLoading"
               @click="handleBatchGenerateMissingKeyframes"
             >
               <template #icon><PhImage :size="14" /></template>
               {{ t("anime.batchKeyframeBtn") }}
             </AButton>
-            <AButton size="small" type="primary" ghost @click="addShot">
+            <AButton size="small" type="primary" ghost :disabled="storyboardBusy" @click="addShot">
               <template #icon><PhPlus :size="14" /></template>
               {{ t("anime.addShotBtn") }}
             </AButton>
@@ -2078,7 +2268,7 @@ async function handleSyncAndRenderEpisode() {
                   <AButton
                     size="small"
                     type="text"
-                    :disabled="sIdx === 0"
+                    :disabled="sIdx === 0 || storyboardBusy"
                     @click="moveShot(sIdx, -1)"
                   >
                     <template #icon><PhArrowUp :size="12" /></template>
@@ -2086,7 +2276,7 @@ async function handleSyncAndRenderEpisode() {
                   <AButton
                     size="small"
                     type="text"
-                    :disabled="sIdx === project.shots.length - 1"
+                    :disabled="sIdx === project.shots.length - 1 || storyboardBusy"
                     @click="moveShot(sIdx, 1)"
                   >
                     <template #icon><PhArrowDown :size="12" /></template>
@@ -2094,6 +2284,7 @@ async function handleSyncAndRenderEpisode() {
                   <AButton
                     size="small"
                     type="text"
+                    :disabled="storyboardBusy"
                     @click="duplicateShot(sIdx)"
                   >
                     <template #icon><PhCopy :size="12" /></template>
@@ -2102,6 +2293,7 @@ async function handleSyncAndRenderEpisode() {
                     size="small"
                     type="text"
                     danger
+                    :disabled="storyboardBusy"
                     @click="removeShot(sIdx)"
                   >
                     <template #icon><PhTrash :size="12" /></template>
@@ -2809,8 +3001,9 @@ async function handleSyncAndRenderEpisode() {
           size="small"
           type="primary"
           ghost
+          :disabled="storyboardBusy"
           data-testid="storyboard-drawer-new-btn"
-          @click="handleNewProject(true)"
+          @click="requestNewProject(true)"
         >
           <template #icon><PhPlus :size="13" /></template>
           {{ t("anime.projectNewBtn") }}
@@ -2850,7 +3043,7 @@ async function handleSyncAndRenderEpisode() {
             class="co-sb-drawer-card"
             :class="{ 'is-active': p.id === project.id }"
             :data-testid="`storyboard-project-item-${p.id}`"
-            @click="loadProjectById(p.id, { closeDrawer: true, jumpToShots: true })"
+            @click="requestLoadProjectById(p.id, { closeDrawer: true, jumpToShots: true })"
           >
             <div class="co-sb-drawer-card-head">
               <strong class="co-sb-drawer-card-title" :title="p.title">
@@ -2913,7 +3106,7 @@ async function handleSyncAndRenderEpisode() {
       :anime-style="project.anime_style"
       :aspect-ratio="project.aspect_ratio"
       :precision-mode="project.precision_mode"
-      :shot-id="project.shots[editModalShotIdx]?.shot_id || 'shot'"
+      :shot-id="editModalShotId || 'shot'"
       :reference-images="editModalRefs"
       :target-kind="editModalTargetSlot === 'end' ? 'endframe' : 'keyframe'"
       :initial-instruction="editModalInitialInstruction"

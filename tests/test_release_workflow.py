@@ -62,8 +62,14 @@ def test_release_workflow_triggers_only_on_version_tags_and_manual_dispatch():
     assert "uses: ./.github/workflows/ci.yml" in workflow
     assert "needs: [release-metadata, build]" in workflow
     assert "SHA256SUMS.txt" in workflow
-    assert "gh release create" in workflow
-    assert "gh release upload" in workflow
+    assert "check_release_exists()" in workflow
+    assert "create_draft_once()" in workflow
+    assert 'gh release create "${RELEASE_TAG}" "${create_args[@]}"' in workflow
+    assert 'gh release create "${RELEASE_TAG}" "${primary_assets[@]}"' not in workflow
+    assert 'retry_gh gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft' in workflow
+    assert 'retry_gh gh release view "${RELEASE_TAG}" --json assets --jq \'.assets[].name\'' in workflow
+    assert 'retry_gh gh release upload "${RELEASE_TAG}" --clobber "${primary_assets[@]}"' in workflow
+    assert 'retry_gh gh release upload "${RELEASE_TAG}" --clobber "${manifest_assets[@]}"' in workflow
     assert "gh release edit" in workflow
     assert "MYGO_UPDATER_PRIVATE_KEY" in workflow
     assert "tools/release_update_manifest.py" in workflow

@@ -605,3 +605,67 @@ func TestShareHostAPIKeyAuthorizationZeroLeakAndOverride(t *testing.T) {
 		}
 	}
 }
+
+func TestShareCleanupRemovesAnimeCastAndAnimeProjectsIsolatedFromHost(t *testing.T) {
+	ctx := context.Background()
+	ctrl, _, _ := newLiveStudioTestController(t, nil)
+
+	// Seed host and share anime cast + anime projects.
+	if _, err := ctrl.Command(ctx, "anime.cast.save", map[string]any{
+		"id":    "host_hero",
+		"kind":  "character",
+		"name":  "宿主主角",
+		"views": []any{map[string]any{"role": "front", "data_url": makeTinyTestPNGDataURL()}},
+	}); err != nil {
+		t.Fatalf("host anime.cast.save failed: %v", err)
+	}
+	if _, err := ctrl.Command(ctx, "anime.cast.save", map[string]any{
+		"_share_id": testShareIDA,
+		"id":        "guest_hero",
+		"kind":      "character",
+		"name":      "访客主角",
+		"views":     []any{map[string]any{"role": "front", "data_url": makeTinyTestPNGDataURL()}},
+	}); err != nil {
+		t.Fatalf("share anime.cast.save failed: %v", err)
+	}
+	if _, err := ctrl.Command(ctx, "anime.projects.save", map[string]any{
+		"project": map[string]any{"id": "host_ep01", "title": "宿主漫剧"},
+	}); err != nil {
+		t.Fatalf("host anime.projects.save failed: %v", err)
+	}
+	if _, err := ctrl.Command(ctx, "anime.projects.save", map[string]any{
+		"_share_id": testShareIDA,
+		"project":   map[string]any{"id": "guest_ep01", "title": "访客漫剧"},
+	}); err != nil {
+		t.Fatalf("share anime.projects.save failed: %v", err)
+	}
+
+	shareCastDir := ctrl.animeCastDirForScope(testShareIDA)
+	shareProjDir := ctrl.animeProjectsDirForScope(testShareIDA)
+	if _, err := os.Stat(shareCastDir); err != nil {
+		t.Fatalf("expected share anime cast dir to exist: %v", err)
+	}
+	if _, err := os.Stat(shareProjDir); err != nil {
+		t.Fatalf("expected share anime projects dir to exist: %v", err)
+	}
+
+	if _, err := ctrl.Command(ctx, "share.cleanup", map[string]any{"_share_id": testShareIDA}); err != nil {
+		t.Fatalf("share.cleanup failed: %v", err)
+	}
+	if _, err := os.Stat(shareCastDir); !os.IsNotExist(err) {
+		t.Fatalf("expected share anime cast dir removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(shareProjDir); !os.IsNotExist(err) {
+		t.Fatalf("expected share anime projects dir removed, stat err=%v", err)
+	}
+
+	// Host cast and projects remain untouched.
+	hostCastRes, err := ctrl.Command(ctx, "anime.cast.list", map[string]any{})
+	if err != nil || len(asAnySlice(asMap(hostCastRes)["items"])) != 1 {
+		t.Fatalf("host anime cast affected by share cleanup: err=%v res=%#v", err, hostCastRes)
+	}
+	hostProjRes, err := ctrl.Command(ctx, "anime.projects.list", map[string]any{})
+	if err != nil || len(asAnySlice(asMap(hostProjRes)["projects"])) != 1 {
+		t.Fatalf("host anime projects affected by share cleanup: err=%v res=%#v", err, hostProjRes)
+	}
+}

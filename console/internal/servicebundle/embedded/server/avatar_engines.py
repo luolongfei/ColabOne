@@ -4270,6 +4270,29 @@ class ColabOneAvatarEngineManager:
                     shutil.rmtree(target, ignore_errors=True)
                 elif target.is_file():
                     target.unlink(missing_ok=True)
+                    if target.parent == seedvr2_dir:
+                        marker_path = seedvr2_dir / ".colabone-weights.json"
+                        if marker_path.is_file() and not marker_path.is_symlink():
+                            try:
+                                marker_data = json.loads(
+                                    marker_path.read_text(encoding="utf-8")
+                                )
+                                if isinstance(marker_data, dict):
+                                    rel_name = target.name
+                                    file_sizes = marker_data.get("file_sizes")
+                                    if isinstance(file_sizes, dict):
+                                        file_sizes.pop(rel_name, None)
+                                    dl_patterns = marker_data.get("downloaded_patterns")
+                                    if isinstance(dl_patterns, list):
+                                        marker_data["downloaded_patterns"] = [
+                                            p
+                                            for p in dl_patterns
+                                            if str(p).strip() != rel_name
+                                        ]
+                                    marker_data["updated_at"] = time.time()
+                                    atomic_json(marker_path, marker_data)
+                            except (OSError, ValueError):
+                                pass
                 evicted = True
             except OSError:
                 continue

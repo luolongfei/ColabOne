@@ -245,6 +245,28 @@ export type {
 export type ColabOneCloseBehavior = "ask" | "quit" | "background";
 export type ColabOneCloseAction = "quit" | "background" | "release_and_quit";
 
+export function parseColabOneJson<T>(raw: string, context: string): T {
+  const text = typeof raw === "string" ? raw : String(raw ?? "");
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error(`Empty response from ${context}`);
+  }
+  if (
+    /^<!doctype\s+html\b/i.test(trimmed) ||
+    /^<html[\s>]/i.test(trimmed) ||
+    trimmed.startsWith("<")
+  ) {
+    throw new Error(
+      `Unexpected HTML response from ${context}; check reverse proxy or sign-in status`,
+    );
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(`Invalid JSON response from ${context}`);
+  }
+}
+
 export async function colabOneSnapshotRaw(): Promise<string> {
   if (!isColabOneDesktopRuntime()) {
     if (isColabOneWorkflowShareActive()) {
@@ -256,22 +278,33 @@ export async function colabOneSnapshotRaw(): Promise<string> {
 }
 
 export async function colabOneSnapshot(): Promise<ColabOneSnapshot> {
-  return JSON.parse(await colabOneSnapshotRaw());
+  return parseColabOneJson<ColabOneSnapshot>(
+    await colabOneSnapshotRaw(),
+    "snapshot",
+  );
 }
 
 export async function colabOneCommand<T = any>(
   action: string,
   payload: Record<string, unknown> = {},
 ): Promise<T> {
+  const context = action ? `command "${action}"` : "command";
   if (!isColabOneDesktopRuntime()) {
     if (isColabOneWorkflowShareActive()) {
-      return JSON.parse(
+      return parseColabOneJson<T>(
         await colabOneWorkflowShareCommandRaw(action, payload),
-      ) as T;
+        context,
+      );
     }
-    return JSON.parse(await colabOneWebCommandRaw(action, payload)) as T;
+    return parseColabOneJson<T>(
+      await colabOneWebCommandRaw(action, payload),
+      context,
+    );
   }
-  return JSON.parse(await ColabOneDesktop.command({ action, payload })) as T;
+  return parseColabOneJson<T>(
+    await ColabOneDesktop.command({ action, payload }),
+    context,
+  );
 }
 
 export async function colabOneOpenURL(url: string): Promise<void> {

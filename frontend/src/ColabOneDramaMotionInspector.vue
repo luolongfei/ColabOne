@@ -42,32 +42,64 @@ const targets = computed(() => {
   }));
 });
 
-function capture() {
+let seekTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearSeekTimer() {
+  if (seekTimer !== null) {
+    clearTimeout(seekTimer);
+    seekTimer = null;
+  }
+}
+
+function drawFrame(force = false) {
   const clip = props.video;
-  if (
-    clip.seeking ||
-    clip.readyState < 2 ||
-    Math.abs(clip.currentTime - time.value) > 0.08
-  )
-    return;
+  if (clip.seeking || clip.readyState < 2) return;
+  if (!force && Math.abs(clip.currentTime - time.value) > 0.08) return;
   const el = canvas.value;
   const ctx = el?.getContext("2d", { alpha: false });
   if (!el || !ctx) {
+    clearSeekTimer();
     failed.value = true;
     return;
   }
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(clip, 0, 0, el.width, el.height);
+  clearSeekTimer();
+  failed.value = false;
   ready.value = true;
+}
+function onSeeked() {
+  drawFrame(true);
+}
+function onLoadedData() {
+  drawFrame(false);
+}
+function onVideoError() {
+  clearSeekTimer();
+  ready.value = false;
+  failed.value = true;
 }
 function seek(index: number) {
   const clip = props.video;
   clip.pause();
+  clearSeekTimer();
   selected.value = Math.min(count.value - 1, Math.max(0, index));
   ready.value = false;
-  if (!clip.seeking && Math.abs(clip.currentTime - time.value) < 0.0001)
-    capture();
-  else clip.currentTime = time.value;
+  failed.value = false;
+  if (!clip.seeking && clip.readyState >= 2 && Math.abs(clip.currentTime - time.value) < 0.0001) {
+    drawFrame(true);
+    return;
+  }
+  clip.currentTime = time.value;
+  seekTimer = setTimeout(() => {
+    seekTimer = null;
+    if (ready.value) return;
+    if (clip.readyState >= 2 && !clip.seeking) {
+      drawFrame(true);
+    } else {
+      failed.value = true;
+    }
+  }, 2500);
 }
 function magnify(event: MouseEvent) {
   const rect = canvas.value?.getBoundingClientRect();
@@ -86,13 +118,16 @@ const transform = computed(() => {
   return { transform: "translate(" + x + "%, " + y + "%) scale(" + z + ")" };
 });
 onMounted(() => {
-  props.video.addEventListener("seeked", capture);
-  props.video.addEventListener("loadeddata", capture);
+  props.video.addEventListener("seeked", onSeeked);
+  props.video.addEventListener("loadeddata", onLoadedData);
+  props.video.addEventListener("error", onVideoError);
   seek(0);
 });
 onUnmounted(() => {
-  props.video.removeEventListener("seeked", capture);
-  props.video.removeEventListener("loadeddata", capture);
+  clearSeekTimer();
+  props.video.removeEventListener("seeked", onSeeked);
+  props.video.removeEventListener("loadeddata", onLoadedData);
+  props.video.removeEventListener("error", onVideoError);
 });
 </script>
 

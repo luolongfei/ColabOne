@@ -680,4 +680,98 @@ describe("multi-instance monitor fallback & labels", () => {
       "gpu-g4-…6byhtt",
     );
   });
+
+  it("tracks sampleCount accurately including 0% samples and replaces client-clocked fallback points when serverHistory arrives", () => {
+    const tracker = new ColabOneTelemetryTracker();
+    const stopped = tracker.pushSnapshot({ state: "stopped" }, 1000);
+    expect(stopped.sampleCount).toBe(0);
+
+    // Client clock ahead of server clock (e.g. client=5000, server=100)
+    const fallback = tracker.pushSnapshot(
+      {
+        id: "ep-skew",
+        state: "ready",
+        gpu: { name: "Tesla T4", total_mib: 15360, used_mib: 0 },
+      },
+      5000,
+    );
+    expect(fallback.sampleCount).toBe(1);
+    expect(fallback.sampleTick).toBe(1);
+
+    // Server history arrives with earlier timestamps (t=100, t=102) including 0% CPU
+    const withServer = tracker.pushSnapshot(
+      {
+        id: "ep-skew",
+        state: "ready",
+        resources: {
+          cpu: { cores: 4, percent: 0 },
+          memory: {
+            total_bytes: 16 * GB,
+            used_bytes: 4 * GB,
+            available_bytes: 12 * GB,
+            percent: 25,
+          },
+          history: [
+            {
+              t: 100,
+              vram_pct: 0,
+              gpu_util: 0,
+              ram_pct: 25,
+              cpu_pct: 0,
+              disk_pct: 20,
+              disk_read_bps: 0,
+              disk_write_bps: 0,
+            },
+            {
+              t: 102,
+              vram_pct: 0,
+              gpu_util: 0,
+              ram_pct: 25,
+              cpu_pct: 100,
+              disk_pct: 20,
+              disk_read_bps: 0,
+              disk_write_bps: 0,
+            },
+          ],
+        },
+      },
+      5001,
+    );
+    expect(withServer.sampleCount).toBe(2);
+    expect(withServer.sampleTick).toBe(2);
+    expect(withServer.cpuSeries.slice(-2)).toEqual([0, 100]);
+
+    // Subsequent server timestamp t=104 must NOT be stalled by the earlier client t=5000 point
+    const nextServer = tracker.pushSnapshot(
+      {
+        id: "ep-skew",
+        state: "ready",
+        resources: {
+          cpu: { cores: 4, percent: 0 },
+          memory: {
+            total_bytes: 16 * GB,
+            used_bytes: 4 * GB,
+            available_bytes: 12 * GB,
+            percent: 25,
+          },
+          history: [
+            {
+              t: 104,
+              vram_pct: 0,
+              gpu_util: 0,
+              ram_pct: 25,
+              cpu_pct: 0,
+              disk_pct: 20,
+              disk_read_bps: 0,
+              disk_write_bps: 0,
+            },
+          ],
+        },
+      },
+      5002,
+    );
+    expect(nextServer.sampleCount).toBe(3);
+    expect(nextServer.sampleTick).toBe(3);
+    expect(nextServer.cpuSeries.slice(-3)).toEqual([0, 100, 0]);
+  });
 });

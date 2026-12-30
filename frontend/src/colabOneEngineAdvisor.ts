@@ -114,6 +114,7 @@ export interface ColabOneEngineRecommendation {
     is_ple_hybrid: boolean;
     is_exl3: boolean;
     has_native_mtp: boolean;
+    has_dflash2_drafter: boolean;
     quantization: string;
     table_kind: "engram" | "ple" | "";
     primary_mib: number;
@@ -655,16 +656,20 @@ function computeMaxZeroEvictionCtx(
   usableVramMib: number,
   primaryMib: number,
   drafterVramMib: number,
-  kvMode: string,
+  kvModeOrResolver: string | ((stepCtx: number) => string),
 ): number {
   if (usableVramMib <= 0 || primaryMib <= 0) return 0;
   const freeForKv = usableVramMib - primaryMib - drafterVramMib - 768;
   if (freeForKv <= 0) return 0;
   let best = 0;
   for (const step of STANDARD_CTX_LADDER) {
+    const kvMode =
+      typeof kvModeOrResolver === "function"
+        ? kvModeOrResolver(step)
+        : kvModeOrResolver;
     if (estimateKvMib(profile, step, kvMode) <= freeForKv) {
       best = step;
-    } else {
+    } else if (typeof kvModeOrResolver !== "function") {
       break;
     }
   }
@@ -1010,19 +1015,21 @@ export function recommendColabOneInferencePlan(
       : inferDefaultHostRamAvailMib(vramTotalMib);
   const usableVramMib = vramFreeMib > 0 ? Math.max(0, vramFreeMib - 512) : 0;
   const seppiaInitKvMode =
-    reqKv === "bf16" ||
-    reqKv === "q8_0" ||
-    reqKv === "seal4" ||
-    reqKv === "seal3" ||
-    reqKv === "seal2"
-      ? reqKv
-      : ctx > 524288
-        ? "seal2"
-        : ctx > 262144
-          ? "seal3"
-          : primaryMib + 1536 > usableVramMib
-            ? "seal4"
-            : "q8_0";
+    reqKv === "q4_0"
+      ? "seal4"
+      : reqKv === "bf16" ||
+          reqKv === "q8_0" ||
+          reqKv === "seal4" ||
+          reqKv === "seal3" ||
+          reqKv === "seal2"
+        ? reqKv
+        : ctx > 524288
+          ? "seal2"
+          : ctx > 262144
+            ? "seal3"
+            : primaryMib + 1536 > usableVramMib
+              ? "seal4"
+              : "q8_0";
   const seppiaInitKvMib = estimateKvMib(profile, Math.min(ctx, 16384), seppiaInitKvMode);
   const seppiaMoeRatio = profile.is_moe ? 0.88 : 0;
   const moeTotalMib = primaryMib * seppiaMoeRatio;
@@ -1320,6 +1327,9 @@ export function recommendColabOneInferencePlan(
 
   const resolveKvForCtx = (targetCtx: number): Exclude<ColabOneKvCacheChoice, "auto"> => {
     if (reqKv !== "auto") {
+      if (effectiveEngine === "seppia" && reqKv === "q4_0") {
+        return "seal4";
+      }
       if (
         (effectiveEngine === "llama_cpp" || effectiveEngine === "strata") &&
         (reqKv === "seal4" || reqKv === "seal3" || reqKv === "seal2")
@@ -1530,7 +1540,7 @@ export function recommendColabOneInferencePlan(
     usableVramMib,
     primaryMib,
     drafterVramMib,
-    effectiveKv,
+    resolveKvForCtx,
   );
 
   let recommendedCtx = 8192;
@@ -2104,6 +2114,7 @@ export function recommendColabOneInferencePlan(
       is_ple_hybrid: profile.is_ple_hybrid,
       is_exl3: isExl3,
       has_native_mtp: profile.has_native_mtp,
+      has_dflash2_drafter: Boolean(profile.dflash2_drafter_id),
       quantization: profile.quantization,
       table_kind: profile.table_kind,
       primary_mib: Math.round(primaryMib * 10) / 10,

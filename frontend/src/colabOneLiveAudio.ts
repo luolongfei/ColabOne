@@ -8,6 +8,7 @@ export const COLABONE_LIVE_AUDIO_OUT_SAMPLE_RATE = 24000;
 export const COLABONE_LIVE_BARGE_IN_FADE_MS = 30;
 export const COLABONE_LIVE_PLAYER_JITTER_CUSHION_SEC = 0.025;
 export const COLABONE_LIVE_PLAYER_MAX_PLAYOUT_SEC = 2.5;
+export const COLABONE_LIVE_PLAYER_MAX_QUEUE_SEC = 20;
 export const COLABONE_LIVE_PLAYER_SUSPENDED_CAP = 5;
 
 /**
@@ -259,6 +260,7 @@ export interface ColabOneLiveMicCaptureOptions {
   onPcmFrame: (pcm: Int16Array, rms: number) => void;
   onLevel?: (rms: number) => void;
   onError?: (err: Error) => void;
+  onEnded?: () => void;
 }
 
 function getAudioContextConstructor(): typeof AudioContext | null {
@@ -282,6 +284,7 @@ export class ColabOneLiveMicCapture {
   private readonly onPcmFrame: (pcm: Int16Array, rms: number) => void;
   private readonly onLevel?: (rms: number) => void;
   private readonly onError?: (err: Error) => void;
+  private readonly onEnded?: () => void;
 
   private mode: ColabOneLiveMicMode;
   private pttActive = false;
@@ -295,6 +298,7 @@ export class ColabOneLiveMicCapture {
   private silentGain: GainNode | null = null;
   private residual: Float32Array = new Float32Array(0);
   private resampler: ColabOneStreamingResampler | null = null;
+  private trackEndedCleanup: Array<() => void> = [];
 
   constructor(options: ColabOneLiveMicCaptureOptions) {
     this.mode = options.mode ?? "vad";
@@ -304,6 +308,7 @@ export class ColabOneLiveMicCapture {
     this.onPcmFrame = options.onPcmFrame;
     this.onLevel = options.onLevel;
     this.onError = options.onError;
+    this.onEnded = options.onEnded;
   }
 
   getMode(): ColabOneLiveMicMode {
@@ -414,6 +419,7 @@ export class ColabOneLiveMicCapture {
       this.silentGain = silent;
       this.residual = new Float32Array(0);
       this.resampler = null;
+      this.attachTrackEndedListeners(stream, gen);
 
       const attachedWorklet = await this.tryAttachWorklet(
         ctx,
@@ -438,6 +444,7 @@ export class ColabOneLiveMicCapture {
     } catch (err) {
       const stillCurrent = gen === this.startGen;
       if (stillCurrent) {
+        this.detachTrackEndedListeners();
         this.running = false;
         this.mediaStream = null;
         this.audioCtx = null;
@@ -600,8 +607,42 @@ export class ColabOneLiveMicCapture {
     this.residual = combined.slice(offset);
   }
 
+  private attachTrackEndedListeners(stream: MediaStream, gen: number): void {
+    this.detachTrackEndedListeners();
+    const tracks =
+      typeof stream.getAudioTracks === "function"
+        ? stream.getAudioTracks()
+        : stream.getTracks();
+    for (const track of tracks) {
+      if (!track || typeof track.addEventListener !== "function") continue;
+      const onTrackEnded = () => {
+        if (!this.running || gen !== this.startGen) return;
+        this.stop();
+        this.onEnded?.();
+      };
+      track.addEventListener("ended", onTrackEnded);
+      this.trackEndedCleanup.push(() => {
+        try {
+          track.removeEventListener("ended", onTrackEnded);
+        } catch {
+          // Ignore listener removal errors.
+        }
+      });
+    }
+  }
+
+  private detachTrackEndedListeners(): void {
+    if (this.trackEndedCleanup.length === 0) return;
+    const fns = this.trackEndedCleanup;
+    this.trackEndedCleanup = [];
+    for (const fn of fns) {
+      fn();
+    }
+  }
+
   stop(): void {
     this.startGen += 1;
+    this.detachTrackEndedListeners();
     this.running = false;
     this.pttActive = false;
     this.residual = new Float32Array(0);
@@ -703,6 +744,9 @@ export class ColabOneLiveAudioPlayer {
   private resumeAttemptedWhileSuspended = false;
   private activeSources = new Set<ScheduledSourceEntry>();
   private suspendedQueue: Array<{ epoch: number; pcm: Int16Array }> = [];
+  private pendingQueue: Array<{ epoch: number; pcm: Int16Array }> = [];
+  private pendingQueueSamples = 0;
+  private pendingDrainTimer: ReturnType<typeof setTimeout> | null = null;
   private fadingNodes: Array<{
     gain: GainNode;
     sources: ScheduledSourceEntry[];
@@ -732,7 +776,11 @@ export class ColabOneLiveAudioPlayer {
   }
 
   isPlaying(): boolean {
-    return this.activeSources.size > 0;
+    return this.activeSources.size > 0 || this.pendingQueue.length > 0;
+  }
+
+  getPendingChunkCount(): number {
+    return this.pendingQueue.length;
   }
 
   getAudioState(): AudioContextState | "closed" {
@@ -820,6 +868,86 @@ export class ColabOneLiveAudioPlayer {
     }
   }
 
+  private clearPendingQueue(): void {
+    this.pendingQueue = [];
+    this.pendingQueueSamples = 0;
+    if (this.pendingDrainTimer !== null) {
+      clearTimeout(this.pendingDrainTimer);
+      this.pendingDrainTimer = null;
+    }
+  }
+
+  private schedulePendingDrainTimer(): void {
+    if (
+      this.destroyed ||
+      this.pendingDrainTimer !== null ||
+      this.pendingQueue.length === 0
+    ) {
+      return;
+    }
+    this.pendingDrainTimer = setTimeout(() => {
+      this.pendingDrainTimer = null;
+      this.drainPendingQueue();
+    }, 80);
+  }
+
+  private drainPendingQueue(): void {
+    if (this.destroyed || this.pendingQueue.length === 0) return;
+    const ctx = this.audioCtx;
+    if (!ctx || !this.epochGain || ctx.state !== "running") return;
+
+    while (this.pendingQueue.length > 0) {
+      const head = this.pendingQueue[0];
+      if (head.epoch !== this.currentEpoch) {
+        this.pendingQueue.shift();
+        this.pendingQueueSamples = Math.max(
+          0,
+          this.pendingQueueSamples - head.pcm.length,
+        );
+        continue;
+      }
+      const now = ctx.currentTime;
+      const chunkDuration = head.pcm.length / this.sampleRate;
+      const startTime =
+        this.nextPlayTime >= now
+          ? this.nextPlayTime
+          : now + COLABONE_LIVE_PLAYER_JITTER_CUSHION_SEC;
+      if (
+        this.activeSources.size > 0 &&
+        startTime + chunkDuration - now > COLABONE_LIVE_PLAYER_MAX_PLAYOUT_SEC
+      ) {
+        this.schedulePendingDrainTimer();
+        return;
+      }
+      this.pendingQueue.shift();
+      this.pendingQueueSamples = Math.max(
+        0,
+        this.pendingQueueSamples - head.pcm.length,
+      );
+      this.scheduleImmediatePcm(head.pcm);
+    }
+  }
+
+  private enqueuePendingPcm(pcmInt16: Int16Array): boolean {
+    const ctx = this.audioCtx;
+    if (!ctx || this.destroyed || pcmInt16.length === 0) return false;
+    const now = ctx.currentTime;
+    const scheduledAheadSec = Math.max(0, this.nextPlayTime - now);
+    const nextQueuedSec =
+      scheduledAheadSec +
+      (this.pendingQueueSamples + pcmInt16.length) / this.sampleRate;
+    if (nextQueuedSec > COLABONE_LIVE_PLAYER_MAX_QUEUE_SEC) {
+      return false;
+    }
+    this.pendingQueue.push({
+      epoch: this.currentEpoch,
+      pcm: new Int16Array(pcmInt16),
+    });
+    this.pendingQueueSamples += pcmInt16.length;
+    this.schedulePendingDrainTimer();
+    return true;
+  }
+
   private flushSuspendedQueue(): void {
     if (this.destroyed || this.suspendedQueue.length === 0) return;
     const pending = this.suspendedQueue;
@@ -831,7 +959,7 @@ export class ColabOneLiveAudioPlayer {
     }
   }
 
-  private schedulePcm(pcmInt16: Int16Array): boolean {
+  private scheduleImmediatePcm(pcmInt16: Int16Array): boolean {
     const ctx = this.audioCtx;
     if (
       this.destroyed ||
@@ -844,18 +972,10 @@ export class ColabOneLiveAudioPlayer {
     }
 
     const now = ctx.currentTime;
-    const chunkDuration = pcmInt16.length / this.sampleRate;
     const startTime =
       this.nextPlayTime >= now
         ? this.nextPlayTime
         : now + COLABONE_LIVE_PLAYER_JITTER_CUSHION_SEC;
-
-    if (
-      this.activeSources.size > 0 &&
-      startTime + chunkDuration - now > COLABONE_LIVE_PLAYER_MAX_PLAYOUT_SEC
-    ) {
-      return false;
-    }
 
     const floatSamples = colabOneInt16PcmToFloat32(pcmInt16);
     const buffer = ctx.createBuffer(1, floatSamples.length, this.sampleRate);
@@ -884,7 +1004,8 @@ export class ColabOneLiveAudioPlayer {
       } catch {
         // Ignore teardown errors.
       }
-      if (this.activeSources.size === 0) {
+      this.drainPendingQueue();
+      if (this.activeSources.size === 0 && this.pendingQueue.length === 0) {
         this.onPlaybackStateChange?.(false);
       }
     };
@@ -893,6 +1014,43 @@ export class ColabOneLiveAudioPlayer {
       this.onPlaybackStateChange?.(true);
     }
     return true;
+  }
+
+  private schedulePcm(pcmInt16: Int16Array): boolean {
+    const ctx = this.audioCtx;
+    if (
+      this.destroyed ||
+      !ctx ||
+      !this.epochGain ||
+      ctx.state !== "running" ||
+      pcmInt16.length === 0
+    ) {
+      return false;
+    }
+
+    // Drain any queued epoch chunks first so FIFO sample ordering stays strict.
+    if (this.pendingQueue.length > 0) {
+      this.drainPendingQueue();
+      if (this.pendingQueue.length > 0) {
+        return this.enqueuePendingPcm(pcmInt16);
+      }
+    }
+
+    const now = ctx.currentTime;
+    const chunkDuration = pcmInt16.length / this.sampleRate;
+    const startTime =
+      this.nextPlayTime >= now
+        ? this.nextPlayTime
+        : now + COLABONE_LIVE_PLAYER_JITTER_CUSHION_SEC;
+
+    if (
+      this.activeSources.size > 0 &&
+      startTime + chunkDuration - now > COLABONE_LIVE_PLAYER_MAX_PLAYOUT_SEC
+    ) {
+      return this.enqueuePendingPcm(pcmInt16);
+    }
+
+    return this.scheduleImmediatePcm(pcmInt16);
   }
 
   /**
@@ -962,6 +1120,8 @@ export class ColabOneLiveAudioPlayer {
     }
     this.nextPlayTime = -1;
     this.suspendedQueue = [];
+    const hadPending = this.pendingQueue.length > 0;
+    this.clearPendingQueue();
 
     const ctx = this.audioCtx;
     const oldGain = this.epochGain;
@@ -969,13 +1129,16 @@ export class ColabOneLiveAudioPlayer {
     this.activeSources.clear();
 
     if (!ctx || !oldGain || !this.masterGain || ctx.state === "closed") {
-      if (oldSources.length > 0) {
+      if (oldSources.length > 0 || hadPending) {
         this.onPlaybackStateChange?.(false);
       }
       return;
     }
 
     if (oldSources.length === 0) {
+      if (hadPending) {
+        this.onPlaybackStateChange?.(false);
+      }
       return;
     }
 
@@ -1053,6 +1216,7 @@ export class ColabOneLiveAudioPlayer {
     this.resumeAttemptedWhileSuspended = false;
     this.nextPlayTime = -1;
     this.suspendedQueue = [];
+    this.clearPendingQueue();
     for (const entry of this.activeSources) {
       entry.source.onended = null;
       try {

@@ -56,6 +56,29 @@ var (
 	}
 )
 
+const maxWorkflowShareDramaCreateBodyBytes int64 = 32 << 20
+
+// shareCommandBodyLimit returns the maximum request body size for a guest share command
+// and whether the action unconditionally requires an upload concurrency slot.
+// short_drama.create allows up to 32 MiB for multi-frame review/scene image payloads
+// while keeping lightweight text-only LLM modes out of shareUploadSem contention.
+func shareCommandBodyLimit(action string, normalLimit, mediaLimit int64) (int64, bool) {
+	if isShareMediaUploadCommand(action) {
+		return mediaLimit, true
+	}
+	if action == "short_drama.create" {
+		limit := maxWorkflowShareDramaCreateBodyBytes
+		if mediaLimit > 0 && mediaLimit < limit {
+			limit = mediaLimit
+		}
+		if normalLimit > limit {
+			limit = normalLimit
+		}
+		return limit, false
+	}
+	return normalLimit, false
+}
+
 // ColabOneShareMonitorTask summarizes a live running or queued task passed from
 // the controller monitor loop into workflow share CU metering.
 type ColabOneShareMonitorTask struct {
@@ -1487,7 +1510,7 @@ func (w *ColabOneWebConsole) runWorkflowShareActionForRequest(
 			}
 		}
 		w.workflowShares[shareID] = cur
-		delete(w.lastShareForceReleaseAt, shareID)
+		w.clearShareForceReleaseCooldownForShareLocked(shareID)
 		w.mu.Unlock()
 		if err := w.persistWorkflowShares(); err != nil {
 			w.workflowShareOpMu.Unlock()

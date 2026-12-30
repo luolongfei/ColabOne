@@ -318,10 +318,12 @@ func (c *ColabOneController) FetchHubReposMeta(ctx context.Context, payload map[
 					}
 				}
 			}
-			for _, repo := range stale {
-				low := strings.ToLower(repo)
-				if !resolvedKeys[low] {
-					c.hubRepoMetaFailedAt[low] = failStamp
+			if ctx.Err() == nil && !c.stop.IsSet() {
+				for _, repo := range stale {
+					low := strings.ToLower(repo)
+					if !resolvedKeys[low] {
+						c.hubRepoMetaFailedAt[low] = failStamp
+					}
 				}
 			}
 			if len(c.hubRepoMetaFailedAt) > colabOneHubRepoMetaMaxEntries*2 {

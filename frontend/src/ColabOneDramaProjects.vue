@@ -364,6 +364,7 @@ function onDocClick(event: MouseEvent) {
 }
 
 function onDocKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key !== "Escape" || !openMenuId.value) return;
   if (document.querySelector("dialog[open]")) return;
   event.stopPropagation();

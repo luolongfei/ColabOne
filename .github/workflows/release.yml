@@ -234,12 +234,44 @@ jobs:
             done
           }
 
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+          check_release_exists() {
+            local max_attempts=3
+            local attempt=1
+            local delay=3
+            local err_file="${RUNNER_TEMP}/gh-release-view.err"
+            while true; do
+              rm -f "${err_file}"
+              if gh release view "${RELEASE_TAG}" --json isDraft >/dev/null 2>"${err_file}"; then
+                rm -f "${err_file}"
+                return 0
+              fi
+              local err_text=""
+              if [[ -f "${err_file}" ]]; then
+                err_text="$(cat "${err_file}")"
+                rm -f "${err_file}"
+              fi
+              if [[ "${err_text,,}" == *"release not found"* || "${err_text,,}" == *"http 404"* || "${err_text,,}" == *"not found"* ]]; then
+                return 2
+              fi
+              if (( attempt >= max_attempts )); then
+                echo "::error title=Release lookup failed::Unable to check existing release ${RELEASE_TAG}: ${err_text}"
+                return 1
+              fi
+              echo "::warning::Transient gh release view failure (attempt ${attempt}/${max_attempts}); retrying in ${delay}s: ${err_text}"
+              sleep "${delay}"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          release_exists_rc=0
+          check_release_exists || release_exists_rc=$?
+          if (( release_exists_rc == 0 )); then
             # Upload binaries/deltas before manifests so clients never observe a manifest referencing missing files.
-            is_draft="$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft)"
+            is_draft="$(retry_gh gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft)"
             retry_gh gh release upload "${RELEASE_TAG}" --clobber "${primary_assets[@]}"
             retry_gh gh release upload "${RELEASE_TAG}" --clobber "${manifest_assets[@]}"
-            existing_assets="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')"
+            existing_assets="$(retry_gh gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')"
             while IFS= read -r asset_name; do
               [[ -z "${asset_name}" ]] && continue
               if [[ "${asset_name}" == colabone-*-to-"${RELEASE_VERSION}"-*.delta && ! -f "dist/${asset_name}" ]]; then
@@ -262,6 +294,8 @@ jobs:
               retry_gh gh release edit "${RELEASE_TAG}" "${edit_args[@]}"
             fi
             exit 0
+          elif (( release_exists_rc != 2 )); then
+            exit 1
           fi
 
           create_args=(--title "ColabOne ${RELEASE_TAG}" --verify-tag --draft)
@@ -275,14 +309,38 @@ jobs:
             create_args+=(--generate-notes)
           fi
 
-          if ! retry_gh gh release create "${RELEASE_TAG}" "${primary_assets[@]}" "${create_args[@]}"; then
-            # If create succeeded server-side right before a transient network error, finish uploading into the draft.
-            if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-              retry_gh gh release upload "${RELEASE_TAG}" --clobber "${primary_assets[@]}"
-            else
-              exit 1
-            fi
-          fi
+          create_draft_once() {
+            local max_attempts=3
+            local attempt=1
+            local delay=3
+            while true; do
+              if gh release create "${RELEASE_TAG}" "${create_args[@]}"; then
+                return 0
+              fi
+              # Verify whether the draft was already created server-side before retrying,
+              # because GitHub allows duplicate draft releases for the same tag.
+              local verify_rc=0
+              check_release_exists || verify_rc=$?
+              if (( verify_rc == 0 )); then
+                echo "::notice::Draft release ${RELEASE_TAG} already exists server-side; continuing with asset upload."
+                return 0
+              fi
+              if (( verify_rc != 2 )); then
+                echo "::error title=Ambiguous release creation::Unable to confirm whether draft release ${RELEASE_TAG} was created."
+                return 1
+              fi
+              if (( attempt >= max_attempts )); then
+                return 1
+              fi
+              echo "::warning::Transient gh release create failure (attempt ${attempt}/${max_attempts}); retrying in ${delay}s"
+              sleep "${delay}"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
+
+          create_draft_once
+          retry_gh gh release upload "${RELEASE_TAG}" --clobber "${primary_assets[@]}"
           retry_gh gh release upload "${RELEASE_TAG}" --clobber "${manifest_assets[@]}"
           publish_args=(--draft=false)
           if [[ "${IS_PRERELEASE}" != "true" ]]; then

@@ -21,6 +21,7 @@ import {
   describeModelRemoteStatus,
   filterCommonModels,
   filterCuratedCommunityModels,
+  findColabOneModelLifecycleTask,
   modelKindLabel,
   normalizeModelTab,
   repoRemoteSummary,
@@ -881,6 +882,90 @@ describe("Two-tab model library helpers (modelLibrary)", () => {
       common: false,
       downloadedCount: 0,
       savedModels: [],
+    });
+  });
+
+  it("finds running download/load lifecycle tasks without being shadowed by concurrent API request tasks", () => {
+    const model = makeModel({
+      id: "qwen4-35b",
+      downloaded: false,
+      loaded: false,
+    });
+    const chatTask = makeTask({
+      id: "req-1",
+      kind: "public_chat",
+      model_id: "qwen4-35b",
+      state: "running",
+      progress: 0,
+      message: "Generating",
+    });
+    const responsesTask = makeTask({
+      id: "req-2",
+      kind: "public_responses",
+      model_id: "qwen4-35b",
+      state: "running",
+      progress: 0,
+      message: "Streaming",
+    });
+    const downloadTask = makeTask({
+      id: "dl-1",
+      kind: "download",
+      model_id: "qwen4-35b",
+      state: "running",
+      progress: 0.62,
+      message: "Downloading shard 2/2",
+    });
+    const loadTask = makeTask({
+      id: "ld-1",
+      kind: "load",
+      model_id: "qwen4-35b",
+      state: "running",
+      progress: 0.3,
+      message: "Loading into VRAM",
+    });
+    const completedLoadTask = makeTask({
+      id: "ld-done",
+      kind: "load",
+      model_id: "qwen4-35b",
+      state: "completed",
+      progress: 1,
+    });
+
+    // Only API inference tasks present: no lifecycle task returned
+    expect(
+      findColabOneModelLifecycleTask([chatTask, responsesTask, completedLoadTask], "qwen4-35b"),
+    ).toBeUndefined();
+    expect(findColabOneModelLifecycleTask([downloadTask], "")).toBeUndefined();
+    expect(findColabOneModelLifecycleTask(undefined, "qwen4-35b")).toBeUndefined();
+
+    // Download task behind concurrent public_* tasks is still found
+    expect(
+      findColabOneModelLifecycleTask([chatTask, responsesTask, downloadTask], "qwen4-35b")?.id,
+    ).toBe("dl-1");
+    expect(
+      findColabOneModelLifecycleTask([chatTask, loadTask], "qwen4-35b")?.id,
+    ).toBe("ld-1");
+
+    // describeModelRemoteStatus reports downloading/loading rather than being shadowed by public_chat
+    const downloadingStatus = describeModelRemoteStatus(model, {
+      state: "ready",
+      tasks: [chatTask, responsesTask, downloadTask],
+    });
+    expect(downloadingStatus).toMatchObject({
+      state: "downloading",
+      progress: 0.62,
+    });
+
+    const loadingStatus = describeModelRemoteStatus(
+      { ...model, downloaded: true },
+      {
+        state: "ready",
+        tasks: [chatTask, loadTask],
+      },
+    );
+    expect(loadingStatus).toMatchObject({
+      state: "loading",
+      detail: "Loading into VRAM",
     });
   });
 });

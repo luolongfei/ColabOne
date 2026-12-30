@@ -323,17 +323,15 @@ function formatDuration(seconds: number): string {
                   <template #icon><PhPencilSimple :size="13" /></template>
                   打开工程
                 </AButton>
-                <APopconfirm
+                <AButton
                   v-if="allowDeleteProject"
-                  title="确认删除该历史工程快照？已生成的视频不会被删除。"
-                  ok-text="删除"
-                  cancel-text="取消"
-                  @confirm="emit('delete-project', proj.id)"
+                  size="small"
+                  danger
+                  aria-label="删除历史工程快照"
+                  @click="emit('delete-project', proj.id)"
                 >
-                  <AButton size="small" danger>
-                    <template #icon><PhTrash :size="13" /></template>
-                  </AButton>
-                </APopconfirm>
+                  <template #icon><PhTrash :size="13" /></template>
+                </AButton>
               </div>
             </li>
           </ul>
@@ -523,7 +521,7 @@ function formatDuration(seconds: number): string {
 .co-drama-inter-caret {
   display: inline-flex;
   align-items: center;
-  color: var(--co-text-secondary, rgba(148, 163, 184, 0.9));
+  color: var(--co-secondary-text, rgba(148, 163, 184, 0.9));
 }
 .co-drama-inter-group-title {
   flex: 1;
@@ -537,7 +535,7 @@ function formatDuration(seconds: number): string {
 .co-drama-inter-group-meta {
   flex: 0 0 auto;
   font-size: 12px;
-  color: var(--co-text-secondary, rgba(148, 163, 184, 0.9));
+  color: var(--co-secondary-text, rgba(148, 163, 184, 0.9));
   font-variant-numeric: tabular-nums;
 }
 .co-drama-inter-sublist {
@@ -584,7 +582,7 @@ function formatDuration(seconds: number): string {
 }
 .co-drama-inter-row-sub {
   font-size: 11.5px;
-  color: var(--co-text-secondary, rgba(148, 163, 184, 0.9));
+  color: var(--co-secondary-text, rgba(148, 163, 184, 0.9));
   font-variant-numeric: tabular-nums;
 }
 .co-drama-inter-row-actions {

@@ -78,6 +78,32 @@ type ColabOneAIProviderProfile struct {
 	ImageModel string `json:"image_model,omitempty"`
 }
 
+var (
+	_ fmt.Stringer   = ColabOneAIProviderProfile{}
+	_ fmt.GoStringer = ColabOneAIProviderProfile{}
+)
+
+// String redacts APIKey so %s, %v, and %+v formatting never leaks provider secrets.
+func (p ColabOneAIProviderProfile) String() string {
+	apiKey := ""
+	if p.APIKey != "" {
+		apiKey = "[REDACTED]"
+	}
+	return fmt.Sprintf(
+		"ColabOneAIProviderProfile{ProviderID:%q, BaseURL:%q, APIKey:%q, TextModel:%q, ImageModel:%q}",
+		p.ProviderID,
+		p.BaseURL,
+		apiKey,
+		p.TextModel,
+		p.ImageModel,
+	)
+}
+
+// GoString redacts APIKey when formatted with %#v.
+func (p ColabOneAIProviderProfile) GoString() string {
+	return p.String()
+}
+
 // ColabOneAIProviderSummary is the safe non-secret view exposed in snapshots and RPCs.
 // It NEVER includes the raw API key.
 type ColabOneAIProviderSummary struct {
